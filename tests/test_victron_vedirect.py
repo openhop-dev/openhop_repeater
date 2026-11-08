@@ -93,7 +93,8 @@ def test_a_port_that_takes_the_whole_window_to_open_is_still_read(monkeypatch):
     monkeypatch.setattr(serial, "Serial", MagicMock(side_effect=open_slowly))
     reading = manager().read_all()[0]
     assert reading["ok"], reading
-    assert port.read.call_count == 1
+    # The read window starts once the port is open, so a slow open leaves it whole.
+    assert reading["data"] == {"battery_voltage_v": 12.8}
 
 
 @pytest.mark.parametrize(
