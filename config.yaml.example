@@ -278,6 +278,17 @@ sensors:
     #     serial_device: "/dev/serial/by-id/REPLACE_WITH_YOUR_ADAPTER"
     #     read_timeout_seconds: 1.5  # 0.05–2.0; each poll opens/reads/closes
 
+    # Read-only ECO-WORTHY 12.8V/20Ah BLE BMS; see docs/ecoworthy_ble.md.
+    # Optional bleak dependency; Bluetooth enabled and accessible to service user.
+    # Disconnect other BLE battery readers before enabling this sensor.
+    # - type: ecoworthy_ble
+    #   name: battery-bms
+    #   enabled: true
+    #   auto_install_packages: false
+    #   settings:
+    #     address: "AA:BB:CC:DD:EE:FF"  # replace with your battery MAC
+    #     read_timeout_seconds: 8.0
+
     # Example INA219 sensor (commented out by default)
     # - type: ina219
     #   name: power-monitor
