@@ -3,6 +3,7 @@ import json
 import sys
 import types
 from pathlib import Path
+from typing import ClassVar
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -28,7 +29,7 @@ from repeater.sensors.waveshare_ups_e import WaveshareUpsESensor
 
 
 class _TestRegistry(SensorRegistry):
-    _factories = {}
+    _factories: ClassVar[dict] = {}
 
 
 class _DummySensor(SensorBase):
@@ -51,9 +52,9 @@ _TestRegistry.register("failing", _FailingSensor)
 
 def _install_fake_smbus2(monkeypatch, bus_class, *, i2c_msg=None):
     module = types.ModuleType("smbus2")
-    setattr(module, "SMBus", bus_class)
+    module.SMBus = bus_class
     if i2c_msg is not None:
-        setattr(module, "i2c_msg", i2c_msg)
+        module.i2c_msg = i2c_msg
     monkeypatch.setitem(sys.modules, "smbus2", module)
     monkeypatch.setattr(SensorBase, "ensure_python_modules", lambda self, modules: True)
     return module
@@ -67,7 +68,7 @@ def _load_hardware_stats_sensor_module(monkeypatch):
     fake_data_acquisition = types.ModuleType("repeater.data_acquisition")
     fake_data_acquisition.__path__ = []
     fake_hardware_stats = types.ModuleType("repeater.data_acquisition.hardware_stats")
-    setattr(fake_hardware_stats, "HardwareStatsCollector", MagicMock)
+    fake_hardware_stats.HardwareStatsCollector = MagicMock
 
     monkeypatch.setitem(sys.modules, "repeater.data_acquisition", fake_data_acquisition)
     monkeypatch.setitem(
@@ -120,7 +121,7 @@ def test_pymc_modem_sensor_defaults_to_sixty_second_poll_interval():
 
 def test_sensor_manager_uses_sensor_specific_poll_interval():
     sensor = _DummySensor("demo", {"settings": {"value": 7}})
-    setattr(sensor, "poll_interval_seconds", 60.0)
+    sensor.poll_interval_seconds = 60.0
 
     assert SensorManager._sensor_poll_interval(sensor, 10.0) == 60.0
 
@@ -767,3 +768,30 @@ def test_bme680_heater_and_wait_codes():
     assert 0 < bme680_module.heater_code(calibration, 320, 25) < 256
     assert bme680_module.wait_code(150) == 0x65  # 37 x 4 ms
     assert bme680_module.wait_code(40) == 40
+
+
+def test_ecoworthy_ble_manager_loads_optional_sensor_and_contains_read_failure(monkeypatch):
+    from repeater.sensors.ecoworthy_ble import EcoWorthyBLESensor
+
+    monkeypatch.setattr(SensorBase, "ensure_python_modules", lambda *args: False)
+    manager = SensorManager(
+        {
+            "sensors": {
+                "enabled": True,
+                "definitions": [
+                    {
+                        "type": "ecoworthy_ble",
+                        "name": "battery",
+                        "auto_install_packages": False,
+                        "settings": {"address": "AA:BB:CC:DD:EE:FF"},
+                    }
+                ],
+            }
+        }
+    )
+    assert len(manager.sensors) == 1
+    assert manager.read_all()[0]["ok"] is False
+    monkeypatch.setattr(EcoWorthyBLESensor, "_read", lambda self: {"state_of_charge_percent": 6})
+    reading = manager.read_all()[0]
+    assert reading["type"] == "ecoworthy_ble" and reading["name"] == "battery"
+    assert reading["ok"] and reading["data"]["state_of_charge_percent"] == 6
