@@ -1,0 +1,274 @@
+"""Read-only monitoring facade over bounded owner projections and strict SQLite reads."""
+
+from __future__ import annotations
+
+import asyncio
+import concurrent.futures
+import math
+import time
+from datetime import datetime, timedelta, timezone
+
+from repeater import __version__
+from repeater.data_acquisition.sqlite_handler import MonitoringStorageError
+
+from .models import RuntimeReadError, bound_envelope, packet_window, parse_rfc3339, utc_string
+from .workers import WorkerError, WorkerLane
+
+
+class MCPRuntime:
+    def __init__(self, daemon, settings):
+        self.daemon = daemon
+        self.settings = settings
+        self._accepting = True
+        limits = settings.limits
+        self.lane = WorkerLane(
+            limits.max_concurrent_calls,
+            limits.max_pending_calls,
+            limits.request_timeout_seconds,
+            name="mcp-monitoring",
+            stop_requested=lambda: bool(getattr(daemon, "_stop_requested", False)),
+        )
+
+    def stop_admission(self) -> None:
+        self._accepting = False
+        self.lane.stop_admission()
+
+    async def close(self) -> None:
+        self.stop_admission()
+        await self.lane.close()
+
+    async def _authorize(self, authorize) -> None:
+        if not self.settings.permissions.monitoring:
+            raise RuntimeReadError("forbidden")
+        if authorize is not None:
+            try:
+                result = await authorize()
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                raise RuntimeReadError("forbidden") from None
+            if result is False:
+                raise RuntimeReadError("forbidden")
+
+    def _source(self) -> dict:
+        public_key = None
+        identity = getattr(self.daemon, "local_identity", None)
+        if identity is not None:
+            raw = identity.get_public_key()
+            if isinstance(raw, bytes) and len(raw) == 32:
+                public_key = raw.hex()
+        config = getattr(self.daemon, "config", {})
+        section = config.get("repeater", {}) if isinstance(config, dict) else {}
+        name = section.get("node_name") if isinstance(section, dict) else None
+        return {"public_key": public_key, "name": name[:128] if isinstance(name, str) else None}
+
+    def _arguments(self, name, args, now):
+        allowed = {
+            "get_repeater_status": set(),
+            "get_sensor_readings": {"names", "limit"},
+            "get_neighbor_links": {"active_within_seconds", "limit"},
+            "query_packets": {"start_time", "end_time", "packet_type", "route", "limit"},
+            "get_traffic_summary": {"hours"},
+        }
+        if name not in allowed:
+            raise RuntimeReadError("unknown_tool")
+        if type(args) is not dict or set(args) - allowed[name]:
+            raise RuntimeReadError("invalid_arguments")
+        out = dict(args)
+        if name in ("get_sensor_readings", "get_neighbor_links", "query_packets"):
+            maximum = min(1000, self.settings.limits.max_rows)
+            limit = args.get("limit", min(50, maximum))
+            if type(limit) is not int or not 1 <= limit <= self.settings.limits.max_rows:
+                raise RuntimeReadError("invalid_arguments")
+            # Accept the configured public schema range while independently
+            # capping source selection at its hard ceiling, not just output bytes.
+            out["limit"] = min(limit, maximum)
+        if name == "get_sensor_readings":
+            names = args.get("names")
+            if names is not None and (
+                type(names) is not list
+                or len(names) > maximum
+                or any(type(value) is not str or not value or len(value) > 128 for value in names)
+            ):
+                raise RuntimeReadError("invalid_arguments")
+            out["names"] = names
+        if name == "get_neighbor_links":
+            active = args.get("active_within_seconds", 90)
+            if (
+                type(active) not in (int, float)
+                or not math.isfinite(active)
+                or not 0 <= active <= 604800
+            ):
+                raise RuntimeReadError("invalid_arguments")
+            out["active_within_seconds"] = active
+        if name == "query_packets":
+            start, end = packet_window(
+                args.get("start_time"),
+                args.get("end_time"),
+                now,
+                self.settings.limits.max_history_hours,
+            )
+            out.pop("start_time", None)
+            out.pop("end_time", None)
+            out.update(start_timestamp=start.timestamp(), end_timestamp=end.timestamp())
+            for field, maximum in (("packet_type", 15), ("route", 3)):
+                value = args.get(field)
+                if value is not None and (type(value) is not int or not 0 <= value <= maximum):
+                    raise RuntimeReadError("invalid_arguments")
+                out[field] = value
+        if name == "get_traffic_summary":
+            supported = [
+                hours
+                for hours in (1, 6, 24, 48, 168)
+                if hours <= self.settings.limits.max_history_hours
+            ]
+            hours = args.get("hours")
+            if hours is None:
+                hours = max((value for value in supported if value <= 24), default=None)
+            if type(hours) is not int or hours not in supported:
+                raise RuntimeReadError("invalid_arguments")
+            out = {
+                "start_timestamp": (now - timedelta(hours=hours)).timestamp(),
+                "end_timestamp": now.timestamp(),
+                "hours": hours,
+                "limit": min(1000, self.settings.limits.max_rows),
+            }
+        return out
+
+    async def call(self, name: str, args: dict, authorize=None) -> dict:
+        """Read an allowlisted tool with an optional zero-argument async guard.
+
+        The guard must raise on rejection or return False; a successful raising-
+        style guard may return None. It is repeated after worker queue waits.
+        """
+        if not self._accepting or bool(getattr(self.daemon, "_stop_requested", False)):
+            raise RuntimeReadError("unavailable")
+        now = datetime.now(timezone.utc)
+        call_deadline = time.monotonic() + self.settings.limits.request_timeout_seconds
+        args = self._arguments(name, args, now)
+        try:
+            await asyncio.wait_for(
+                self._authorize(authorize), self.settings.limits.request_timeout_seconds
+            )
+        except asyncio.TimeoutError:
+            raise RuntimeReadError("timeout") from None
+        loop = asyncio.get_running_loop()
+
+        def operation(cancel_event, deadline):
+            deadline = min(deadline, call_deadline)
+            # Execute the async credential recheck on its owning event loop AFTER
+            # this job leaves the worker queue, and before reading any domain data.
+            check = asyncio.run_coroutine_threadsafe(self._authorize(authorize), loop)
+            try:
+                while True:
+                    if cancel_event.is_set() or time.monotonic() >= deadline:
+                        raise RuntimeReadError("timeout")
+                    try:
+                        check.result(timeout=min(0.02, max(0.001, deadline - time.monotonic())))
+                        break
+                    except concurrent.futures.TimeoutError:
+                        continue
+            finally:
+                if not check.done():
+                    check.cancel()
+            if cancel_event.is_set() or not self._accepting:
+                raise RuntimeReadError("cancelled")
+            if time.monotonic() >= deadline:
+                raise RuntimeReadError("timeout")
+            data, observed_at = {}, None
+            if name == "get_repeater_status":
+                handler = getattr(self.daemon, "repeater_handler", None)
+                available = handler is not None
+                if available:
+                    data = handler.get_monitoring_status()
+                    data["version"] = str(__version__)[:128]
+                    state = getattr(self.daemon, "radio_status", "unknown")
+                    data["radio_state"] = (
+                        state if state in ("ok", "disabled", "degraded") else "unknown"
+                    )
+            elif name == "get_sensor_readings":
+                manager = getattr(self.daemon, "sensor_manager", None)
+                available = manager is not None
+                if available:
+                    data = manager.get_monitoring_readings(**args)
+                    times = []
+                    for reading in data["readings"]:
+                        try:
+                            times.append(parse_rfc3339(reading.get("timestamp")))
+                        except RuntimeReadError:
+                            pass
+                    observed_at = utc_string(max(times)) if times else None
+            elif name == "get_neighbor_links":
+                handler = getattr(self.daemon, "repeater_handler", None)
+                tracker = getattr(handler, "neighbour_link_tracker", None)
+                available = tracker is not None
+                if available:
+                    data = tracker.get_monitoring_links(**args)
+                    times = [row["last_seen"] for row in data["links"] if "last_seen" in row]
+                    if times:
+                        observed_at = utc_string(datetime.fromtimestamp(max(times), timezone.utc))
+            else:
+                handler = getattr(self.daemon, "repeater_handler", None)
+                storage = getattr(handler, "storage", None)
+                available = storage is not None
+                data = {"packets": []} if name == "query_packets" else {}
+                if available:
+                    try:
+                        query_args = {key: value for key, value in args.items() if key != "hours"}
+                        getter = (
+                            storage.query_packet_metadata
+                            if name == "query_packets"
+                            else storage.get_monitoring_traffic
+                        )
+                        data = getter(**query_args, cancel_event=cancel_event, deadline=deadline)
+                    except MonitoringStorageError as error:
+                        # An absent subsystem is handled above without a read.
+                        # Configured storage failures are operational tool errors,
+                        # never a successful unavailable/empty history envelope.
+                        raise RuntimeReadError(error.code) from None
+                data["window"] = {
+                    "start_time": utc_string(
+                        datetime.fromtimestamp(args["start_timestamp"], timezone.utc)
+                    ),
+                    "end_time": utc_string(
+                        datetime.fromtimestamp(args["end_timestamp"], timezone.utc)
+                    ),
+                }
+                if name == "query_packets":
+                    times = [row["timestamp"] for row in data["packets"]]
+                    latest = max(times) if times else None
+                else:
+                    latest = data.get("totals", {}).pop("last_observed_timestamp", None)
+                    data["hours"] = args["hours"]
+                observed_at = (
+                    utc_string(datetime.fromtimestamp(latest, timezone.utc))
+                    if latest is not None
+                    else None
+                )
+            truncated = bool(data.pop("truncated", False))
+            return bound_envelope(
+                {
+                    "source": self._source(),
+                    "generated_at": utc_string(now),
+                    "observed_at": observed_at,
+                    "data_source": "sqlite"
+                    if name in ("query_packets", "get_traffic_summary")
+                    else "runtime-cache",
+                    "availability": "available" if available else "unavailable",
+                    "truncated": truncated,
+                    "data": data,
+                },
+                self.settings.limits.max_response_bytes,
+            )
+
+        try:
+            remaining = call_deadline - time.monotonic()
+            if remaining <= 0:
+                raise RuntimeReadError("timeout")
+            return await asyncio.wait_for(self.lane.run(operation), remaining)
+        except asyncio.TimeoutError:
+            raise RuntimeReadError("timeout") from None
+        except RuntimeReadError:
+            raise
+        except WorkerError as error:
+            raise RuntimeReadError(error.code) from None

@@ -43,6 +43,11 @@ dependencies = [
 
 
 [project.optional-dependencies]
+# Optional monitoring listener; deliberately no uvloop/standard/Rust extras.
+mcp = [
+    "mcp==2.3.0",
+    "uvicorn==0.54.0",
+]
 # SX1262/SPI support (Linux only; required for Raspberry Pi HATs)
 hardware = [
     "openhop_core[hardware] @ git+https://github.com/openhop-dev/openhop_core.git@dev",
@@ -79,6 +84,7 @@ repeater = [
     "web/*.html",
     "presets/*.yaml",
     "plugins/*.service",
+    "mcp/templates/*.html",
 ]
 
 [tool.ruff]

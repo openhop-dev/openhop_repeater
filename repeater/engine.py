@@ -2509,6 +2509,46 @@ class RepeaterHandler(BaseHandler):
             counts[radio_id] = int(getattr(radio, "crc_error_count", 0) or 0)
         return counts
 
+    def get_monitoring_status(self) -> dict:
+        """Fixed cached scalar projection; no hardware, database, histories or config export."""
+        section = self.config.get("repeater", {})
+        mode = section.get("mode", "forward")
+        if mode not in ("forward", "monitor", "no_tx"):
+            mode = "forward"
+        result = {"mode": mode, "uptime_seconds": max(0.0, time.time() - self.start_time)}
+        for key in (
+            "rx_count",
+            "forwarded_count",
+            "dropped_count",
+            "recv_flood_count",
+            "recv_direct_count",
+            "sent_flood_count",
+            "sent_direct_count",
+            "flood_dup_count",
+            "direct_dup_count",
+        ):
+            value = getattr(self, key, None)
+            if type(value) is int and 0 <= value <= 2**63 - 1:
+                result[key] = value
+        budgets = getattr(self, "airtime_budgets", None)
+        if budgets is not None:
+            if not budgets._lock.acquire(timeout=0.05):
+                raise TimeoutError("airtime cache busy")
+            try:
+                # Lifetime scalar counters only: no rolling TX-history copy/scan,
+                # no get_stats() (which prunes ledgers), and a fixed channel bound.
+                tx, rx = budgets._retired_tx, budgets._retired_rx
+                for index, ledger in enumerate(budgets._ledgers.values()):
+                    if index >= 16:
+                        result["truncated"] = True
+                        break
+                    tx += ledger.total_airtime_ms
+                    rx += ledger.total_rx_airtime_ms
+                result["airtime"] = {"total_airtime_ms": tx, "total_rx_airtime_ms": rx}
+            finally:
+                budgets._lock.release()
+        return result
+
     def get_stats(self) -> dict:
         runtime_config = normalize_modem_config(self.config, warn=False)
         redact_modem_tokens_in_place(runtime_config)

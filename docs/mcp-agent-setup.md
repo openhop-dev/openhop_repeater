@@ -1,0 +1,208 @@
+# Connect an agent to the existing LAN MCP listener
+
+This guide describes the local, uncommitted LAN-token candidate, not a published
+release. The [acceptance record](mcp-client-acceptance.md) records passed LAN,
+packaged-WebUI and installed Hermes native-client checks, distinguishes pending
+Codex/Claude native tool calls, and keeps earlier OAuth results separate.
+
+The server already belongs to **openHop Repeater**, under `repeater/mcp/` in the
+existing Repeater repository. Do not install a second repeater, clone a separate
+MCP project, start a helper server or change Core just to connect a client.
+
+## Prepare the repeater and credential
+
+1. Log into the existing local administrator WebUI. Open **Configuration →
+   Access → MCP**, enable the token profile and save an advertised LAN URL.
+2. Perform the ordinary service restart when the UI reports one is required.
+   Check the effective listener is running in token mode and
+   `restart_required` is false; saved settings alone are not effective settings.
+3. Create a named token for this agent. Expiry defaults to **365 days**, with
+   choices of **1–365 days**. The full token is shown **once**, separately from
+   the reusable URL and setup prompt. List/settings views cannot recover it.
+4. Copy the **MCP URL**. Through the agent's supported secret-entry facility,
+   put the token in its credential store or the environment of its tool runtime
+   as **`OPENHOP_MCP_TOKEN`**. Do not paste it into chat, a shell command, a URL,
+   YAML, source control or diagnostic output. Do not ask the agent to print the
+   environment to confirm that the credential is present.
+5. Replace only the example URL in the prompt below, then copy the prompt.
+
+The default MCP port/path are `8001` and `/mcp`, separate from the existing web
+UI/API, normally on port `8000`. For example, `http://192.168.1.50:8001/mcp` is
+an **illustrative private address**, not a running demo. Use the URL shown by
+your own repeater; `0.0.0.0` is a bind address, never the client destination.
+`public_url` means the advertised agent URL, **not public hosting**.
+
+**HTTP does not encrypt the bearer header or results.** Use only a trusted LAN
+and never forward this port from the WAN. LAN socket-peer admission and token
+scope do not make an untrusted network safe. No TLS certificate, proxy, public
+domain, external identity provider or SSH tunnel is a normal prerequisite. Token
+mode is not standard OAuth over plain HTTP; the optional OAuth profile is a
+separate choice with its own stricter transport rules.
+
+The **agent/tool runtime** must reach the LAN. Its model backend may be in the
+cloud while the tools run locally; that is compatible with this setup. A hosted
+SaaS connector whose workers cannot reach your LAN is not the target. Do not
+publish the repeater to solve that mismatch. Monitoring results may be sent to
+the model provider by the client; review that data-sharing choice separately from
+LAN transport and never send the credential as model content.
+
+The management UI source is in the standalone RepeaterUI repository, but backend
+packages/images still ship built UI assets. A UI-source change alone does not
+deliver the controls. Matching packaged-UI acceptance passed for the combined
+local candidate wheel, not an already-published upgrade. See the [operator guide](mcp.md)
+for configuration, state and optional OAuth details.
+
+## Copyable agent setup prompt
+
+This prompt is self-contained and contains **no token**. Replace the example LAN
+URL only; do not add a literal secret. It does not depend on fetching unpublished
+documentation or source from GitHub.
+
+```text
+Connect this agent to my EXISTING openHop Repeater MCP listener:
+
+  URL: http://192.168.1.50:8001/mcp
+  Transport: MCP Streamable HTTP (not stdio or the legacy SSE endpoint)
+  Authentication: dedicated read-only MCP agent token
+  Credential source: OPENHOP_MCP_TOKEN in the local tool runtime environment,
+                     or the agent's supported native secret store
+  Request header: Authorization: Bearer [credential read securely at runtime]
+
+Configure the existing client's HTTP connection, preserving unrelated client
+settings. Use the client's supported environment/secret-store reference for the
+Authorization header; do not expand the credential into a shell argument or a
+public configuration file. Do not read it into model-visible tool output. Never
+echo or store the literal secret in chat, argv, logs, source, URLs or a copyable
+prompt. If the credential is missing, ask me to supply it through the client's
+supported secure secret-entry mechanism, NOT through chat. If this client cannot
+handle the credential safely or its tool runtime cannot reach the LAN, stop and
+report that limitation without changing the server's exposure.
+
+This server is already part of the existing Repeater installation. Do NOT
+install/start another repeater or MCP server, create another repository/service,
+require OAuth/HTTPS/a proxy/a tunnel, use my administrator password/Web JWT/web
+API credentials as the MCP token, publish or forward ports, change Core, change
+radio settings, send RF, or restart/reconfigure the repeater. Plain HTTP is an
+intentional trusted-LAN profile; it is not OAuth over plaintext HTTP. A cloud
+model backend is fine if the agent/tool runtime is local and LAN-reachable.
+
+The expected server tools are exactly:
+  get_repeater_status
+  get_sensor_readings
+  get_neighbor_links
+  query_packets
+  get_traffic_summary
+
+Verify the connection with an ACTUAL get_repeater_status invocation with no
+arguments. Tool discovery, a saved entry, a login, or a connected indicator is
+not enough. Report whether that invocation succeeded and a small nonsecret
+summary of the returned repeater identity/status/availability; if unavailable,
+say so rather than inventing observations. Do not dump household/device data.
+Do not claim RF reception or delivery from status alone. Other reads remain
+bounded to at most 200 rows and 168 hours; do not attempt an unbounded export.
+If setup or the tool call fails, report the failing stage and safe error only,
+with no credential, headers, raw request bodies or debug capture.
+```
+
+## Environment-backed client examples
+
+These are **operator configuration examples**, not commands run by this guide or
+proof of a completed connection. Have the secret available to the actual client
+process first. A desktop app, container or background gateway may not inherit
+an interactive shell's environment; use that runtime's supported secret facility.
+Never substitute a literal token into either example. Preserve other MCP entries.
+
+### Codex CLI
+
+The installed `codex mcp add --help` confirms `--url` for Streamable HTTP and
+`--bearer-token-env-var` for an environment-backed bearer token. The current
+[official Codex MCP documentation](https://developers.openai.com/codex/mcp/)
+also documents `bearer_token_env_var` in an HTTP server entry.
+
+```sh
+codex mcp add openhop --url http://192.168.1.50:8001/mcp \
+  --bearer-token-env-var OPENHOP_MCP_TOKEN
+```
+
+This command writes a client entry containing the **variable name**, not its
+value. An equivalent TOML entry in the client's configuration is:
+
+```toml
+[mcp_servers.openhop]
+url = "http://192.168.1.50:8001/mcp"
+bearer_token_env_var = "OPENHOP_MCP_TOKEN"
+```
+
+Choose one configuration method, then use the prompt in the actual agent session.
+Do **not** run `codex mcp login` for this token profile; that is the separate
+OAuth flow. A configured variable name without a runtime value is not a working
+credential. Actual native status-tool verification against this changed profile
+remains pending.
+
+### Claude Code
+
+The current [official Claude Code MCP documentation](https://code.claude.com/docs/en/mcp#environment-variable-expansion-in-mcp-json)
+documents `${VAR}` expansion inside `.mcp.json` header values. An HTTP entry can
+therefore reference the environment without embedding a token:
+
+```json
+{
+  "mcpServers": {
+    "openhop": {
+      "type": "http",
+      "url": "http://192.168.1.50:8001/mcp",
+      "headers": {
+        "Authorization": "Bearer ${OPENHOP_MCP_TOKEN}"
+      }
+    }
+  }
+}
+```
+
+Merge only the relevant entry into an appropriate client configuration. A
+project `.mcp.json` may be shared; it must retain the **literal variable
+reference**, never the expanded secret. Keep even a secret-free LAN address
+private if your project policy requires it. Do not use a shell-expanded
+`--header "Authorization: Bearer $OPENHOP_MCP_TOKEN"`: that would place the token
+in process arguments. Do not supply a literal-token fallback for a missing
+variable. Let Claude Code resolve the value inside the client process.
+
+The installed `claude mcp add --help` confirms the `http` transport, but its header
+flag is not a safe way to pass an expanded secret in argv. After loading the
+entry, inspect connection state through the client's `/mcp` interface and use
+the prompt to require the actual status-tool call. Connection health is not
+that call, and current official configuration syntax is not native-client
+acceptance of this LAN-token candidate.
+
+### Other local agents, including Hermes
+
+Use a supported **remote Streamable HTTP** entry whose bearer header is sourced
+from a native secret store or environment reference. Check the installed client's
+current documentation before choosing its configuration syntax; clients differ
+in environment expansion and supported secret-entry mechanisms. The
+[official Hermes MCP guide](https://hermes-agent.nousresearch.com/docs/user-guide/features/mcp/)
+is the reference for Hermes. Do not substitute an OAuth login, literal token in
+argv, new local server or tunnel merely because another client's syntax differs.
+The self-contained prompt above defines the required connection and verification.
+
+## Revoke, replace and troubleshoot
+
+- **Wrong URL or no connection:** confirm the actual tool runtime can reach the
+  private IP/name and port. Check effective listener state after the ordinary
+  operator-controlled restart. Do not turn on WAN forwarding or weaken a client
+  globally to bypass a reachability problem.
+- **Token creation unavailable:** verify effective MCP is running in token mode,
+  saved desired settings match, and no restart remains required. A successful
+  settings save alone is insufficient.
+- **Unauthorized/expired/revoked:** use the WebUI to create a replacement through
+  secure entry. Never try a Web JWT, administrator password, API key or OAuth
+  grant as a substitute. An advertised URL or local administrator credential
+  change may require replacement tokens.
+- **Lost/exposed token or retired agent:** revoke that token by its metadata ID
+  in the WebUI; list/revoke remain available even when MCP is disabled. Stored
+  hashes cannot recover the secret. A separate token per agent makes revocation
+  independent.
+- **Status returned:** record the actual result and source identity without
+  dumping secrets or unrelated measurements. An unavailable subsystem or empty
+  history is not fresh RF evidence. Do not mark other clients, all five reads,
+  expiry, restart, packaging or UI acceptance complete from this one call.

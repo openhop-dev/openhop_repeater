@@ -1,0 +1,239 @@
+"""Private local-agent token authority (stdlib only; never an OAuth migration).
+
+The service constructor creates separate ``agent-tokens.*`` files. Administrative
+``open_existing`` handles share its SQLite transactions without taking the
+service's lifetime lock. The accepted OAuth files in ``directory`` are untouched.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import hmac
+from contextlib import contextmanager
+from pathlib import Path
+import secrets
+import threading
+import time
+import unicodedata
+
+from .store import OAuthStore, StoreError, _OpaqueSecret
+
+
+class MCPTokenStore(OAuthStore):
+    """Scoped opaque bearer tokens; persistent authority follows the local admin."""
+
+    DB_NAME = "agent-tokens.sqlite3"
+    MARKER_NAME = "agent-tokens.json"
+    KEY_NAME = "agent-tokens.key"
+    LOCK_NAME = "agent-tokens.lock"
+    _COEXISTING_FILES = frozenset(
+        {
+            OAuthStore.DB_NAME,
+            OAuthStore.DB_NAME + "-journal",
+            OAuthStore.DB_NAME + "-wal",
+            OAuthStore.DB_NAME + "-shm",
+            OAuthStore.MARKER_NAME,
+            OAuthStore.KEY_NAME,
+            OAuthStore.LOCK_NAME,
+        }
+    )
+    PREFIX = "ohmcp_agent_"
+    _SCHEMA = """
+        CREATE TABLE meta (name TEXT PRIMARY KEY, value TEXT NOT NULL);
+        CREATE TABLE agent_tokens (id TEXT PRIMARY KEY, name TEXT NOT NULL,
+                                  token_hash TEXT NOT NULL UNIQUE, resource TEXT NOT NULL,
+                                  created_at REAL NOT NULL, expires_at REAL NOT NULL,
+                                  last_used_at REAL);
+        CREATE INDEX agent_tokens_expiry ON agent_tokens(expires_at);
+    """
+    _TABLE_SQL = {
+        statement.strip().split()[2]: " ".join(statement.split())
+        for statement in _SCHEMA.split(";")
+        if statement.strip().startswith("CREATE TABLE ")
+    }
+
+    def __init__(self, directory, credential_getter, *, max_tokens=128, clock=time.time):
+        if type(max_tokens) is not int or not 1 <= max_tokens <= 4096:
+            raise StoreError("invalid_request")
+        directory = Path(directory)
+        directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        self._private(directory, directory=True)
+        self.max_tokens = max_tokens
+        super().__init__(directory, credential_getter, clock=clock)
+        try:
+            # Only the startup owner changes this persisted quota. Existing-only
+            # WebUI handles must not silently replace a stricter runtime limit.
+            with self._transaction(auth=False) as db:
+                db.execute(
+                    "INSERT OR REPLACE INTO meta VALUES ('token_limit',?)", (str(max_tokens),)
+                )
+        except BaseException:
+            self.close()
+            raise
+
+    @classmethod
+    def open_existing(
+        cls, directory, credential_getter, *, readonly=False, max_tokens=128, clock=time.time
+    ):
+        if type(max_tokens) is not int or not 1 <= max_tokens <= 4096:
+            raise StoreError("invalid_request")
+        try:
+            cls._private(Path(directory), directory=True, repair=False)
+        except OSError:
+            raise StoreError("state_invalid") from None
+        self = super().open_existing(
+            Path(directory), credential_getter, readonly=readonly, clock=clock
+        )
+        self.max_tokens = max_tokens
+        self._work_context = threading.local()
+        return self
+
+    @contextmanager
+    def _locked(self):
+        context = getattr(self, "_work_context", None)
+        if context is not None and getattr(context, "budget", None) is not None:
+            with super()._locked():
+                yield
+        else:
+            if context is None:
+                self._work_context = threading.local()
+            with self.bounded(threading.Event(), time.monotonic() + 1):
+                with super()._locked():
+                    yield
+
+    def _connect(self, readonly=False):
+        context = getattr(self, "_work_context", None)
+        if context is not None and getattr(context, "budget", None) is not None:
+            return super()._connect(readonly)
+        if context is None:
+            self._work_context = threading.local()
+        with self.bounded(threading.Event(), time.monotonic() + 1):
+            return super()._connect(readonly)
+
+    def _revision(self):
+        try:
+            credential = self.credential_getter()
+            if isinstance(credential, str) and credential.strip():
+                return hmac.new(
+                    self._key, b"agent-admin-credential\0" + credential.encode(), hashlib.sha256
+                ).hexdigest()
+        except Exception:
+            pass
+        return "unavailable"
+
+    def _sync_credential(self, db):
+        revision = self._revision()
+        row = db.execute("SELECT value FROM meta WHERE name='credential_revision'").fetchone()
+        if self._readonly:
+            if (
+                revision == "unavailable"
+                or row is None
+                or not hmac.compare_digest(row[0], revision)
+            ):
+                raise StoreError("credential_unavailable")
+            return
+        if row is None or not hmac.compare_digest(row[0], revision):
+            db.execute("DELETE FROM agent_tokens")
+            db.execute("INSERT OR REPLACE INTO meta VALUES ('credential_revision',?)", (revision,))
+        if revision == "unavailable":
+            raise StoreError("credential_unavailable")
+
+    def _cleanup(self, db):
+        db.execute("DELETE FROM agent_tokens WHERE expires_at<=?", (self.clock(),))
+
+    @staticmethod
+    def _metadata(row):
+        return {
+            "id": row["id"],
+            "name": row["name"],
+            "scope": "openhop:read",
+            "created_at": float(row["created_at"]),
+            "expires_at": float(row["expires_at"]),
+            "last_used_at": float(row["last_used_at"]) if row["last_used_at"] is not None else None,
+        }
+
+    def issue(self, name, resource, expires_days=365):
+        self._resource(resource)
+        if type(name) is not str or any(
+            unicodedata.category(char).startswith("C") for char in name
+        ):
+            raise StoreError("invalid_request")
+        name = name.strip()
+        if (
+            type(name) is not str
+            or not 1 <= len(name) <= 128
+            or not name.strip()
+            or any(ord(char) < 32 or ord(char) == 127 for char in name)
+            or type(expires_days) is not int
+            or not 1 <= expires_days <= 365
+        ):
+            raise StoreError("invalid_request")
+        with self._transaction() as db:
+            limit = db.execute("SELECT value FROM meta WHERE name='token_limit'").fetchone()
+            if limit is None or not 1 <= int(limit[0]) <= 4096:
+                raise StoreError("state_invalid")
+            if db.execute("SELECT COUNT(*) FROM agent_tokens").fetchone()[0] >= min(
+                self.max_tokens, int(limit[0])
+            ):
+                raise StoreError("quota_exceeded")
+            now = float(self.clock())
+            token = _OpaqueSecret(self.PREFIX + secrets.token_urlsafe(32))
+            row = {
+                "id": "agent_" + secrets.token_urlsafe(24),
+                "name": name,
+                "token_hash": self._hash("agent-token", token),
+                "resource": resource,
+                "created_at": now,
+                "expires_at": now + expires_days * 86400,
+                "last_used_at": None,
+            }
+            db.execute("INSERT INTO agent_tokens VALUES (?,?,?,?,?,?,?)", tuple(row.values()))
+            return {"token": token, "token_info": self._metadata(row)}
+
+    def list_tokens(self):
+        with self._transaction() as db:
+            return [
+                self._metadata(row)
+                for row in db.execute(
+                    "SELECT * FROM agent_tokens WHERE expires_at>? ORDER BY created_at,id",
+                    (self.clock(),),
+                )
+            ]
+
+    def revoke(self, token_id):
+        with self._transaction() as db:
+            return db.execute("DELETE FROM agent_tokens WHERE id=?", (token_id,)).rowcount > 0
+
+    def verify(self, token, resource):
+        if not isinstance(token, str) or not token.startswith(self.PREFIX) or len(token) > 256:
+            return None
+        try:
+            return self._verify(token, resource)
+        except StoreError:
+            return None
+
+    # Recheck after the existing five-tool worker's queue wait, independently
+    # of SDK authentication-context caching.
+    verify_access = verify
+
+    def _verify(self, token, resource):
+        with self._transaction() as db:
+            row = db.execute(
+                "SELECT * FROM agent_tokens WHERE token_hash=? AND resource=? AND expires_at>?",
+                (self._hash("agent-token", token), resource, self.clock()),
+            ).fetchone()
+            if row is None:
+                return None
+            now = self.clock()
+            if not self._readonly and (
+                row["last_used_at"] is None or now - row["last_used_at"] >= 60
+            ):
+                db.execute("UPDATE agent_tokens SET last_used_at=? WHERE id=?", (now, row["id"]))
+            return {
+                "grant_id": row["id"],
+                "client_id": row["id"],
+                "resource": row["resource"],
+                "scopes": ["openhop:read"],
+                "subject": "local:admin",
+                "expires_at": row["expires_at"],
+            }

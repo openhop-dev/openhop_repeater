@@ -31,6 +31,7 @@ from repeater.companion.utils import (
 )
 from repeater.config import resolve_storage_dir, validate_fabric_config
 from repeater.handler_helpers.acl import role_name as acl_role_name
+from repeater.mcp.config import ConfigError as MCPConfigError, parse_settings as parse_mcp_settings
 from repeater.modem_config import (
     LEGACY_MODEM_RADIO_TYPES,
     normalize_modem_config,
@@ -44,6 +45,7 @@ from .auth.middleware import require_auth
 from .auth_endpoints import AuthAPIEndpoints
 from .cad_calibration_engine import CADCalibrationEngine
 from .companion_endpoints import CompanionAPIEndpoints
+from .mcp_endpoints import MCPAdminAPI
 from .plugin_endpoints import PluginAPIEndpoints
 from .update_endpoints import UpdateAPIEndpoints
 
@@ -277,6 +279,9 @@ class APIEndpoints:
 
         # Create nested plugins object for /api/plugins/* routes
         self.plugins = PluginAPIEndpoints(self.config, self._config_path)
+
+        # Owner management is separate from the agent-facing MCP listener.
+        self.mcp = MCPAdminAPI(self.config, self.config_manager, daemon_instance, self._config_path)
 
     def _is_cors_enabled(self):
         return self.config.get("web", {}).get("cors_enabled", False)
@@ -9111,6 +9116,26 @@ class APIEndpoints:
                     else:
                         imported_radio_tcp.pop("token", None)
 
+            # MCP is an authenticated-only addition to the import surface.
+            # Validate the exact prospective shallow merge before any legacy
+            # import mutations; inactive/absent MCP must not affect old restores.
+            if "mcp" in imported_config:
+                if not request_user:
+                    cherrypy.response.status = 403
+                    return self._error("Authentication is required to import MCP configuration")
+                prospective_mcp = copy.deepcopy(self.config)
+                incoming_mcp = imported_config["mcp"]
+                current_mcp = prospective_mcp.get("mcp")
+                if isinstance(incoming_mcp, dict) and isinstance(current_mcp, dict):
+                    current_mcp.update(incoming_mcp)
+                else:
+                    prospective_mcp["mcp"] = copy.deepcopy(incoming_mcp)
+                try:
+                    parse_mcp_settings(prospective_mcp)
+                except MCPConfigError as exc:
+                    cherrypy.response.status = 400
+                    return {"success": False, "error": str(exc), "error_code": exc.code}
+
             # Sections we allow to be imported
             ALLOWED_SECTIONS = {
                 "repeater",
@@ -9134,6 +9159,7 @@ class APIEndpoints:
                 "glass",
                 "logging",
                 "radio_type",
+                "mcp",
             }
 
             # Structural check first, before anything is written. The loop below
@@ -9182,6 +9208,9 @@ class APIEndpoints:
                 except ValueError as exc:
                     return self._error(str(exc))
 
+            # Only the new MCP import path is staged transactionally. Legacy
+            # imports retain their existing callbacks/merge semantics.
+            import_target = copy.deepcopy(self.config) if "mcp" in imported_config else self.config
             updated_sections = []
             restart_required = False
 
@@ -9256,29 +9285,30 @@ class APIEndpoints:
                     "radio_type",
                     "mqtt_brokers",
                     "letsmesh",
+                    "mcp",
                 }:
                     restart_required = True
 
                 if section == "radio_type":
                     # radio_type is a top-level scalar, not a dict
-                    self.config[section] = value
+                    import_target[section] = value
                 elif section == "radios":
                     # Multi-radio list must replace wholesale (never dict-merge).
                     # Allow null/[] to clear multi-radio mode and fall back to
                     # legacy top-level radio_type/radio/sx1262/....
                     if value is None:
-                        self.config.pop("radios", None)
+                        import_target.pop("radios", None)
                     elif isinstance(value, list):
-                        self.config["radios"] = value
+                        import_target[section] = value
                     else:
                         return self._error("radios must be a list or null")
                 else:
-                    if section not in self.config:
-                        self.config[section] = {}
-                    if isinstance(value, dict) and isinstance(self.config[section], dict):
-                        self.config[section].update(value)
+                    if section not in import_target:
+                        import_target[section] = {}
+                    if isinstance(value, dict) and isinstance(import_target[section], dict):
+                        import_target[section].update(value)
                     else:
-                        self.config[section] = value
+                        import_target[section] = value
 
                 updated_sections.append(section)
 
@@ -9289,18 +9319,36 @@ class APIEndpoints:
             # Partial first-run restores must still allow the existing wizard;
             # finish provisioning once credentials have actually been supplied.
             # setup_completed is deliberately not an importable section.
-            if request_user or not self._setup_status_from_config(self.config)[0]:
-                self.config["setup_completed"] = True
+            if request_user or not self._setup_status_from_config(import_target)[0]:
+                import_target["setup_completed"] = True
 
-            # Persist and live-reload
-            self.config_manager.update_and_save(
-                updates={},  # Already applied above
-                live_update=True,
-                live_update_sections=updated_sections,
-            )
-
-            # Save to file (update_and_save with empty updates may not save)
-            saved = self.config_manager.save_to_file()
+            if "mcp" in imported_config:
+                # One real ConfigManager transaction: failures leave both disk
+                # and shared credentials/settings untouched, and never live apply.
+                updates = {section: import_target.get(section) for section in updated_sections}
+                if "setup_completed" in import_target:
+                    updates["setup_completed"] = import_target["setup_completed"]
+                result = self.config_manager.update_and_save(
+                    updates=updates,
+                    live_update=True,
+                    live_update_sections=updated_sections,
+                )
+                if not result.get("saved"):
+                    cherrypy.response.status = 500
+                    return {
+                        "success": False,
+                        "saved": False,
+                        "error": result.get("error", "Failed to save imported MCP configuration"),
+                    }
+                saved = True
+            else:
+                # Preserve pre-existing legacy import persistence behavior.
+                self.config_manager.update_and_save(
+                    updates={},  # Already applied above
+                    live_update=True,
+                    live_update_sections=updated_sections,
+                )
+                saved = self.config_manager.save_to_file()
 
             return {
                 "success": True,

@@ -6,6 +6,7 @@ import secrets
 import sqlite3
 import threading
 import time
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -692,6 +693,14 @@ def _packet_stats_by_radio(groups, resolver: RadioResolver) -> Tuple[dict, dict]
     }
 
 
+class MonitoringStorageError(Exception):
+    """Strict read failures, separate from legacy storage's empty-on-error APIs."""
+
+    def __init__(self, code="unavailable"):
+        self.code = code if code in ("unavailable", "timeout", "cancelled") else "unavailable"
+        super().__init__(self.code)
+
+
 class SQLiteHandler:
     def __init__(self, storage_dir: Path):
         self.storage_dir = storage_dir
@@ -755,6 +764,149 @@ class SQLiteHandler:
             conn.execute("PRAGMA busy_timeout=5000")
             self._local.conn = conn
         return conn
+
+    @contextmanager
+    def monitoring_read_connection(self, *, cancel_event, deadline):
+        """Own one existing-file-only connection in this worker, and always close it.
+
+        No persistent/thread-local connection, schema creation, WAL-mode change or
+        migration is permitted on this path. Busy waits and VM execution are bounded.
+        """
+        conn = None
+        try:
+            remaining = deadline - time.monotonic()
+            if cancel_event.is_set():
+                raise MonitoringStorageError("cancelled")
+            if remaining <= 0:
+                raise MonitoringStorageError("timeout")
+            uri = Path(self.sqlite_path).resolve().as_uri() + "?mode=ro"
+            conn = sqlite3.connect(uri, uri=True, timeout=min(0.05, remaining))
+            conn.row_factory = sqlite3.Row
+            conn.set_progress_handler(
+                lambda: int(cancel_event.is_set() or time.monotonic() >= deadline), 1000
+            )
+            conn.execute("PRAGMA query_only=ON")
+            yield conn
+            if cancel_event.is_set():
+                raise MonitoringStorageError("cancelled")
+            if time.monotonic() >= deadline:
+                raise MonitoringStorageError("timeout")
+        except (sqlite3.Error, OSError, ValueError):
+            code = (
+                "cancelled"
+                if cancel_event.is_set()
+                else "timeout"
+                if time.monotonic() >= deadline
+                else "unavailable"
+            )
+            raise MonitoringStorageError(code) from None
+        finally:
+            if conn is not None:
+                # close rolls back any still-open read transaction, including on
+                # progress-handler interrupts. It must run on the owning thread.
+                conn.close()
+
+    def query_packet_metadata(
+        self,
+        *,
+        start_timestamp,
+        end_timestamp,
+        packet_type=None,
+        route=None,
+        limit=50,
+        cancel_event,
+        deadline,
+    ) -> dict:
+        """Strict half-open metadata-only SQL read; never deserialize packet bodies."""
+        if type(limit) is not int or not 1 <= limit <= 1000:
+            raise ValueError("invalid row limit")
+        with self.monitoring_read_connection(cancel_event=cancel_event, deadline=deadline) as conn:
+            rows = conn.execute(
+                """SELECT id, timestamp, type, route, length, rssi, snr, score,
+                    transmitted, is_duplicate, payload_length,
+                    substr(packet_hash,1,64) AS packet_hash,
+                    substr(rx_radio_id,1,128) AS rx_radio_id,
+                    substr(tx_radio_id,1,128) AS tx_radio_id,
+                    CASE WHEN drop_reason IS NULL OR drop_reason = '' THEN NULL
+                         WHEN drop_reason IN ('Duplicate', 'No TX mode', 'Repeat disabled',
+                              'Duty cycle limit', 'Empty payload', 'Path too long',
+                              'Invalid advert packet', 'Direct: no path', 'Direct: not for us',
+                              'Max flood hops limit reached', 'Path hop count at maximum',
+                              'Marked do not retransmit', 'Unscoped flood policy disabled',
+                              'Transport code not allowed to flood', 'Multipart')
+                         THEN drop_reason ELSE 'Other recorded reason' END AS drop_reason
+                    FROM packets WHERE timestamp >= ? AND timestamp < ?
+                        AND (? IS NULL OR type = ?) AND (? IS NULL OR route = ?)
+                    ORDER BY timestamp DESC, id DESC LIMIT ?""",
+                (start_timestamp, end_timestamp, packet_type, packet_type, route, route, limit + 1),
+            ).fetchall()
+            return {"packets": [dict(row) for row in rows[:limit]], "truncated": len(rows) > limit}
+
+    def get_monitoring_traffic(
+        self,
+        *,
+        start_timestamp,
+        end_timestamp,
+        limit=50,
+        cancel_event,
+        deadline,
+    ) -> dict:
+        """Coherent uncached record counts; local TX is not end-to-end receipt."""
+        if type(limit) is not int or not 1 <= limit <= 1000:
+            raise ValueError("invalid row limit")
+        params = (start_timestamp, end_timestamp)
+        with self.monitoring_read_connection(cancel_event=cancel_event, deadline=deadline) as conn:
+            conn.execute("BEGIN")
+            totals = dict(
+                conn.execute(
+                    """SELECT COUNT(*) AS record_count, MAX(timestamp) AS last_observed_timestamp,
+                    COALESCE(SUM(CASE WHEN transmitted=1 THEN 1 ELSE 0 END),0)
+                        AS local_tx_recorded_count,
+                    COALESCE(SUM(CASE WHEN transmitted=0 THEN 1 ELSE 0 END),0)
+                        AS not_transmitted_count,
+                    COALESCE(SUM(CASE WHEN is_duplicate=1 THEN 1 ELSE 0 END),0)
+                        AS duplicate_count
+                    FROM packets WHERE timestamp >= ? AND timestamp < ?""",
+                    params,
+                ).fetchone()
+            )
+            types = conn.execute(
+                """SELECT type AS packet_type, COUNT(*) AS record_count FROM packets
+                    WHERE timestamp >= ? AND timestamp < ? GROUP BY type
+                    ORDER BY record_count DESC, type LIMIT ?""",
+                (*params, limit + 1),
+            ).fetchall()
+            drops = conn.execute(
+                """SELECT CASE WHEN drop_reason IS NULL OR drop_reason='' THEN 'No recorded reason'
+                    WHEN drop_reason IN ('Duplicate', 'No TX mode', 'Repeat disabled',
+                        'Duty cycle limit', 'Empty payload', 'Path too long', 'Invalid advert packet',
+                        'Direct: no path', 'Direct: not for us', 'Max flood hops limit reached',
+                        'Path hop count at maximum', 'Marked do not retransmit',
+                        'Unscoped flood policy disabled', 'Transport code not allowed to flood',
+                        'Multipart') THEN drop_reason ELSE 'Other recorded reason' END AS reason,
+                    COUNT(*) AS record_count FROM packets
+                    WHERE timestamp >= ? AND timestamp < ? AND transmitted=0
+                    GROUP BY reason ORDER BY record_count DESC, reason LIMIT ?""",
+                (*params, limit + 1),
+            ).fetchall()
+            radios = conn.execute(
+                """SELECT substr(rx_radio_id,1,128) AS rx_radio_id,
+                    substr(tx_radio_id,1,128) AS tx_radio_id,
+                    CASE WHEN transmitted=1 THEN 1 ELSE 0 END AS local_tx_recorded,
+                    COUNT(*) AS record_count FROM packets
+                    WHERE timestamp >= ? AND timestamp < ?
+                    GROUP BY substr(rx_radio_id,1,128), substr(tx_radio_id,1,128), transmitted
+                    ORDER BY record_count DESC, rx_radio_id, tx_radio_id, transmitted LIMIT ?""",
+                (*params, limit + 1),
+            ).fetchall()
+            conn.commit()
+            return {
+                "totals": totals,
+                "packet_types": [dict(row) for row in types[:limit]],
+                "not_transmitted_reasons": [dict(row) for row in drops[:limit]],
+                "radios": [dict(row) for row in radios[:limit]],
+                "truncated": any(len(rows) > limit for rows in (types, drops, radios)),
+            }
 
     def store_usage_buckets(self, buckets: list) -> None:
         """Add a batch of minute deltas atomically; callers must not replay batches."""

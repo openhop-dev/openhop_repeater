@@ -10,6 +10,7 @@ from typing import Any, Dict, List, Optional
 import yaml
 
 from repeater.logging_utils import normalize_log_level
+from repeater.mcp.config import ConfigError as MCPConfigError, parse_settings as parse_mcp_settings
 from repeater.modem_config import normalize_modem_config_in_place
 
 logger = logging.getLogger("ConfigManager")
@@ -645,7 +646,14 @@ class ConfigManager:
     @staticmethod
     def _apply_updates(config: dict, updates: dict) -> None:
         for section, values in updates.items():
-            if isinstance(values, dict):
+            if (
+                section == "mcp"
+                and isinstance(values, dict)
+                and not isinstance(config.get(section), dict)
+            ):
+                # Explicit MCP edits can repair an invalid optional-startup root.
+                config[section] = dict(values)
+            elif isinstance(values, dict):
                 config.setdefault(section, {}).update(values)
             else:
                 config[section] = values
@@ -684,6 +692,12 @@ class ConfigManager:
 
             # Update each section
             for section in sections:
+                if section == "mcp":
+                    # Desired state is persisted, but active settings/listeners
+                    # are immutable for this daemon lifecycle. Never live rebind.
+                    logger.info("MCP configuration change detected; service restart required")
+                    live_update_ok = False
+                    continue
                 if section in self.config:
                     if section not in daemon_config:
                         daemon_config[section] = {}
@@ -813,6 +827,16 @@ class ConfigManager:
                 updates = copy.deepcopy(updates)
                 candidate = copy.deepcopy(self.config)
                 self._apply_updates(candidate, updates)
+                if "mcp" in updates:
+                    # Optional startup validation must not become a global config
+                    # load failure. Explicit MCP edits, however, validate before
+                    # the persistence commit or shared-state publication.
+                    try:
+                        parse_mcp_settings(candidate)
+                    except MCPConfigError as exc:
+                        result["error"] = str(exc)
+                        result["error_code"] = exc.code
+                        return result
                 result["saved"] = self._persist_config(candidate)
 
                 if not result["saved"]:
@@ -828,9 +852,14 @@ class ConfigManager:
                     # Auto-detect sections if not specified
                     if live_update_sections is None:
                         live_update_sections = list(updates.keys())
+                    elif "mcp" in updates and "mcp" not in live_update_sections:
+                        live_update_sections = [*live_update_sections, "mcp"]
 
                     result["live_updated"] = self.live_update_daemon(live_update_sections)
 
+                if "mcp" in updates:
+                    result["restart_required"] = True
+                    result["live_updated"] = False
                 result["success"] = result["saved"]
                 return result
 

@@ -1,6 +1,7 @@
 FROM python:3.12-slim-bookworm
 
 ARG PACKAGE_VERSION=1.0.5
+ARG INSTALL_MCP=1
 ARG USER=repeater
 ARG GROUP=repeater
 ARG PUID=15888
@@ -65,7 +66,7 @@ RUN mkdir -p ${INSTALL_DIR} ${CONFIG_DIR} ${DATA_DIR} \
 WORKDIR ${INSTALL_DIR}
 
 # Copy source
-COPY repeater ./repeater
+COPY --chown=${USER}:${GROUP} repeater ./repeater
 COPY pyproject.toml .
 COPY config.yaml.example .
 COPY radio-presets.json .
@@ -76,7 +77,11 @@ COPY docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
 USER ${USER}
 
 # Install package
-RUN pip install --no-cache-dir ".[rrd]"
+RUN if [ "${INSTALL_MCP}" = "1" ]; then \
+        pip install --no-cache-dir ".[rrd,mcp]"; \
+    else \
+        pip install --no-cache-dir ".[rrd]"; \
+    fi
 
 USER root
 

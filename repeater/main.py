@@ -107,6 +107,10 @@ class RepeaterDaemon:
         self.identity_manager = None
         self.config_manager = None
         self.http_server = None
+        # SDK imports and state creation are deferred until enabled startup.
+        from repeater.mcp import OptionalMCPService
+
+        self.mcp_service = OptionalMCPService(self)
         self.trace_helper = None
         self.advert_helper = None
         self.discovery_helper = None
@@ -341,16 +345,21 @@ class RepeaterDaemon:
 
         logger.info(f"Initializing repeater: {self.config['repeater']['node_name']}")
 
-        try:
-            from repeater.service_utils import ensure_plugin_manager_service
+        # Embedders/isolated instances may explicitly prohibit service bootstrap.
+        # Only a literal true permits host service operations; default preserves
+        # packaged-install behavior without making a test depend on host layout.
+        bootstrap = (self.config.get("services") or {}).get("plugin_manager", {})
+        if isinstance(bootstrap, dict) and bootstrap.get("enabled", True) is True:
+            try:
+                from repeater.service_utils import ensure_plugin_manager_service
 
-            ok, msg = ensure_plugin_manager_service()
-            if ok:
-                logger.info("Plugin-manager bootstrap: %s", msg)
-            else:
-                logger.warning("Plugin-manager bootstrap: %s", msg)
-        except Exception as exc:  # pragma: no cover - defensive safeguard
-            logger.warning("Plugin-manager bootstrap check raised an exception: %s", exc)
+                ok, msg = ensure_plugin_manager_service()
+                if ok:
+                    logger.info("Plugin-manager bootstrap: %s", msg)
+                else:
+                    logger.warning("Plugin-manager bootstrap: %s", msg)
+            except Exception as exc:  # pragma: no cover - defensive safeguard
+                logger.warning("Plugin-manager bootstrap check raised an exception: %s", exc)
 
         # -----------------------------------------------
         # Get the actual Network IP Address
@@ -1566,6 +1575,7 @@ class RepeaterDaemon:
             stats["sensors"] = self.sensor_manager.get_summary()
 
         stats["radio_status"] = self.radio_status
+        stats["mcp"] = self.mcp_service.health(details=True)
         stats["modem_disconnected"] = disconnected_modems(self.config, self.radio)
         if self.radio_error:
             stats["radio_error"] = self.radio_error
@@ -2036,6 +2046,7 @@ class RepeaterDaemon:
             return
         logger.info(f"Received signal {sig.name}, shutting down...")
         self._stop_requested = True
+        self.mcp_service.stop_admission()
         # Unwind run() *cooperatively* rather than cancelling it: stopping the
         # dispatcher makes run_forever() return, and run()'s finally then does
         # the cleanup inside a task that is not being cancelled.
@@ -2084,6 +2095,10 @@ class RepeaterDaemon:
             return
         self._shutdown_started = True
         logger.info("Shutdown: stopping services and releasing hardware")
+
+        # Drain optional readers before taking away the caches/storage they own.
+        self.mcp_service.stop_admission()
+        await self._shutdown_step("mcp service", self.mcp_service.stop(), timeout=25)
 
         # Stop the dispatcher first so RX stops before its radio is taken away.
         if self.dispatcher is not None and hasattr(self.dispatcher, "stop"):
@@ -2244,6 +2259,8 @@ class RepeaterDaemon:
 
         try:
             await self.initialize()
+            if self._stop_requested:
+                return
 
             # Start HTTP stats server
             http_config = self.config.get("http", {})
@@ -2274,26 +2291,33 @@ class RepeaterDaemon:
 
             current_loop = asyncio.get_event_loop()
 
-            self.http_server = HTTPStatsServer(
-                host=http_host,
-                port=http_port,
-                stats_getter=self.get_stats,
-                node_name=node_name,
-                pub_key=pub_key_formatted,
-                send_advert_func=self.send_advert,
-                config=self.config,
-                event_loop=current_loop,
-                daemon_instance=self,
-                config_path=getattr(self, "config_path", "/etc/openhop_repeater/config.yaml"),
-            )
-
             if http_enabled:
+                self.http_server = HTTPStatsServer(
+                    host=http_host,
+                    port=http_port,
+                    stats_getter=self.get_stats,
+                    node_name=node_name,
+                    pub_key=pub_key_formatted,
+                    send_advert_func=self.send_advert,
+                    config=self.config,
+                    event_loop=current_loop,
+                    daemon_instance=self,
+                    config_path=getattr(self, "config_path", "/etc/openhop_repeater/config.yaml"),
+                )
                 try:
                     self.http_server.start()
                 except Exception as e:
                     logger.error(f"Failed to start HTTP server: {e}")
             else:
                 logger.info("HTTP server startup skipped (http.enabled=false)")
+
+            await self.mcp_service.start()
+            logger.info("MCP service: %s (%s)", *self.mcp_service.health().values())
+            # A signal can stop the dispatcher while optional startup is awaiting
+            # readiness or failure cleanup. Never enter run_forever afterward:
+            # Core starts a new dispatch loop and would lose that earlier stop.
+            if self._stop_requested:
+                return
 
             # Run dispatcher (handles RX/TX via openhop_core)
             try:

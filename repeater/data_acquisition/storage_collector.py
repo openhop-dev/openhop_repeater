@@ -653,6 +653,14 @@ class StorageCollector:
     def get_packet_stats(self, hours: int = 24, radio_profiles: Optional[list] = None) -> dict:
         return self.sqlite_handler.get_packet_stats(hours, radio_profiles=radio_profiles)
 
+    def query_packet_metadata(self, **kwargs) -> dict:
+        """Strict bounded metadata projection; do not route through legacy packet decoders."""
+        return self.sqlite_handler.query_packet_metadata(**kwargs)
+
+    def get_monitoring_traffic(self, **kwargs) -> dict:
+        """Strict uncached traffic transaction, owned by its calling worker."""
+        return self.sqlite_handler.get_monitoring_traffic(**kwargs)
+
     def get_recent_packets(self, limit: int = 100) -> list:
         return self.sqlite_handler.get_recent_packets(limit)
 

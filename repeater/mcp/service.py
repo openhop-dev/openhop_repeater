@@ -1,0 +1,247 @@
+"""Owned embedded Uvicorn lifecycle, with no signal or global-loop takeover."""
+
+import asyncio
+import contextlib
+import socket
+import time
+
+import uvicorn
+
+from repeater.config import resolve_storage_dir
+from .runtime import MCPRuntime
+from .server import MCPApplication
+from .store import OAuthStore, StoreError
+from .tokens import MCPTokenStore
+from .workers import WorkerError, WorkerLane
+
+
+class EmbeddedServer(uvicorn.Server):
+    @contextlib.contextmanager
+    def capture_signals(self):
+        yield
+
+
+class MCPService:
+    def __init__(self, daemon, settings):
+        self.daemon, self.settings = daemon, settings
+        self.listener = self.store = self.server = self.task = self.runtime = self.application = (
+            None
+        )
+        self._health = {"state": "starting", "reason": "starting"}
+        self._stop_task = None
+        self._accepting = True
+        self.auth_lane = WorkerLane(
+            settings.limits.max_concurrent_auth_requests,
+            0,
+            settings.limits.oauth_request_timeout_seconds,
+            name="mcp-auth",
+            stop_requested=lambda: bool(daemon._stop_requested),
+        )
+
+    def health(self):
+        return dict(self._health)
+
+    def _check_startup(self, cancel=None, deadline=None):
+        if (
+            not self._accepting
+            or self.daemon._stop_requested
+            or (cancel is not None and cancel.is_set())
+        ):
+            raise WorkerError("cancelled")
+        if deadline is not None and time.monotonic() >= deadline:
+            raise WorkerError("timeout")
+
+    async def start(self):
+        failure_reason = "bind_failed"
+        try:
+            self._check_startup()
+
+            def bind(cancel, deadline):
+                self._check_startup(cancel, deadline)
+                family = socket.AF_INET6 if ":" in self.settings.host else socket.AF_INET
+                listener = socket.socket(family, socket.SOCK_STREAM)
+                # Publish ownership before any blocking setup or cancellable
+                # waiter can discard this worker's eventual return value.
+                self.listener = listener
+                try:
+                    self._check_startup(cancel, deadline)
+                    listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                    listener.bind((self.settings.host, self.settings.port))
+                    self._check_startup(cancel, deadline)
+                    listener.listen(64)
+                    listener.setblocking(False)
+                    self._check_startup(cancel, deadline)
+                except BaseException:
+                    listener.close()
+                    raise
+
+            await self.auth_lane.run(bind)
+            self._check_startup()
+            failure_reason = "startup_failed"
+            directory = (
+                resolve_storage_dir(
+                    self.daemon.config, config_path=getattr(self.daemon, "config_path", None)
+                )
+                / "mcp"
+            )
+
+            def credential():
+                config = self.daemon.config
+                try:
+                    value = config["repeater"]["security"]["admin_password"]
+                    return value if type(value) is str and value else None
+                except (KeyError, TypeError):
+                    return None
+
+            def initialize(cancel, deadline):
+                self._check_startup(cancel, deadline)
+                store = None
+                try:
+                    try:
+                        if self.settings.auth.mode == "token":
+                            store = MCPTokenStore(
+                                directory,
+                                credential,
+                                max_tokens=self.settings.limits.max_active_grants,
+                            )
+                        else:
+                            store = OAuthStore(
+                                directory,
+                                credential,
+                                max_clients=self.settings.limits.max_registered_clients,
+                                max_pending=self.settings.limits.max_pending_authorizations,
+                                max_grants=self.settings.limits.max_active_grants,
+                                access_seconds=self.settings.auth.access_token_minutes * 60,
+                                refresh_seconds=self.settings.auth.refresh_token_days * 86400,
+                                code_seconds=self.settings.auth.authorization_code_seconds,
+                            )
+                    except StoreError:
+                        return
+                    self.store = store
+                    self._check_startup(cancel, deadline)
+                finally:
+                    if (
+                        cancel.is_set()
+                        or not self._accepting
+                        or self.daemon._stop_requested
+                        or time.monotonic() >= deadline
+                    ):
+                        # Even if the bounded lane close has already timed out,
+                        # this last startup worker still owns eventual cleanup.
+                        try:
+                            if store is not None:
+                                store.close()
+                        finally:
+                            if self.listener is not None:
+                                self.listener.close()
+
+            await self.auth_lane.run(initialize)
+            self._check_startup()
+            if self.store is None:
+                self._health = {"state": "failed", "reason": "auth_state_unavailable"}
+                return
+            self.runtime = MCPRuntime(self.daemon, self.settings)
+            self.application = MCPApplication(
+                self.daemon, self.settings, self.store, self.auth_lane, self.runtime
+            )
+            self.server = EmbeddedServer(
+                uvicorn.Config(
+                    self.application.app,
+                    host=self.settings.host,
+                    port=self.settings.port,
+                    log_level="critical",
+                    log_config=None,
+                    access_log=False,
+                    proxy_headers=False,
+                    timeout_graceful_shutdown=1,
+                    timeout_keep_alive=2,
+                )
+            )
+
+            async def serve():
+                try:
+                    self._check_startup()
+                    await self.server.serve(sockets=[self.listener])
+                except (SystemExit, Exception):
+                    if self._accepting and not self.daemon._stop_requested:
+                        self._health = {"state": "failed", "reason": "listener_failed"}
+                finally:
+                    if self._health["state"] == "running" and self._stop_task is None:
+                        self._health = {"state": "failed", "reason": "listener_stopped"}
+                        self.stop_admission()
+                        self._stop_task = asyncio.create_task(self._close())
+
+            self._check_startup()
+            self.task = asyncio.create_task(serve(), name="openhop-mcp-listener")
+
+            async def ready():
+                while True:
+                    self._check_startup()
+                    if self.task.done():
+                        raise WorkerError("unavailable")
+                    if self.server.started:
+                        return
+                    await asyncio.sleep(0.01)
+
+            await asyncio.wait_for(ready(), 3)
+            self._check_startup()
+            if not self.task.done():
+                self._health = {"state": "running", "reason": "ready"}
+        except asyncio.CancelledError:
+            self._health = {"state": "failed", "reason": "startup_cancelled"}
+            await self.stop()
+            raise
+        except Exception:
+            if not self._accepting or self.daemon._stop_requested:
+                await self.stop()
+            else:
+                self._health = {"state": "failed", "reason": failure_reason}
+
+    def stop_admission(self):
+        self._accepting = False
+        if self._health["state"] not in ("failed", "disabled", "stopped"):
+            self._health = {"state": "stopping", "reason": "stopping"}
+        if self.runtime is not None:
+            self.runtime.stop_admission()
+        self.auth_lane.stop_admission()
+
+    async def _close(self):
+        self.stop_admission()
+        if self.server is not None:
+            self.server.should_exit = True
+        if self.task is not None and self.task is not asyncio.current_task():
+            try:
+                await asyncio.wait_for(asyncio.shield(self.task), 3)
+            except asyncio.CancelledError:
+                # A cancelled listener is finished, not a cancellation of this
+                # cleanup task. Preserve genuine cleanup cancellation otherwise.
+                if not self.task.cancelled():
+                    raise
+            except asyncio.TimeoutError:
+                self.task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await self.task
+        try:
+            if self.runtime is not None:
+                await self.runtime.close()
+        finally:
+            try:
+                await self.auth_lane.close()
+            finally:
+                # A startup worker can publish ownership after shutdown begins.
+                # Inspect both resources only after that lane has really drained.
+                # If its bound expires, the worker still owns abandonment cleanup.
+                if not self.auth_lane.active_count and not self.auth_lane.pending_count:
+                    try:
+                        if self.listener is not None:
+                            self.listener.close()
+                    finally:
+                        if self.store is not None:
+                            self.store.close()
+        if self._health["state"] not in ("failed", "disabled"):
+            self._health = {"state": "stopped", "reason": "stopped"}
+
+    async def stop(self):
+        if self._stop_task is None:
+            self._stop_task = asyncio.create_task(self._close())
+        await asyncio.shield(self._stop_task)

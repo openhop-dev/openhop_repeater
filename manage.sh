@@ -73,11 +73,16 @@ determine_package_source() {
 
 build_package_requirement() {
     local package_source=$1
+    local extras="hardware"
+
+    if [[ "${OPENHOP_INSTALL_MCP:-1}" == "1" ]]; then
+        extras="hardware,mcp"
+    fi
 
     if [[ "$package_source" == git+* ]]; then
-        printf '%s\n' "${PACKAGE_DIST_NAME}[hardware] @ ${package_source}"
+        printf '%s\n' "${PACKAGE_DIST_NAME}[${extras}] @ ${package_source}"
     else
-        printf '%s\n' "${package_source}[hardware]"
+        printf '%s\n' "${package_source}[${extras}]"
     fi
 }
 
