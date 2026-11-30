@@ -18,13 +18,16 @@ LAN tool calls remain untested. Earlier OAuth results are historical.
 - [Current acceptance gaps and historical OAuth evidence](../../docs/mcp-client-acceptance.md)
 - [Canonical configuration example](../../config.yaml.example)
 
-For normal setup, log into your existing local administrator WebUI, open
-**Configuration → Access → MCP**, enable **token** mode and save. Perform the
-ordinary service restart when required, check the effective listener is running
-and desired settings match, then create a named token. Creation is disabled
-until the running/matching token-mode checks pass. The token expires after your
+For normal setup, manually set `mcp.enabled: true`, **token** mode and the correct
+LAN `public_url` in `config.yaml`, then restart Repeater. Like GPS, the MCP tab is
+hidden while the YAML opt-in is false or absent; the WebUI has no enable toggle.
+Then open **Configuration → Access → MCP** in the existing administrator WebUI,
+check the effective listener is running and desired settings match, and create a
+named token. Creation is disabled until the running/matching token-mode checks
+pass. The token expires after your
 selected **1–365 days** (default **365**); the full secret is shown **once**.
-Token list/revoke controls remain available even while MCP is disabled.
+The tab is hidden when MCP is disabled. Existing credentials are not implicitly
+revoked; the owner list/revoke API remains available for recovery while disabled.
 
 Copy the advertised URL, for example `http://192.168.1.50:8001/mcp`, separately
 from the token. That address is illustrative; use your own repeater's private

@@ -13,6 +13,8 @@ class OptionalMCPService:
         service = self.service
         result: dict[str, object] = dict(service.health() if service is not None else self._health)
         if details:
+            config = self.daemon.config.get("mcp")
+            result["enabled"] = isinstance(config, dict) and config.get("enabled") is True
             result["effective_endpoint"] = None
             result["capability_groups"] = []
             if service is not None and result["state"] == "running":

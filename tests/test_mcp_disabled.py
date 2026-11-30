@@ -31,6 +31,10 @@ def forbidden(*args, **kwargs):
 socket.socket = forbidden
 from repeater.mcp.config import parse_settings
 assert not parse_settings(json.loads(sys.argv[2])).enabled
+from repeater.mcp import OptionalMCPService
+from types import SimpleNamespace
+wrapper = OptionalMCPService(SimpleNamespace(config=json.loads(sys.argv[2])))
+assert wrapper.health(details=True)['enabled'] is False
 assert not list(pathlib.Path('.').iterdir())
 """
     import json

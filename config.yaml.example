@@ -961,8 +961,10 @@ services:
 
 # Optional read-only MCP listener, separate from the web UI/API listener.
 # All MCP changes require a daemon restart; saving never live-rebinds a listener.
-# Normal setup: local admin WebUI -> Configuration / Access / MCP -> enable/save,
-# restart when required, then create a named token. See docs/mcp-agent-setup.md.
+# Manually set enabled: true and the correct public_url here, then restart.
+# The MCP tab is hidden when disabled or absent, like GPS. Once enabled, use
+# WebUI -> Configuration / Access / MCP for tokens and the agent setup prompt.
+# The WebUI does not toggle this YAML opt-in. See docs/mcp-agent-setup.md.
 # Manual YAML and authenticated config imports use this same schema. Legacy
 # imports omitting mcp preserve it; anonymous first-run imports cannot change it.
 # No SDK import, MCP state/key creation or listener occurs while disabled.

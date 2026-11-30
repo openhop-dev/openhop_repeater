@@ -6505,9 +6505,13 @@ components:
     MCPHealth:
       type: object
       additionalProperties: false
-      required: [state, reason, effective_endpoint, capability_groups]
-      description: Safe optional-listener lifecycle and effective validated endpoint/groups, not unapplied desired settings. No credentials or raw exceptions.
+      required: [enabled, state, reason, effective_endpoint, capability_groups]
+      description: Safe loaded-YAML opt-in plus optional-listener lifecycle and effective validated endpoint/groups. No credentials or raw exceptions.
       properties:
+        enabled:
+          type: boolean
+          default: false
+          description: True only when mcp.enabled is explicitly true in the loaded YAML configuration. Controls WebUI tab visibility independently of listener readiness.
         state:
           type: string
           enum: [disabled, starting, running, failed, stopping, stopped]

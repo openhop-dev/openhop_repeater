@@ -292,9 +292,11 @@ repository or server to install on the agent's machine, and no Core change is
 needed to connect a client.
 
 The normal profile is a direct trusted-LAN HTTP URL with a dedicated MCP token:
-log into the existing local administrator WebUI, open **Configuration → Access →
-MCP**, enable/save, perform the ordinary service restart when required, then
-create a named token. Keep the one-time token in the agent's credential store or
+manually set `mcp.enabled: true`, token mode and the advertised LAN URL in
+`config.yaml`, then restart Repeater. Like GPS, the **Configuration → Access →
+MCP** tab is hidden while disabled or absent. After opting in, use that tab to
+create a named token. The WebUI does not enable or disable MCP. Keep the one-time
+token in the agent's credential store or
 `OPENHOP_MCP_TOKEN`, not in the URL, YAML, source or chat. Copy the
 [secret-free agent setup prompt](docs/mcp-agent-setup.md#copyable-agent-setup-prompt)
 and verify an actual `get_repeater_status` call, not just discovery.
@@ -305,8 +307,8 @@ provider or SSH tunnel is required for this profile. Optional OAuth retains its
 separate transport requirements; token mode is not OAuth over plaintext HTTP.
 See the [operator guide](docs/mcp.md) and [acceptance record](docs/mcp-client-acceptance.md).
 
-These instructions describe the local uncommitted candidate, not a published
-release. LAN/native-client/full-WebUI acceptance remains pending. WebUI source
+These instructions describe an unreleased feature-branch candidate, not a published
+release. See the acceptance record for snapshot-specific verification. WebUI source
 belongs to the standalone RepeaterUI repository; backend packages still ship
 built UI assets, so a UI-source change alone does not deliver these controls.
 

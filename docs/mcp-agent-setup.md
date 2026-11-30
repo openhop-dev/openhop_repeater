@@ -1,6 +1,6 @@
 # Connect an agent to the existing LAN MCP listener
 
-This guide describes the local, uncommitted LAN-token candidate, not a published
+This guide describes the unreleased LAN-token feature branch, not a published
 release. The [acceptance record](mcp-client-acceptance.md) records passed LAN,
 packaged-WebUI and installed Hermes native-client checks, distinguishes pending
 Codex/Claude native tool calls, and keeps earlier OAuth results separate.
@@ -11,9 +11,11 @@ MCP project, start a helper server or change Core just to connect a client.
 
 ## Prepare the repeater and credential
 
-1. Log into the existing local administrator WebUI. Open **Configuration →
-   Access → MCP**, enable the token profile and save an advertised LAN URL.
-2. Perform the ordinary service restart when the UI reports one is required.
+1. Manually set `mcp.enabled: true`, `mcp.auth.mode: token` and the correct
+   advertised LAN `public_url` in the repeater's `config.yaml`.
+2. Restart Repeater, then log into its local administrator WebUI and open
+   **Configuration → Access → MCP**. Like GPS, this tab is hidden when MCP is
+   disabled or absent; there is no WebUI enable toggle.
    Check the effective listener is running in token mode and
    `restart_required` is false; saved settings alone are not effective settings.
 3. Create a named token for this agent. Expiry defaults to **365 days**, with

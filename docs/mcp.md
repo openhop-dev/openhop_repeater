@@ -20,7 +20,7 @@ unchanged: a read-only MCP interface does **not** turn an otherwise transmitting
 repeater into a no-TX installation. Use the repeater's own monitor/no-TX/null-radio
 settings for an isolated test.
 
-## Normal setup: local WebUI and a dedicated agent token
+## Normal setup: YAML opt-in, then a dedicated agent token
 
 Use the **existing repeater**, not another server on the agent machine. The native
 implementation is under [`repeater/mcp/`](../repeater/mcp/README.md) in this
@@ -29,14 +29,26 @@ repository. It needs no Core change for client connection. The normal profile is
 path **`/mcp`**. No proxy, TLS certificate, domain, external identity provider,
 public ingress or mandatory SSH tunnel is needed.
 
-1. Log into the existing local administrator WebUI and open **Configuration →
-   Access → MCP**.
-2. Enable MCP, select token mode and set the advertised URL to the repeater's
-   private address, for example `http://192.168.1.50:8001/mcp`. Save.
-3. If restart is required, perform the ordinary service restart for your
-   installation, then check the **effective** listener is running in token mode.
-   Saving settings is not a listener restart. Do not create a token against an
-   unapplied desired configuration.
+1. Manually opt in through the authoritative `config.yaml`: set `mcp.enabled`
+   to `true`, select token mode and set the advertised URL to the repeater's
+   private address. For example, update these values in its existing MCP section:
+
+   ```yaml
+   mcp:
+     enabled: true
+     public_url: "http://192.168.1.50:8001/mcp"
+     auth:
+       mode: token
+   ```
+
+   The private address is illustrative; use the repeater's actual LAN address.
+2. Restart Repeater. Like GPS, the **Configuration → Access → MCP** tab is hidden
+   when the loaded `mcp.enabled` flag is false or absent. There is no WebUI enable
+   toggle, and a saved tab or direct URL does not bypass this visibility gate.
+3. Log into the existing local administrator WebUI and open that MCP tab. Check
+   the **effective** listener is running in token mode. Opted-in startup failures
+   remain visible for diagnosis, but do not permit token creation. Saving later
+   listener settings is not a restart; apply any required restart before onboarding.
 4. Create a separate named token for each agent. The expiry defaults to **365
    days**, with an integer choice of **1–365 days**. Creation is available only
    when the effective MCP listener is running in token mode and desired settings
@@ -52,8 +64,9 @@ public ingress or mandatory SSH tunnel is needed.
 Tokens are stored as hashes, shown in full only once, expire, and can be revoked
 independently. The list/settings views do not return the secret or its hash.
 If a token is lost or exposed, revoke its ID and create a replacement; it cannot
-be recovered from the list. Listing and revocation remain available while MCP
-is disabled; neither operation enables a listener. Disabling MCP stops access
+be recovered from the list. Disabling MCP hides its tab, but the owner listing
+and revocation API remains available for recovery; neither operation enables a
+listener. Disabling MCP stops access
 but is not a substitute for revoking unwanted tokens. The tokens authorize only
 the five monitoring tools below, not RF, configuration or web/API administration.
 They are separate from OAuth grants, Web JWTs and web/API credentials.

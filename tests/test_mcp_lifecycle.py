@@ -52,6 +52,7 @@ def test_safe_mcp_health_does_not_echo_inactive_invalid_config():
     cfg["mcp"] = {"enabled": False, "public_url": "https://secret.invalid/private"}
     stats = RepeaterDaemon(cfg, radio=object()).get_stats()
     assert stats.get("mcp") == {
+        "enabled": False,
         "state": "disabled",
         "reason": "disabled",
         "effective_endpoint": None,
@@ -105,6 +106,7 @@ def test_authenticated_stats_report_effective_mcp_endpoint_not_unapplied_desired
     daemon.mcp_service.service = SimpleNamespace(health=lambda: dict(state), settings=settings)
     cfg["mcp"]["public_url"] = "https://unapplied.example/mcp"
     health = daemon.get_stats()["mcp"]
+    assert health["enabled"] is True
     assert health["effective_endpoint"] == "https://effective.example/mcp"
     assert health["capability_groups"] == ["monitoring"]
     cfg["mcp"]["permissions"] = {"monitoring": False}
