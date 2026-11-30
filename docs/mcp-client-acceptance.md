@@ -1,11 +1,33 @@
 # MCP acceptance record
 
-## Current LAN-token/WebUI candidate: locally verified, unpublished
+## Feature-branch rebase verification
 
-Verification date: **2026-11-26 UTC**. The local, **uncommitted** candidate adds the
+Verification date: **2026-11-30 UTC**. The prior LAN-token/WebUI source snapshot
+was checked byte-for-byte against its retained manifests before being committed.
+The backend feature was then rebased onto upstream `dev`
+`371cafe3fc930b06fb2f0f0802c7ef7ba44344de`; its patch was unchanged by the rebase.
+The UI upstream base remained `631472f56800a92179d3e72fefd1a0e948e48311`.
+This is an **unreleased feature branch**, not an upstream release.
+
+- Full backend suites on CPython **3.10.20** and **3.12.3** each completed with
+  **4,116 passed, 22 subtests passed**, no failures/errors/skips.
+- SDK-free configuration/disabled/owner/token-store lanes passed **350 tests**
+  on each interpreter. Ruff check/format and strict OpenAPI checks passed.
+- The first parallel 3.10 run hit an existing 200 ms wall-clock assertion in
+  `test_tx_lock.py` at 297 ms. That file and the selected-radio send path were
+  unchanged by MCP. All 17 focused lock tests and the complete serial 3.10
+  rerun passed without changing production code or relaxing the assertion.
+- Current exact source/artifact inventories and any target-canary deployment
+  receipts are retained privately. Earlier installed-image/browser/native-client
+  results below remain bound to their original snapshot; they are not a claim
+  that those acceptance runs were repeated after this rebase.
+
+## Historical LAN-token/WebUI verification
+
+Verification date: **2026-11-26 UTC**. The then-uncommitted local candidate added the
 agreed direct trusted-LAN HTTP profile (`auth.mode: token`) and local WebUI-issued,
 independently revocable agent tokens. It remains **off by default**. These are
-changed-profile results, not relabelled historical OAuth evidence. There has been
+changed-profile results, not relabelled historical OAuth evidence. At that point there had been
 no publication, new server/repository, public ingress or deployment of this
 LAN/WebUI candidate to an operator's repeater.
 
@@ -36,8 +58,8 @@ exit and PID/socket release recorded privately.
 
 - Backend base: `98444069ee49d21aff1e2a4d67a53ae7c53fecaa`, local branch
   `feat/mcp-oauth`; UI base: `631472f56800a92179d3e72fefd1a0e948e48311`,
-  local branch `feat/mcp-lan-webui`. Both contain uncommitted changes; these base
-  commits are **not** claimed as the complete tested source.
+  local branch `feat/mcp-lan-webui`. At verification both contained uncommitted changes;
+  these base commits are **not** claimed as the complete tested source.
 - Frozen build input: **425 backend source files / 278 UI source files** and
   **78 production UI assets**. Final acceptance-document updates and one UI
   test-cleanup change are recorded separately; application/package bytes did not

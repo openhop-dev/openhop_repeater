@@ -5,7 +5,7 @@ repository**. It runs as part of the Repeater daemon, with a separate Streamable
 HTTP listener. There is **no separate MCP repository or service to install on the
 agent machine**, and connecting an agent does not require a Core change.
 
-**Status:** local uncommitted candidate, not a published release. The feature is
+**Status:** unreleased feature-branch candidate, not a published release. The feature is
 **off by default**. Direct-LAN token, packaged WebUI and installed Hermes native
 client acceptance passed; see the [exact evidence and remaining client/platform
 and quality boundaries](../../docs/mcp-client-acceptance.md). Codex/Claude native

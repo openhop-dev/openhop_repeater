@@ -1,6 +1,6 @@
 # Optional MCP monitoring
 
-**Candidate status:** these are instructions for the local uncommitted candidate,
+**Candidate status:** these are instructions for the unreleased feature-branch candidate,
 not a published release. Direct-LAN tokens, the matching packaged production
 WebUI and the installed Hermes native client passed local acceptance. The
 [acceptance record](mcp-client-acceptance.md) names exact artifacts, remaining
