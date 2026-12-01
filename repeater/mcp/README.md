@@ -18,9 +18,14 @@ separate from backend source tests; earlier evidence remains historical.
 - [Acceptance status](../../docs/mcp-client-acceptance.md)
 - [Canonical configuration example](../../config.yaml.example)
 
-For normal setup, manually set `mcp.enabled: true`, the correct
-LAN `public_url` in `config.yaml`, then restart Repeater. Like GPS, the MCP tab is
+For normal setup, upgrade through the WebUI, manually set `mcp.enabled: true`
+in `config.yaml`, then restart Repeater. The listener defaults to all IPv4
+interfaces on port `8001` with path `/mcp`, and detects the local LAN connection
+URL automatically. No installation-specific IP belongs in the example defaults.
+Like GPS, the MCP tab is
 hidden while the YAML opt-in is false or absent; the WebUI has no enable toggle.
+The page's **Edit** button offers only bind-address and connection-URL overrides;
+leave the URL blank for automatic detection and restart after saving changes.
 Then open **Configuration → Access → MCP** in the existing administrator WebUI,
 check the effective listener is running and desired settings match, and create a
 named token. Select **Read-only** (default, `openhop:read`) or **Read/write**

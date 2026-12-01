@@ -11,31 +11,40 @@ bearer tokens created by the owner in the WebUI.
 
 ## Enable manually
 
-Add the following to the authoritative `config.yaml`, substituting the repeater's
-actual agent-reachable LAN address, then restart Repeater:
+After a normal WebUI upgrade, set the following in the authoritative
+`config.yaml`, then restart Repeater:
 
 ```yaml
 mcp:
   enabled: true
-  host: 0.0.0.0
-  port: 8001
-  path: /mcp
-  public_url: http://192.168.1.50:8001/mcp
 ```
 
-The address above is illustrative, not a running demo. `0.0.0.0` is a bind
-address, not an agent destination. `public_url` means the advertised resource
-URL, **not internet hosting**. It must be canonical, without credentials, query,
-fragment or a path different from `path`.
+The default listener is `0.0.0.0:8001/mcp`. Its connection URL is detected at
+startup from the local outbound-route source address, without sending a probe
+packet, querying GitHub or depending on a public-IP service. A router's public
+NAT address is not a LAN destination. Without a usable outbound route, a single
+unambiguous up LAN interface is used; otherwise detection falls back to loopback.
+Multi-network, VPN or container deployments can override the address if needed.
 
-Normal supported installations include the MCP extra; an SDK-free installation
-must install the documented `mcp` extra before enabling the listener. Installing
-it does not enable MCP. Disabled or absent configuration imports no MCP SDK,
-creates no listener and initializes no token authority.
+In **MCP → Edit**, change only **Bind address** and **Connection URL**. Leave the
+connection URL empty for automatic detection. Saving requires an explicit
+Repeater restart; it never live-rebinds the listener or enables MCP. Other
+advanced settings remain in YAML. `0.0.0.0` is a bind address, never an agent
+destination. A URL override must be canonical, without credentials, query,
+fragment or a path different from `path`; it does **not** imply internet hosting.
+
+Normal native installations/upgrades include MCP prerequisites, including the
+first upgrade made by an older WebUI updater requesting the native `hardware`
+extra. On startup, missing MCP configuration defaults are added safely with
+`enabled: false`; explicit operator values are preserved. Docker images include
+MCP by default and merge missing example keys at startup. A custom SDK-free
+installation must install the documented `mcp` extra before enabling it.
+Installed prerequisites do not enable MCP. Disabled configuration imports no MCP
+SDK, creates no listener and initializes no token authority.
 
 Like GPS, **Configuration → Access → MCP** is hidden unless the loaded YAML has
-actual boolean `mcp.enabled: true`. There is no WebUI enable toggle or server
-settings editor. An opted-in listener that fails remains visible so its status
+actual boolean `mcp.enabled: true`. There is no WebUI enable toggle. Only the
+optional connection overrides are editable. An opted-in listener that fails remains visible so its status
 can be diagnosed. YAML changes require restart; saved configuration is not proof
 that the running listener adopted it.
 
@@ -84,7 +93,11 @@ can administer tokens, owner credentials, arbitrary REST endpoints, shell
 commands, plugins, package installs, full configuration or private keys.
 Web JWTs/API keys and MCP agent tokens are separate authentication namespaces.
 Changing the local administrator credential invalidates agent-token authority.
-Changing the advertised resource URL does not rebind existing tokens to it.
+Automatic-mode tokens are tied to the local authority and MCP path, not its
+current DHCP address. They survive a newly detected IP after restart. Explicit
+URL overrides retain exact resource binding: changing an override or switching
+between an override and automatic mode does not rebind existing tokens; issue
+replacement tokens for the new resource and revoke the old ones.
 
 **HTTP does not encrypt bearer headers or results.** Use a trusted LAN only;
 never forward this port from the WAN. Local/private/CGNAT actual socket peers
@@ -139,7 +152,10 @@ MCP does not itself change the repeater's radio mode or stop ordinary RF traffic
 The existing Web API exposes owner-header-JWT-only management:
 
 - `GET /api/mcp/settings`: safe desired settings and effective runtime status.
-  This is read-only; `POST` returns `405`.
+- `POST /api/mcp/settings`: only `host` and `public_url`, both required. Saves
+  connection overrides for an already enabled installation; returns separately
+  confirmed `data.saved` and effective `runtime.restart_required`. Rejects
+  enablement, authentication-mode and unrelated settings fields.
 - `GET /api/mcp/tokens`: metadata only, never raw credentials or hashes.
 - `POST /api/mcp/create_token`: explicit `name`, `access` and optional
   `expires_days`; returns the new raw token once with no-store headers.

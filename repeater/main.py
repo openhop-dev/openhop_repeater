@@ -2369,7 +2369,18 @@ def main():
     # message; only unexpected failures get the full traceback.
     try:
         config = load_config(args.config)
-        config_path = args.config if args.config else "/etc/openhop_repeater/config.yaml"
+        config_path = (
+            args.config
+            if args.config is not None
+            else os.getenv(
+                "OPENHOP_REPEATER_CONFIG",
+                os.getenv("PYMC_REPEATER_CONFIG", "/etc/openhop_repeater/config.yaml"),
+            )
+        )
+        # Package-only WebUI upgrades cannot merge the checkout's example YAML.
+        from repeater.mcp.defaults import sync_missing_mcp_defaults
+
+        sync_missing_mcp_defaults(config_path, config)
 
         if args.log_level:
             if "logging" not in config:

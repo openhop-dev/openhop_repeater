@@ -1,5 +1,6 @@
 """Optional MCP distribution contract; never start installers or a real radio."""
 
+import ast
 import os
 import re
 import subprocess
@@ -28,7 +29,7 @@ def test_optional_mcp_extra_is_explicit_and_base_remains_sdk_free():
 
 
 @pytest.mark.parametrize(
-    "switch,extras", [(None, "hardware,mcp"), ("0", "hardware"), ("1", "hardware,mcp")]
+    "switch,extras", [(None, "hardware,mcp"), ("0", ""), ("1", "hardware,mcp")]
 )
 @pytest.mark.parametrize("source", ["/private/checkout", "git+https://example.test/repo.git@dev"])
 def test_native_requirement_builder_includes_mcp_by_default(switch, extras, source):
@@ -58,10 +59,9 @@ def test_native_requirement_builder_includes_mcp_by_default(switch, extras, sour
         timeout=5,
     )
     assert result.returncode == 0, result.stderr
+    suffix = f"[{extras}]" if extras else ""
     expected = (
-        f"openhop_repeater[{extras}] @ {source}"
-        if source.startswith("git+")
-        else f"{source}[{extras}]"
+        f"openhop_repeater{suffix} @ {source}" if source.startswith("git+") else f"{source}{suffix}"
     )
     assert result.stdout.strip() == expected
 
@@ -87,6 +87,44 @@ def test_docker_install_includes_mcp_by_default_with_sdk_free_variant(switch, ex
     assert result.returncode == 0, result.stderr
     assert result.stdout.splitlines() == ["install", "--no-cache-dir", expected]
     assert re.findall(r"^EXPOSE (.*)$", dockerfile, re.M) == ["8000"]
+
+
+def test_new_native_webui_and_both_helper_templates_select_mcp_explicitly():
+    # Inspect/evaluate requirement expressions only: never run a root installer.
+    helpers = re.findall(
+        r"<<'UPGRADEEOF'\n(.*?)\nUPGRADEEOF", (ROOT / "manage.sh").read_text(), re.S
+    )
+    assert len(helpers) == 2
+    expected = (
+        "openhop_repeater[hardware,mcp] @ "
+        "git+https://github.com/openhop-dev/openhop_repeater.git@dev"
+    )
+    for helper in helpers:
+        requirements = re.findall(r'"(openhop_repeater\[[^\]]+\] @ git\+[^"\n]+)"', helper)
+        assert len(requirements) == 1
+        assert requirements[0].replace("${CHANNEL}", "dev") == expected
+    updater = ast.parse((ROOT / "repeater/web/update_endpoints.py").read_text())
+    selections = [
+        node.value
+        for node in ast.walk(updater)
+        if isinstance(node, ast.Assign)
+        and any(
+            isinstance(target, ast.Name) and target.id == "install_spec" for target in node.targets
+        )
+    ]
+    assert len(selections) == 1
+    selection = selections[0]
+    assert isinstance(selection, ast.JoinedStr)
+    values = {"GITHUB_OWNER": "openhop-dev", "GITHUB_REPO": "openhop_repeater", "channel": "dev"}
+    parts = []
+    for part in selection.values:
+        if isinstance(part, ast.Constant):
+            parts.append(part.value)
+        else:
+            assert isinstance(part, ast.FormattedValue) and isinstance(part.value, ast.Name)
+            assert part.conversion == -1 and part.format_spec is None
+            parts.append(values[part.value.id])
+    assert "".join(parts) == expected
 
 
 def test_openapi_mcp_configuration_matches_parser_defaults_and_bounds():

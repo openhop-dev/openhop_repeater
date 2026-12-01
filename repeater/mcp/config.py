@@ -47,6 +47,16 @@ class MCPSettings:
     permissions: MCPPermissions = field(default_factory=MCPPermissions)
     limits: MCPLimits = field(default_factory=MCPLimits)
 
+    @property
+    def endpoint(self) -> str:
+        """Effective agent URL; automatic origin is resolved only at startup."""
+        return self.public_url or (self.origin + self.path if self.origin else "")
+
+    @property
+    def resource(self) -> str:
+        """Automatic authority belongs to this store, not a transient DHCP IP."""
+        return self.public_url or "http://openhop.invalid" + self.path
+
 
 _HOST_LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", re.ASCII)
 _PATH = re.compile(r"/(?:[A-Za-z0-9._~-]+/)*[A-Za-z0-9._~-]+", re.ASCII)
@@ -299,9 +309,12 @@ def parse_settings(config: dict) -> MCPSettings:
     host = _host(root.get("host", "0.0.0.0"), "host")
     port = _integer(root.get("port", 8001), "port", 1, 65535)
     path = _path(root.get("path", "/mcp"))
-    public_url, origin, public_host = _url(root.get("public_url", ""), "public_url", path=path)
     lan_cidrs = _lan_cidrs(root)
-    _token_host(public_host, lan_cidrs, "public_url")
+    public_url = root.get("public_url", "")
+    origin = ""
+    if public_url != "":
+        public_url, origin, public_host = _url(public_url, "public_url", path=path)
+        _token_host(public_host, lan_cidrs, "public_url")
     if host not in ("0.0.0.0", "::"):
         _token_host(host, lan_cidrs, "host")
     origins = _origins(root, lan_cidrs)

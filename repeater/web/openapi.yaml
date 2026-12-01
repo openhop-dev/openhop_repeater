@@ -85,6 +85,48 @@ paths:
         '403':
           description: A header Web session is required; API, query and MCP credentials are not accepted
 
+    post:
+      tags: [MCP]
+      summary: Save the MCP bind address and optional connection URL override
+      description: Requires an owner WebUI session and manual YAML opt-in already enabled. Accepts only host and public_url; an empty public_url restores automatic local-LAN detection at the next restart. Does not enable, restart or live-rebind MCP. Preserves unrelated saved configuration. A transport failure or save_unconfirmed result must not be automatically retried.
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [host, public_url]
+              properties:
+                host:
+                  type: string
+                  minLength: 1
+                  maxLength: 253
+                  description: Listener bind address; normally 0.0.0.0.
+                public_url:
+                  type: string
+                  maxLength: 2048
+                  description: Empty for automatic detection, otherwise an exact canonical agent URL with the configured path.
+      responses:
+        '200':
+          description: Connection settings saved and read back; inspect runtime.restart_required separately
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MCPConnectionSaveResponse'
+        '400':
+          description: Invalid connection values or unsupported fields
+        '401':
+          description: Missing or invalid Web session
+        '403':
+          description: Header owner Web session required
+        '409':
+          description: MCP is disabled or saved MCP configuration differs from loaded state
+        '503':
+          description: Configuration unavailable or save not confirmed; data.saved can remain true after known persistence
+
   /mcp/tokens:
     get:
       tags: [MCP]
@@ -6365,7 +6407,7 @@ components:
     MCPSettings:
       type: object
       additionalProperties: false
-      description: Safe desired-state settings from YAML. This status endpoint is read-only; supported partial configuration imports require restart. Raw agent tokens are runtime state, never configuration fields.
+      description: Safe desired-state settings from YAML. Enablement remains YAML-only. The owner connection editor can save only host/public_url and requires restart. Raw agent tokens are runtime state, never configuration fields.
       properties:
         enabled:
           type: boolean
@@ -6386,7 +6428,7 @@ components:
           type: string
           maxLength: 2048
           default: ''
-          description: Canonical agent-reachable MCP URL, normally HTTP on a private LAN address. The setting name does not imply public hosting.
+          description: Optional canonical agent-reachable MCP URL override. Empty means automatic local-LAN detection at startup; runtime.effective_endpoint is the current usable URL. The setting name does not imply public hosting.
         additional_lan_cidrs:
           type: array
           maxItems: 64
@@ -6419,6 +6461,28 @@ components:
             runtime:
               $ref: '#/components/schemas/MCPRuntime'
 
+
+    MCPConnectionSaveResponse:
+      type: object
+      required: [success, data]
+      properties:
+        success:
+          type: boolean
+        error:
+          type: string
+        error_code:
+          type: string
+        data:
+          type: object
+          required: [settings, runtime, saved]
+          properties:
+            settings:
+              $ref: '#/components/schemas/MCPSettings'
+            runtime:
+              $ref: '#/components/schemas/MCPRuntime'
+            saved:
+              type: boolean
+              description: Known persistence, not proof that a service restart occurred. Can be true in a save_unconfirmed error result.
 
     ConfigImportRequest:
       type: object
@@ -6480,7 +6544,7 @@ components:
         effective_endpoint:
           type: string
           nullable: true
-          description: Validated public resource URL of the currently running listener; null otherwise.
+          description: Validated agent connection URL of the currently running listener, automatically resolved or explicitly overridden; null otherwise.
         capability_groups:
           type: array
           maxItems: 1

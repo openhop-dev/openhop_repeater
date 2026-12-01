@@ -49,12 +49,11 @@ def test_removed_limits_are_rejected(name):
         )
 
 
-def test_settings_http_is_read_only_without_changing_disk_or_memory(admin_http):
+def test_settings_http_rejects_non_connection_edits_without_changing_disk_or_memory(admin_http):
     before_bytes = admin_http.path.read_bytes()
     before = copy.deepcopy(admin_http.config)
-    status, headers, response = admin_http.request(method="POST", body={"port": 18002})
-    assert status == 405
-    assert headers["Allow"] == "GET"
+    status, _, response = admin_http.request(method="POST", body={"port": 18002})
+    assert status == 400
     assert response["success"] is False
     assert admin_http.config == before
     assert admin_http.path.read_bytes() == before_bytes
@@ -112,8 +111,13 @@ def test_computed_origin_and_token_limits():
     assert "auth" not in asdict(settings)
 
 
-def test_read_only_status_schema_has_no_settings_save_result():
+def test_status_schema_and_narrow_connection_save_contract_are_separate():
     spec = yaml.safe_load((Path(__file__).parents[1] / "repeater/web/openapi.yaml").read_text())
-    assert set(spec["paths"]["/mcp/settings"]) == {"get"}
+    assert set(spec["paths"]["/mcp/settings"]) == {"get", "post"}
     data = spec["components"]["schemas"]["MCPSettingsResponse"]["properties"]["data"]
     assert set(data["properties"]) == {"settings", "runtime"}
+    body = spec["paths"]["/mcp/settings"]["post"]["requestBody"]["content"]["application/json"][
+        "schema"
+    ]
+    assert set(body["properties"]) == set(body["required"]) == {"host", "public_url"}
+    assert body["additionalProperties"] is False

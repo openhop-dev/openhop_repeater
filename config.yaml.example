@@ -964,7 +964,7 @@ services:
 # Token creation explicitly selects read_only (UI default) or read_write.
 # Read-write also permits allowlisted settings, duty cycle, RF saves, adverts and
 # repeater restart. No global writes-enable knob; no credentials or full-config tool.
-# Manually set enabled: true and the correct public_url here, then restart.
+# For normal LAN setup, only set enabled: true here, then restart.
 # The MCP tab is hidden when disabled or absent, like GPS. Once enabled, use
 # WebUI -> Configuration / Access / MCP for tokens and the agent setup prompt.
 # The WebUI does not toggle this YAML opt-in. See docs/mcp-agent-setup.md.
@@ -983,12 +983,13 @@ mcp:
   # fragment or reserved /authorize, /consent, /token, /register, /revoke,
   # /.well-known route trees.
   path: "/mcp"
-  # Advertised agent URL, NOT public hosting. Replace this illustrative private
-  # address with your repeater's private IP or LAN-resolvable name before enabling.
-  # Exact path required; no userinfo, query, fragment or silent normalization.
+  # Optional connection URL override; empty selects the local LAN IP at startup.
+  # No public-IP service is queried and no installation-specific IP is shipped.
+  # Use WebUI -> MCP -> Edit for bind/URL overrides on multi-network hosts.
+  # An override needs the exact path; no userinfo, query or fragment.
   # HTTP headers (including the bearer token) and results are unencrypted.
   # Direct trusted LAN only: no proxy/TLS/domain/external IdP/SSH prerequisite.
-  public_url: "http://192.168.1.50:8001/mcp"
+  public_url: ""
   # Exact canonical browser origins, at most 64; no wildcard, path or slash.
   # Leave empty for normal headerless native clients.
   # This setting does not enable web UI CORS or replace authentication.

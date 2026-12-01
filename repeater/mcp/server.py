@@ -115,7 +115,7 @@ class MCPApplication:
             max_request_body_size=settings.limits.max_request_bytes,
             transport_security=TransportSecuritySettings(
                 enable_dns_rebinding_protection=True,
-                allowed_hosts=[urlsplit(settings.public_url).netloc],
+                allowed_hosts=[urlsplit(settings.endpoint).netloc],
                 allowed_origins=[settings.origin, *settings.allowed_origins],
             ),
         )
@@ -131,7 +131,7 @@ class MCPApplication:
             return None
         if not self.settings.permissions.monitoring:
             return None
-        return self.store.verify(token, self.settings.public_url)
+        return self.store.verify(token, self.settings.resource)
 
     async def db(self, operation):
         # Preserve a safe storage reason across the generic worker's sanitization,

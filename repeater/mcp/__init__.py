@@ -18,7 +18,7 @@ class OptionalMCPService:
             result["effective_endpoint"] = None
             result["capability_groups"] = []
             if service is not None and result["state"] == "running":
-                result["effective_endpoint"] = service.settings.public_url
+                result["effective_endpoint"] = service.settings.endpoint
                 config = self.daemon.config.get("mcp")
                 config = config if isinstance(config, dict) else {}
                 permissions = config.get("permissions") or {}

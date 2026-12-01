@@ -14,6 +14,7 @@ from .server import MCPApplication
 from .store import StoreError
 from .tokens import MCPTokenStore
 from .workers import WorkerError, WorkerLane
+from .network import resolve_settings
 
 
 class EmbeddedServer(uvicorn.Server):
@@ -60,6 +61,8 @@ class MCPService:
             self._check_startup()
 
             def bind(cancel, deadline):
+                self._check_startup(cancel, deadline)
+                self.settings = resolve_settings(self.settings)
                 self._check_startup(cancel, deadline)
                 family = socket.AF_INET6 if ":" in self.settings.host else socket.AF_INET
                 listener = socket.socket(family, socket.SOCK_STREAM)

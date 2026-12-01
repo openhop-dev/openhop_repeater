@@ -10,6 +10,7 @@ import cherrypy
 import pytest
 import yaml
 
+from repeater.config_manager import ConfigManager
 from repeater.mcp import OptionalMCPService
 from repeater.web.api_endpoints import APIEndpoints
 from repeater.web.auth.cherrypy_tool import register_require_auth_tool
@@ -137,6 +138,7 @@ def test_settings_snapshot_excludes_unknown_secret_fields(admin_http):
             "auth": {"mode": "oauth", "client_secret": "synthetic-secret-that-must-not-leak"},
         }
     )
+    admin_http.path.write_text(yaml.safe_dump(admin_http.config))
     status, _, response = admin_http.request()
     assert status == 200
     assert "synthetic-secret-that-must-not-leak" not in json.dumps(response)
@@ -146,6 +148,7 @@ def test_settings_snapshot_excludes_unknown_secret_fields(admin_http):
 
 def test_settings_snapshot_excludes_credentials_embedded_in_invalid_url(admin_http):
     admin_http.config["mcp"]["public_url"] = "http://account:***@192.168.1.50:8001/mcp"
+    admin_http.path.write_text(yaml.safe_dump(admin_http.config))
     status, _, response = admin_http.request()
     assert status == 200
     assert response["data"]["settings"]["public_url"] == ""
@@ -164,7 +167,7 @@ def test_settings_snapshot_excludes_credentials_embedded_in_invalid_url(admin_ht
 def test_invalid_settings_are_rejected_without_writes(admin_http, body):
     before = admin_http.path.read_bytes()
     status, _, response = admin_http.request(method="POST", body=body)
-    assert status == 405
+    assert status == 400
     assert response["success"] is False
     assert admin_http.path.read_bytes() == before
     assert admin_http.config["mcp"] == {"enabled": False}
@@ -225,6 +228,246 @@ def test_token_management_rejects_invalid_requests_before_state_access(admin_htt
     assert status == 400
     assert response["success"] is False
     assert not (admin_http.path.parent / "state" / "mcp").exists()
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("enabled", True),
+        ("port", 9001),
+        ("path", "/other"),
+        ("permissions", {"monitoring": False}),
+        ("auth", {"mode": "oauth"}),
+    ],
+)
+def test_connection_editor_rejects_every_non_connection_field(
+    admin_http, running_token_service, field, value
+):
+    before = admin_http.path.read_bytes()
+    status, _, response = admin_http.request(
+        method="POST", body={"host": "0.0.0.0", "public_url": "", field: value}
+    )
+    assert status == 400 and response["error_code"] == "invalid_request"
+    assert admin_http.path.read_bytes() == before
+
+
+@pytest.mark.parametrize("auth,expected", [(None, 401), ("api", 403), ("bad-owner", 401)])
+def test_connection_editor_requires_the_owner_web_session(
+    admin_http, running_token_service, auth, expected
+):
+    before = admin_http.path.read_bytes()
+    status, _, _ = admin_http.request(
+        method="POST", body={"host": "0.0.0.0", "public_url": ""}, auth=auth
+    )
+    assert status == expected
+    assert admin_http.path.read_bytes() == before
+
+
+def test_connection_save_reports_known_persistence_when_readback_fails(
+    admin_http, running_token_service, monkeypatch
+):
+    original = admin_http.api.mcp._read_saved_config
+    calls = []
+
+    def readback():
+        calls.append(True)
+        if len(calls) == 2:
+            raise OSError("synthetic readback failure")
+        return original()
+
+    monkeypatch.setattr(admin_http.api.mcp, "_read_saved_config", readback)
+    status, _, response = admin_http.request(
+        method="POST", body={"host": "0.0.0.0", "public_url": ""}
+    )
+    assert status == 503 and response["success"] is False
+    assert response["error_code"] == "save_unconfirmed"
+    assert response["data"]["saved"] is True
+    assert yaml.safe_load(admin_http.path.read_text())["mcp"]["host"] == "0.0.0.0"
+    assert admin_http.config["mcp"]["host"] == "0.0.0.0"
+
+
+def test_connection_save_detaches_mcp_yaml_aliases_from_unrelated_sections(
+    admin_http, running_token_service
+):
+    import copy
+
+    admin_http.config["operator_extension"] = admin_http.config["mcp"]
+    original = copy.deepcopy(admin_http.config["operator_extension"])
+    admin_http.path.write_text(yaml.safe_dump(admin_http.config))
+    status, _, response = admin_http.request(
+        method="POST", body={"host": "0.0.0.0", "public_url": ""}
+    )
+    assert status == 200, response
+    assert yaml.safe_load(admin_http.path.read_text())["operator_extension"] == original
+    assert admin_http.config["operator_extension"] == original
+    assert admin_http.config["mcp"]["host"] == "0.0.0.0"
+
+
+def test_connection_save_preserves_new_unrelated_manual_edits(admin_http, running_token_service):
+    saved = yaml.safe_load(admin_http.path.read_text())
+    saved["operator_extension"] = {"preserve": "new manual value"}
+    admin_http.path.write_text(yaml.safe_dump(saved))
+    status, _, response = admin_http.request(
+        method="POST", body={"host": "0.0.0.0", "public_url": ""}
+    )
+    assert status == 200, response
+    assert (
+        yaml.safe_load(admin_http.path.read_text())["operator_extension"]
+        == saved["operator_extension"]
+    )
+
+
+def test_connection_save_refuses_unloaded_manual_mcp_edit(admin_http, running_token_service):
+    saved = yaml.safe_load(admin_http.path.read_text())
+    saved["mcp"]["port"] = 18002
+    admin_http.path.write_text(yaml.safe_dump(saved))
+    before = admin_http.path.read_bytes()
+    status, _, response = admin_http.request(
+        method="POST", body={"host": "0.0.0.0", "public_url": ""}
+    )
+    assert status == 409
+    assert response["error_code"] == "configuration_changed"
+    assert admin_http.path.read_bytes() == before
+    assert admin_http.config["mcp"]["port"] == 18001
+
+
+def test_connection_save_replace_failure_preserves_file_and_shared_state(
+    admin_http, running_token_service, monkeypatch
+):
+    import copy
+    import repeater.config_manager as persistence
+
+    before, memory = admin_http.path.read_bytes(), copy.deepcopy(admin_http.config)
+    monkeypatch.setattr(
+        persistence.os,
+        "replace",
+        lambda *args: (_ for _ in ()).throw(OSError("synthetic replace failure")),
+    )
+    status, _, response = admin_http.request(
+        method="POST", body={"host": "0.0.0.0", "public_url": ""}
+    )
+    assert status == 503
+    assert response["error_code"] == "save_failed"
+    assert admin_http.path.read_bytes() == before and admin_http.config == memory
+
+
+def test_connection_save_does_not_destroy_malformed_saved_yaml(admin_http, running_token_service):
+    admin_http.path.write_text("private_marker: [synthetic-private-malformed\n")
+    before = admin_http.path.read_bytes()
+    status, _, response = admin_http.request(
+        method="POST", body={"host": "0.0.0.0", "public_url": ""}
+    )
+    assert status == 503
+    assert "synthetic-private-malformed" not in json.dumps(response)
+    assert admin_http.path.read_bytes() == before
+
+
+def test_owner_saves_only_connection_overrides_without_rebinding(admin_http, running_token_service):
+    import copy
+
+    _, effective = running_token_service
+    before = copy.deepcopy(admin_http.config)
+    admin_http.path.chmod(0o640)
+    status, _, response = admin_http.request(
+        method="POST", body={"host": "0.0.0.0", "public_url": ""}
+    )
+    assert status == 200, response
+    assert response["success"] is True and response["data"]["saved"] is True
+    saved = yaml.safe_load(admin_http.path.read_text())
+    expected = copy.deepcopy(before)
+    expected["mcp"].update(host="0.0.0.0", public_url="")
+    assert saved == expected
+    assert admin_http.config == expected
+    assert admin_http.path.stat().st_mode & 0o777 == 0o640
+    assert response["data"]["settings"]["public_url"] == ""
+    assert response["data"]["runtime"]["effective_endpoint"] == effective.endpoint
+    assert response["data"]["runtime"]["restart_required"] is True
+    assert admin_http.daemon.mcp_service.service.settings is effective
+    assert (
+        admin_http.request("create_token", "POST", {"name": "Pending", "access": "read_only"})[0]
+        == 409
+    )
+
+
+def test_owner_noop_connection_save_does_not_rewrite_file(admin_http, running_token_service):
+    _, settings = running_token_service
+    before, inode = admin_http.path.read_bytes(), admin_http.path.stat().st_ino
+    status, _, response = admin_http.request(
+        method="POST", body={"host": settings.host, "public_url": settings.public_url}
+    )
+    assert status == 200
+    assert response["data"]["saved"] is True
+    assert response["data"]["runtime"]["restart_required"] is False
+    assert admin_http.path.read_bytes() == before and admin_http.path.stat().st_ino == inode
+
+
+def test_connection_editor_cannot_enable_disabled_mcp(admin_http):
+    before = admin_http.path.read_bytes()
+    status, _, response = admin_http.request(
+        method="POST", body={"host": "0.0.0.0", "public_url": ""}
+    )
+    assert status == 409
+    assert response["error_code"] == "mcp_disabled"
+    assert admin_http.path.read_bytes() == before
+    assert admin_http.daemon.mcp_service.service is None
+
+
+def test_refresh_and_token_admission_use_current_saved_mcp(admin_http, running_token_service):
+    saved = yaml.safe_load(admin_http.path.read_text())
+    saved["mcp"]["port"] = 18002
+    admin_http.path.write_text(yaml.safe_dump(saved))
+    status, _, response = admin_http.request()
+    assert status == 200
+    assert response["data"]["settings"]["port"] == 18002
+    assert response["data"]["runtime"]["restart_required"] is True
+    status, _, response = admin_http.request(
+        "create_token", "POST", {"name": "Unloaded configuration", "access": "read_only"}
+    )
+    assert status == 409 and response["error_code"] == "mcp_not_ready"
+
+
+@pytest.mark.parametrize("update", [{"enabled": False}, {"permissions": {"monitoring": False}}])
+def test_saved_reversion_cannot_hide_loaded_admission_revocation(
+    admin_http, running_token_service, update
+):
+    store, _ = running_token_service
+    previous_saved = admin_http.path.read_text()
+    manager = ConfigManager(str(admin_http.path), admin_http.config)
+    assert manager.update_and_save({"mcp": update}, live_update=False)["saved"] is True
+    # Restoring the file does not reload the live admission state.
+    admin_http.path.write_text(previous_saved)
+    status, _, snapshot = admin_http.request()
+    assert status == 200
+    assert snapshot["data"]["settings"]["enabled"] is True
+    assert snapshot["data"]["settings"]["permissions"]["monitoring"] is True
+    assert snapshot["data"]["runtime"]["restart_required"] is True
+    status, _, response = admin_http.request(
+        "create_token", "POST", {"name": "Unloaded restore", "access": "read_only"}
+    )
+    assert status == 409 and response["error_code"] == "mcp_not_ready"
+    assert store.list_tokens() == []
+
+
+def test_owner_can_issue_for_automatic_endpoint_without_false_restart(
+    admin_http, running_token_service
+):
+    from repeater.mcp.config import parse_settings
+    from repeater.mcp.network import resolve_settings
+
+    store, _ = running_token_service
+    del admin_http.config["mcp"]["public_url"]
+    admin_http.path.write_text(yaml.safe_dump(admin_http.config))
+    settings = resolve_settings(parse_settings(admin_http.config))
+    admin_http.daemon.mcp_service.service.settings = settings
+    status, _, snapshot = admin_http.request()
+    assert status == 200
+    assert snapshot["data"]["runtime"]["restart_required"] is False
+    assert snapshot["data"]["runtime"]["effective_endpoint"] == settings.endpoint
+    status, _, response = admin_http.request(
+        "create_token", "POST", {"name": "Automatic agent", "access": "read_only"}
+    )
+    assert status == 200
+    assert store.verify(response["data"]["token"], settings.resource)
 
 
 def test_mcp_management_openapi_covers_routes_and_secret_boundaries():
@@ -414,6 +657,7 @@ def test_owner_creation_respects_configured_runtime_quota_above_default(
     previous, _ = running_token_service
     previous.close()
     admin_http.config["mcp"]["limits"] = {"max_agent_tokens": 256}
+    admin_http.path.write_text(yaml.safe_dump(admin_http.config))
     settings = parse_settings(admin_http.config)
     store = MCPTokenStore(
         previous.directory,

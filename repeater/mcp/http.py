@@ -17,7 +17,7 @@ class HTTPEdge:
         self.application = application
         self.inner = application.sdk_app
         self.settings = application.settings
-        self.authority = urlsplit(self.settings.public_url).netloc
+        self.authority = urlsplit(self.settings.endpoint).netloc
         self.rpc_active = 0
 
     def _headers(self, scope):

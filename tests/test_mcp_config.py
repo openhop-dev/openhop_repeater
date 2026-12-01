@@ -46,6 +46,27 @@ def test_disabled_skips_all_inactive_field_validation_without_mutation():
     assert config["mcp"] == before
 
 
+@pytest.mark.parametrize("extra", [{}, {"public_url": ""}])
+def test_enabled_only_uses_automatic_url_without_mutating_configuration(extra):
+    from repeater.mcp.config import parse_settings
+
+    config = {"mcp": {"enabled": True, **extra}}
+    before = {"mcp": config["mcp"].copy()}
+    settings = parse_settings(config)
+    assert settings.enabled is True
+    assert (settings.host, settings.port, settings.path) == ("0.0.0.0", 8001, "/mcp")
+    assert settings.public_url == settings.origin == settings.endpoint == ""
+    assert settings.resource == "http://openhop.invalid/mcp"
+    assert config == before
+
+
+def test_explicit_url_remains_the_endpoint_and_token_resource():
+    from repeater.mcp.config import parse_settings
+
+    settings = parse_settings(_enabled())
+    assert settings.endpoint == settings.resource == "https://monitor.example/mcp"
+
+
 def _enabled(**updates):
     return {
         "mcp": {
@@ -117,7 +138,6 @@ def test_noncanonical_or_reserved_resource_paths_are_rejected(path):
 @pytest.mark.parametrize(
     "url",
     [
-        "",
         None,
         "monitor.example/mcp",
         "ftp://monitor.example/mcp",
@@ -315,8 +335,8 @@ def test_example_documents_every_supported_operator_key_and_default():
     assert set(documented) == {f.name for f in fields(MCPSettings)} - {"origin"}
     for section in ("permissions", "limits"):
         assert set(documented[section]) == {f.name for f in fields(getattr(MCPSettings(), section))}
+    assert documented["public_url"] == ""
     documented["enabled"] = True
-    documented["public_url"] = "https://monitor.example/mcp"
     settings = parse_settings(example)
     assert settings.permissions == MCPSettings().permissions
     assert settings.limits == MCPSettings().limits

@@ -7,11 +7,14 @@ are runtime state, never fields in the authoritative YAML configuration.
 import copy
 import json
 import unicodedata
-from dataclasses import asdict
+from dataclasses import asdict, replace
+from pathlib import Path
 
 import cherrypy
+import yaml
 
 from repeater.config import resolve_storage_dir
+from repeater.config_manager import ConfigManager, _CONFIG_WRITE_LOCK
 from repeater.mcp.config import ConfigError, MCPSettings, _url, parse_settings
 
 
@@ -93,10 +96,10 @@ class MCPAdminAPI:
                 result[key] = copy.deepcopy(default)
         return result
 
-    def _settings(self):
+    def _settings(self, configuration=None):
         defaults = asdict(MCPSettings())
         defaults.pop("origin", None)
-        source = self.config.get("mcp")
+        source = (self.config if configuration is None else configuration).get("mcp")
         result = self._safe_overlay(defaults, source)
         if result["public_url"]:
             try:
@@ -107,7 +110,7 @@ class MCPAdminAPI:
                 result["public_url"] = ""
         return result
 
-    def _runtime(self):
+    def _runtime(self, configuration=None):
         wrapper = getattr(self.daemon, "mcp_service", None)
         health = (
             wrapper.health(details=True)
@@ -122,9 +125,12 @@ class MCPAdminAPI:
         effective = getattr(service, "settings", None)
         running = health.get("state") == "running" and effective is not None
         try:
-            desired = parse_settings(self.config)
-            restart = (
-                not running or desired != effective
+            desired = parse_settings(self.config if configuration is None else configuration)
+            loaded = parse_settings(self.config)
+            # A disk-only restore can match startup while live admission remains
+            # revoked. Saved, loaded and immutable runtime settings must agree.
+            restart = desired != loaded or (
+                not running or desired != replace(effective, origin=desired.origin)
                 if desired.enabled
                 else service is not None and health.get("state") not in {"disabled", "stopped"}
             )
@@ -139,18 +145,108 @@ class MCPAdminAPI:
 
     @cherrypy.expose
     @cherrypy.tools.json_out()
+    @cherrypy.tools.json_in(force=False)
     def settings(self, **kwargs):
         if not self._owner():
             return self._error("owner_session_required", "Log in to the WebUI to manage MCP.", 403)
-        if cherrypy.request.method != "GET":
-            cherrypy.response.headers["Allow"] = "GET"
-            return self._error("method_not_allowed", "This endpoint requires GET.", 405)
+        if cherrypy.request.method not in {"GET", "POST"}:
+            cherrypy.response.headers["Allow"] = "GET, POST"
+            return self._error("method_not_allowed", "This endpoint requires GET or POST.", 405)
         if kwargs:
             return self._error("invalid_request", "This endpoint takes no query parameters.")
+        if cherrypy.request.method == "POST":
+            return self._save_connection(getattr(cherrypy.request, "json", None))
+        with _CONFIG_WRITE_LOCK:
+            try:
+                saved_config = self._read_saved_config()
+            except (OSError, ValueError, yaml.YAMLError):
+                return self._error(
+                    "config_unavailable", "The saved configuration could not be read.", 503
+                )
+            return {"success": True, "data": self._snapshot(saved_config)}
+
+    def _snapshot(self, configuration):
         return {
-            "success": True,
-            "data": {"settings": self._settings(), "runtime": self._runtime()},
+            "settings": self._settings(configuration),
+            "runtime": self._runtime(configuration),
         }
+
+    def _save_connection(self, body):
+        if type(body) is not dict or set(body) != {"host", "public_url"}:
+            return self._error(
+                "invalid_request", "Provide only the bind address and connection URL."
+            )
+        with _CONFIG_WRITE_LOCK:
+            source = self.config.get("mcp")
+            if not isinstance(source, dict) or source.get("enabled") is not True:
+                return self._error(
+                    "mcp_disabled", "Enable MCP in config.yaml and restart first.", 409
+                )
+            candidate = copy.deepcopy(self.config)
+            candidate["mcp"] = copy.deepcopy(source)
+            candidate["mcp"].update(body)
+            try:
+                desired = parse_settings(candidate)
+            except ConfigError as error:
+                return self._error(error.code, str(error))
+            try:
+                saved_config = self._read_saved_config()
+                if parse_settings(saved_config) != parse_settings(self.config):
+                    return self._error(
+                        "configuration_changed",
+                        "MCP configuration changed on disk. Restart to load it before editing.",
+                        409,
+                    )
+                # Validate against the actual saved web listener as well.
+                candidate = copy.deepcopy(saved_config)
+                candidate["mcp"] = copy.deepcopy(saved_config["mcp"])
+                candidate["mcp"].update(body)
+                parse_settings(candidate)
+            except ConfigError as error:
+                return self._error(error.code, str(error))
+            except (OSError, ValueError, yaml.YAMLError):
+                return self._error(
+                    "config_unavailable", "The saved configuration could not be read.", 503
+                )
+            current = self._settings()
+            if desired.host != current["host"] or desired.public_url != current["public_url"]:
+                # Stage from disk so an unrelated unloaded manual edit is not
+                # overwritten by the daemon's older in-memory configuration.
+                saved_config["mcp"] = copy.deepcopy(saved_config["mcp"])
+                manager = ConfigManager(self.config_manager.config_path, saved_config)
+                if not manager._persist_config(candidate, normalize_modem=False):
+                    return self._error(
+                        "save_failed", "Connection settings could not be saved.", 503
+                    )
+                # Break an optional YAML alias to an unrelated operator section.
+                self.config["mcp"] = {**source, **body}
+                try:
+                    observed = self._read_saved_config()
+                    if observed.get("mcp") != candidate["mcp"]:
+                        raise ValueError("superseded")
+                except (OSError, ValueError, yaml.YAMLError):
+                    response = self._error(
+                        "save_unconfirmed",
+                        "Settings were saved, but current configuration could not be confirmed. Refresh before retrying.",
+                        503,
+                    )
+                    response["data"] = {
+                        "settings": self._settings(),
+                        "runtime": self._runtime(),
+                        "saved": True,
+                    }
+                    return response
+                saved_config = observed
+            return {
+                "success": True,
+                "data": {**self._snapshot(saved_config), "saved": True},
+            }
+
+    def _read_saved_config(self):
+        value = yaml.safe_load(Path(self.config_manager.config_path).read_text(encoding="utf-8"))
+        if type(value) is not dict:
+            raise ValueError("invalid saved configuration")
+        return value
 
     @staticmethod
     def _require_post():
@@ -261,10 +357,22 @@ class MCPAdminAPI:
             return self._error(
                 "invalid_request", "Use a name of 1–128 characters and an expiry of 1–365 days."
             )
-        runtime = self._runtime()
+        with _CONFIG_WRITE_LOCK:
+            return self._issue_token(name, access, days)
+
+    def _issue_token(self, name, access, days):
+        try:
+            saved_config = self._read_saved_config()
+        except (OSError, ValueError, yaml.YAMLError):
+            return self._error(
+                "config_unavailable", "The saved configuration could not be read.", 503
+            )
+        runtime = self._runtime(saved_config)
         if (
             runtime["state"] != "running"
             or runtime["restart_required"]
+            or self._settings(saved_config)["permissions"]["monitoring"] is not True
+            or self._settings()["enabled"] is not True
             or self._settings()["permissions"]["monitoring"] is not True
         ):
             return self._error(
@@ -275,7 +383,10 @@ class MCPAdminAPI:
         try:
             result = self._store_call(
                 lambda store: store.issue(
-                    name.strip(), runtime["effective_endpoint"], access=access, expires_days=days
+                    name.strip(),
+                    self.daemon.mcp_service.service.settings.resource,
+                    access=access,
+                    expires_days=days,
                 ),
                 None,
             )

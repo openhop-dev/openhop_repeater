@@ -12,8 +12,10 @@ MCP project, start a helper server or change Core just to connect a client.
 
 ## Prepare the repeater and credential
 
-1. Manually set `mcp.enabled: true` and the correct
-   advertised LAN `public_url` in the repeater's `config.yaml`.
+1. Upgrade through the WebUI, then manually set `mcp.enabled: true` in the
+   repeater's `config.yaml`. Normal upgrades provide the disabled defaults and
+   MCP prerequisites. The LAN connection URL is detected automatically;
+   no IP address needs to be entered for normal setup.
 2. Restart Repeater, then log into its local administrator WebUI and open
    **Configuration → Access → MCP**. Like GPS, this tab is hidden when MCP is
    disabled or absent; there is no WebUI enable toggle.
@@ -36,6 +38,11 @@ UI/API, normally on port `8000`. For example, `http://192.168.1.50:8001/mcp` is
 an **illustrative private address**, not a running demo. Use the URL shown by
 your own repeater; `0.0.0.0` is a bind address, never the client destination.
 `public_url` means the advertised agent URL, **not public hosting**.
+Leave it blank for automatic detection. For a multi-network/VPN/container setup,
+the MCP page's **Edit** button permits an explicit bind address or connection URL;
+save and restart to apply. Detection uses a local route lookup, not GitHub's view
+of the router's public IP. A network without a usable route or unambiguous LAN
+interface falls back to loopback and needs an explicit override for remote use.
 
 **HTTP does not encrypt the bearer header or results.** Use only a trusted LAN
 and never forward this port from the WAN. LAN socket-peer admission and token
