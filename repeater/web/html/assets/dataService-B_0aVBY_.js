@@ -1,1 +1,0 @@
-import{t as e}from"./dataService-BkbE0PTr.js";export{e as useDataService};
