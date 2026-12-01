@@ -1,6 +1,5 @@
 """Optional MCP distribution contract; never start installers or a real radio."""
 
-import fnmatch
 import os
 import re
 import subprocess
@@ -26,13 +25,6 @@ def test_optional_mcp_extra_is_explicit_and_base_remains_sdk_free():
         re.match(r"(?:mcp|uvicorn|fastmcp)(?:\[|[=<>!~ @])", dep.lower())
         for dep in project["dependencies"]
     )
-
-
-def test_consent_template_is_explicit_package_data():
-    data = manifest()["tool"]["setuptools"]["package-data"]["repeater"]
-    template = "mcp/templates/consent.html"
-    assert (ROOT / "repeater" / template).is_file()
-    assert any(fnmatch.fnmatchcase(template, pattern) for pattern in data)
 
 
 @pytest.mark.parametrize(
@@ -100,14 +92,14 @@ def test_docker_install_includes_mcp_by_default_with_sdk_free_variant(switch, ex
 def test_openapi_mcp_configuration_matches_parser_defaults_and_bounds():
     from dataclasses import asdict
 
-    from repeater.mcp.config import MCPSettings, _AUTH_BOUNDS, _LIMIT_BOUNDS
+    from repeater.mcp.config import MCPSettings, _LIMIT_BOUNDS
 
     document = yaml.safe_load((ROOT / "repeater/web/openapi.yaml").read_text())
     schemas = document["components"]["schemas"]
     assert schemas["MCPConfig"] == {"$ref": "#/components/schemas/MCPSettings"}
     settings = schemas["MCPSettings"]
     defaults = asdict(MCPSettings())
-    defaults.pop("issuer")  # Derived from public origin, never operator-controlled.
+    defaults.pop("origin")  # Derived from public origin, never operator-controlled.
     assert set(settings["properties"]) == set(defaults)
     for name, value in defaults.items():
         field = settings["properties"][name]
@@ -117,7 +109,7 @@ def test_openapi_mcp_configuration_matches_parser_defaults_and_bounds():
             assert set(nested["properties"]) == set(value)
             for key, default in value.items():
                 assert nested["properties"][key]["default"] == default
-                bounds = (_LIMIT_BOUNDS if name == "limits" else _AUTH_BOUNDS).get(key)
+                bounds = (_LIMIT_BOUNDS if name == "limits" else {}).get(key)
                 if bounds:
                     assert (
                         nested["properties"][key]["minimum"],
@@ -195,8 +187,8 @@ def test_ci_wheel_resources_are_checked_outside_the_source_checkout():
     ]
     assert len(checks) == 1
     assert checks[0].lstrip().startswith('cd "$RUNNER_TEMP"')
-    assert "mcp/templates/consent.html" in checks[0]
-    assert "mcp/grants.py" in checks[0]
+    assert "mcp/templates/consent.html" not in checks[0]
+    assert "mcp/grants.py" not in checks[0]
 
 
 def test_docker_source_is_writable_for_unprivileged_scm_version_generation():

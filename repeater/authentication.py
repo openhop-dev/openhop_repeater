@@ -2,7 +2,7 @@
 
 The config dictionary is held by reference: ConfigManager/mesh CLI updates become
 visible without caching passwords. No service, throttle or credential copy is
-inserted into the YAML configuration. Web JWTs and MCP OAuth tokens remain the
+inserted into the YAML configuration. Web JWTs and MCP agent tokens remain the
 responsibility of their separate adapters.
 """
 

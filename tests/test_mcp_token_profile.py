@@ -27,10 +27,8 @@ def settings(**updates):
 
 def test_token_is_default_and_direct_lan_http_needs_no_tls_exception():
     value = settings()
-    assert value.auth.mode == "token"
     assert value.host == "0.0.0.0"
     assert value.public_url == RESOURCE
-    assert not value.allow_insecure_loopback
     assert value.additional_lan_cidrs == ()
     assert parse_settings({}).enabled is False
 
@@ -47,18 +45,6 @@ def test_token_is_default_and_direct_lan_http_needs_no_tls_exception():
 def test_public_literals_are_not_silently_supported_token_resources(url):
     with pytest.raises(ConfigError):
         settings(public_url=url)
-
-
-def test_explicit_oauth_keeps_strict_tls_policy():
-    with pytest.raises(ConfigError):
-        settings(auth={"mode": "oauth"})
-    value = settings(
-        auth={"mode": "oauth"},
-        host="127.0.0.1",
-        allow_insecure_loopback=True,
-        public_url="http://127.0.0.1:8001/mcp",
-    )
-    assert value.auth.mode == "oauth"
 
 
 @pytest.mark.parametrize(

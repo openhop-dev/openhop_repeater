@@ -9,7 +9,7 @@ import threading
 
 import pytest
 
-from repeater.mcp.store import OAuthStore, StoreError
+from repeater.mcp.store import StoreError
 
 
 def token_store(tmp_path, **kwargs):
@@ -81,7 +81,9 @@ def test_readonly_absent_state_and_oauth_namespace_are_preserved(tmp_path):
     with pytest.raises(StoreError):
         module.MCPTokenStore.open_existing(root, lambda: "synthetic-admin")
     assert not root.exists()
-    oauth = OAuthStore(root, lambda: "synthetic-admin")
+    root.mkdir(mode=0o700)
+    for name in ("oauth.sqlite3", "initialized.json", "epoch.key", "store.lock"):
+        (root / name).write_bytes(b"foreign-authority-untouched")
     before_oauth = snapshot(root)
     store = module.MCPTokenStore(root, lambda: "synthetic-admin")
     try:
@@ -100,11 +102,9 @@ def test_readonly_absent_state_and_oauth_namespace_are_preserved(tmp_path):
             assert snapshot(root) == before
         finally:
             inspector.close()
-        assert oauth.verify_access(issued["token"], RESOURCE) is None
         assert store.verify("unprefixed-oauth-shaped-secret", RESOURCE) is None
     finally:
         store.close()
-        oauth.close()
 
 
 def test_effective_admin_change_and_unavailability_permanently_invalidate_authority(tmp_path):
@@ -139,30 +139,6 @@ def test_writer_contention_is_bounded_for_management_handles(tmp_path):
     finally:
         db.rollback()
         db.close()
-        store.close()
-
-
-def test_token_state_uses_shared_root_and_separate_database_in_both_startup_orders(tmp_path):
-    module = importlib.import_module("repeater.mcp.tokens")
-    root = tmp_path / "mcp"
-
-    def credential():
-        return "synthetic-admin"
-
-    store = module.MCPTokenStore(root, credential)
-    try:
-        assert store.directory == root
-        assert store.DB_NAME != OAuthStore.DB_NAME
-        assert (root / store.DB_NAME).is_file()
-        issued = store.issue("Agent", RESOURCE, access="read_only")
-        before = snapshot(root)
-        oauth = OAuthStore(root, credential)
-        try:
-            assert {key: snapshot(root)[key] for key in before} == before
-            assert store.verify(issued["token"], RESOURCE)
-        finally:
-            oauth.close()
-    finally:
         store.close()
 
 

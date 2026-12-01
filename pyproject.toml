@@ -43,7 +43,7 @@ dependencies = [
 
 
 [project.optional-dependencies]
-# Optional monitoring listener; deliberately no uvloop/standard/Rust extras.
+# Optional scoped MCP listener; deliberately no uvloop/standard/Rust extras.
 mcp = [
     "mcp==2.3.0",
     "uvicorn==0.54.0",
@@ -84,7 +84,7 @@ repeater = [
     "web/*.html",
     "presets/*.yaml",
     "plugins/*.service",
-    "mcp/templates/*.html",
+
 ]
 
 [tool.ruff]

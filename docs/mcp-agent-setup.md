@@ -12,16 +12,16 @@ MCP project, start a helper server or change Core just to connect a client.
 
 ## Prepare the repeater and credential
 
-1. Manually set `mcp.enabled: true`, `mcp.auth.mode: token` and the correct
+1. Manually set `mcp.enabled: true` and the correct
    advertised LAN `public_url` in the repeater's `config.yaml`.
 2. Restart Repeater, then log into its local administrator WebUI and open
    **Configuration → Access → MCP**. Like GPS, this tab is hidden when MCP is
    disabled or absent; there is no WebUI enable toggle.
-   Check the effective listener is running in token mode and
+   Check the effective listener is running and
    `restart_required` is false; saved settings alone are not effective settings.
 3. Create a named token for this agent. Choose **Read-only** (default) unless the
-   agent needs explicit control tools; select **Read-write** deliberately for
-   those capabilities. OAuth remains read-only. Expiry defaults to **365 days**, with
+   agent needs explicit control tools; select **Read/write** deliberately for
+   those capabilities. Expiry defaults to **365 days**, with
    choices of **1–365 days**. The full token is shown **once**, separately from
    the reusable URL and setup prompt. List/settings views cannot recover it.
 4. Copy the **MCP URL**. Through the agent's supported secret-entry facility,
@@ -40,9 +40,7 @@ your own repeater; `0.0.0.0` is a bind address, never the client destination.
 **HTTP does not encrypt the bearer header or results.** Use only a trusted LAN
 and never forward this port from the WAN. LAN socket-peer admission and token
 scope do not make an untrusted network safe. No TLS certificate, proxy, public
-domain, external identity provider or SSH tunnel is a normal prerequisite. Token
-mode is not standard OAuth over plain HTTP; the optional OAuth profile is a
-separate choice with its own stricter transport rules.
+domain, external identity provider or SSH tunnel is a normal prerequisite. Only dedicated bearer tokens are supported.
 
 The **agent/tool runtime** must reach the LAN. Its model backend may be in the
 cloud while the tools run locally; that is compatible with this setup. A hosted
@@ -55,7 +53,7 @@ The management UI source is in the standalone RepeaterUI repository, but backend
 packages/images still ship built UI assets. A UI-source change alone does not
 deliver the controls. Earlier packaged-UI acceptance does not establish delivery
 of the changed token-access UI. See the [operator guide](mcp.md)
-for configuration, state and optional OAuth details.
+for configuration and state details.
 
 ## Copyable agent setup prompt
 
@@ -71,7 +69,7 @@ Connect this agent to my EXISTING openHop Repeater MCP listener:
   Authentication: dedicated MCP agent token with owner-selected read-only or read-write access
   Credential source: OPENHOP_MCP_TOKEN in the local tool runtime environment,
                      or the agent's supported native secret store
-  Request header: Authorization: Bearer [credential read securely at runtime]
+  Request header: Authorization: Bearer *** read securely at runtime]
 
 Configure the existing client's HTTP connection, preserving unrelated client
 settings. Use the client's supported environment/secret-store reference for the
@@ -178,7 +176,7 @@ Merge only the relevant entry into an appropriate client configuration. A
 project `.mcp.json` may be shared; it must retain the **literal variable
 reference**, never the expanded secret. Keep even a secret-free LAN address
 private if your project policy requires it. Do not use a shell-expanded
-`--header "Authorization: Bearer $OPENHOP_MCP_TOKEN"`: that would place the token
+`--header "Authorization: Bearer $OPENH...OKEN"`: that would place the token
 in process arguments. Do not supply a literal-token fallback for a missing
 variable. Let Claude Code resolve the value inside the client process.
 
@@ -206,7 +204,7 @@ The self-contained prompt above defines the required connection and verification
   private IP/name and port. Check effective listener state after the ordinary
   operator-controlled restart. Do not turn on WAN forwarding or weaken a client
   globally to bypass a reachability problem.
-- **Token creation unavailable:** verify effective MCP is running in token mode,
+- **Token creation unavailable:** verify effective MCP is running,
   saved desired settings match, and no restart remains required. A successful
   settings save alone is insufficient.
 - **Unauthorized/expired/revoked:** use the WebUI to create a replacement through

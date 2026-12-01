@@ -11,8 +11,6 @@ def settings(**changes):
         "mcp": {
             "enabled": True,
             "public_url": "https://public.example/mcp",
-            "auth": {"mode": "oauth"},
-            "trusted_proxy_cidrs": ["127.0.0.1/32"],
             **changes,
         },
         "http": {"enabled": False},
@@ -26,7 +24,7 @@ def test_health_route_is_reserved_not_a_broken_mcp_path():
 
 
 async def request(
-    edge, headers, peer="192.0.2.1", body=b"", *, method="POST", path="/token", scheme="http"
+    edge, headers, peer="127.0.0.1", body=b"", *, method="POST", path="/mcp", scheme="http"
 ):
     messages = []
     consumed = []
@@ -70,33 +68,8 @@ async def test_plaintext_and_forged_untrusted_proxy_rejected_before_body():
         ("x-forwarded-host", "public.example"),
         ("x-forwarded-for", "1.1.1.1"),
     ]
-    messages, consumed = await request(edge, headers)
+    messages, consumed = await request(edge, headers, peer="203.0.113.4")
     assert messages[0]["status"] == 403 and not consumed
-
-
-@pytest.mark.asyncio
-async def test_trusted_proxy_requires_correlated_single_values():
-    async def inner(*args):
-        raise AssertionError("ambiguous proxy admitted")
-
-    edge = edge_with(inner)
-    for headers in (
-        [("host", "public.example"), ("x-forwarded-proto", "https")],
-        [
-            ("host", "public.example"),
-            ("x-forwarded-proto", "https"),
-            ("x-forwarded-host", "other.example"),
-            ("x-forwarded-for", "1.1.1.1"),
-        ],
-        [
-            ("host", "public.example"),
-            ("x-forwarded-proto", "https"),
-            ("x-forwarded-host", "public.example"),
-            ("x-forwarded-for", "1.1.1.1, 2.2.2.2"),
-        ],
-    ):
-        messages, consumed = await request(edge, headers, peer="127.0.0.1")
-        assert messages[0]["status"] == 403 and not consumed
 
 
 @pytest.mark.asyncio
@@ -192,7 +165,7 @@ async def test_preflight_never_accepts_unsupported_method_headers_or_browser_rou
         *extra,
     ]
     messages, consumed = await request(edge, headers, method="OPTIONS", path=path, scheme="https")
-    assert messages[0]["status"] in (400, 403, 405)
+    assert messages[0]["status"] in (400, 403, 404, 405)
     assert not calls and not consumed
     assert b"access-control-allow-credentials" not in dict(messages[0]["headers"])
 

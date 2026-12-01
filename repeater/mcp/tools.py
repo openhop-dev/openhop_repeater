@@ -99,7 +99,6 @@ def register_tools(application):
                 and permissions.get("monitoring", True) is True
                 and token is not None
                 and scope in token.scopes
-                and (not write or application.token_mode)
             )
 
         async def authorize():

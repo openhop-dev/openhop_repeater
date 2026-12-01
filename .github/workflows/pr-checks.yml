@@ -149,8 +149,6 @@ jobs:
               "web/openapi.yaml",
               "web/html/index.html",
               "presets/letsmesh.yaml",
-              "mcp/templates/consent.html",
-              "mcp/grants.py",
           )
           missing = [path for path in required if not package.joinpath(path).is_file()]
           if missing:

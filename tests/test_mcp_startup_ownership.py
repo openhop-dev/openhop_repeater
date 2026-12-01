@@ -11,24 +11,21 @@ import pytest
 
 from repeater.mcp.config import parse_settings
 from repeater.mcp.service import MCPService
-from repeater.mcp.store import OAuthStore
 from repeater.mcp.tokens import MCPTokenStore
 from repeater.mcp.workers import WorkerError
 import repeater.mcp.service as service_module
 
 
-def harness(monkeypatch, tmp_path, *, stop_at=None, ready=True, mode="oauth"):
+def harness(monkeypatch, tmp_path, *, stop_at=None, ready=True):
     config = {
         "http": {"enabled": False},
         "storage": {"storage_dir": str(tmp_path)},
         "mcp": {
             "enabled": True,
-            "auth": {"mode": mode},
             "host": "127.0.0.1",
             "port": 48123,
             "public_url": "http://127.0.0.1:48123/mcp",
-            "allow_insecure_loopback": True,
-            "limits": {"oauth_request_timeout_seconds": 1},
+            "limits": {"auth_request_timeout_seconds": 1},
         },
     }
     daemon = SimpleNamespace(config=config, _stop_requested=False)
@@ -83,8 +80,7 @@ def harness(monkeypatch, tmp_path, *, stop_at=None, ready=True, mode="oauth"):
 
     def store_factory(*args, **kwargs):
         gate("store")
-        store_type = OAuthStore if mode == "oauth" else MCPTokenStore
-        store = store_type(*args, **kwargs)
+        store = MCPTokenStore(*args, **kwargs)
         state.stores.append(store)
         if stop_at == "store":
             daemon._stop_requested = True
@@ -130,7 +126,6 @@ def harness(monkeypatch, tmp_path, *, stop_at=None, ready=True, mode="oauth"):
             socket=Listener,
         ),
     )
-    monkeypatch.setattr(service_module, "OAuthStore", store_factory)
     monkeypatch.setattr(service_module, "MCPTokenStore", store_factory, raising=False)
     monkeypatch.setattr(service_module, "MCPRuntime", Runtime)
     monkeypatch.setattr(service_module, "MCPApplication", lambda *args: SimpleNamespace(app=None))
@@ -142,7 +137,7 @@ def harness(monkeypatch, tmp_path, *, stop_at=None, ready=True, mode="oauth"):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("stop_at", [None, "store"])
 async def test_token_profile_constructs_and_owns_only_agent_state(monkeypatch, tmp_path, stop_at):
-    state = harness(monkeypatch, tmp_path, mode="token", stop_at=stop_at)
+    state = harness(monkeypatch, tmp_path, stop_at=stop_at)
     try:
         await state.service.start()
         assert len(state.stores) == 1

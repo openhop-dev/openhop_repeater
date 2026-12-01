@@ -11,7 +11,7 @@ import uvicorn
 from repeater.config import resolve_storage_dir
 from .runtime import MCPRuntime
 from .server import MCPApplication
-from .store import OAuthStore, StoreError
+from .store import StoreError
 from .tokens import MCPTokenStore
 from .workers import WorkerError, WorkerLane
 
@@ -36,7 +36,7 @@ class MCPService:
         self.auth_lane = WorkerLane(
             settings.limits.max_concurrent_auth_requests,
             0,
-            settings.limits.oauth_request_timeout_seconds,
+            settings.limits.auth_request_timeout_seconds,
             name="mcp-auth",
             stop_requested=lambda: bool(daemon._stop_requested),
         )
@@ -101,23 +101,9 @@ class MCPService:
                 store = None
                 try:
                     try:
-                        if self.settings.auth.mode == "token":
-                            store = MCPTokenStore(
-                                directory,
-                                credential,
-                                max_tokens=self.settings.limits.max_active_grants,
-                            )
-                        else:
-                            store = OAuthStore(
-                                directory,
-                                credential,
-                                max_clients=self.settings.limits.max_registered_clients,
-                                max_pending=self.settings.limits.max_pending_authorizations,
-                                max_grants=self.settings.limits.max_active_grants,
-                                access_seconds=self.settings.auth.access_token_minutes * 60,
-                                refresh_seconds=self.settings.auth.refresh_token_days * 86400,
-                                code_seconds=self.settings.auth.authorization_code_seconds,
-                            )
+                        store = MCPTokenStore(
+                            directory, credential, max_tokens=self.settings.limits.max_agent_tokens
+                        )
                     except StoreError:
                         return
                     self.store = store

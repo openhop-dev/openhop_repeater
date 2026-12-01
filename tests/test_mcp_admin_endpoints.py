@@ -141,82 +141,15 @@ def test_settings_snapshot_excludes_unknown_secret_fields(admin_http):
     assert status == 200
     assert "synthetic-secret-that-must-not-leak" not in json.dumps(response)
     assert "agent_token" not in response["data"]["settings"]
-    assert "client_secret" not in response["data"]["settings"]["auth"]
-
-
-@pytest.mark.parametrize(
-    "mode,explicit_host,expected_host,resource",
-    [
-        ("oauth", None, "127.0.0.1", "https://mcp.example.test/mcp"),
-        ("oauth", "0.0.0.0", "0.0.0.0", "https://mcp.example.test/mcp"),
-        ("token", None, "0.0.0.0", "http://192.168.1.50:8001/mcp"),
-    ],
-)
-def test_settings_roundtrip_preserves_profile_bind_defaults(
-    admin_http, mode, explicit_host, expected_host, resource
-):
-    from repeater.mcp.config import parse_settings
-
-    section = {"enabled": True, "public_url": resource, "auth": {"mode": mode}}
-    if explicit_host is not None:
-        section["host"] = explicit_host
-    admin_http.config["mcp"] = section
-    original = parse_settings(admin_http.config)
-    admin_http.daemon.mcp_service = SimpleNamespace(
-        service=SimpleNamespace(settings=original),
-        health=lambda **kwargs: {
-            "state": "running",
-            "reason": "ready",
-            "effective_endpoint": resource,
-        },
-    )
-    assert original.host == expected_host
-    status, _, response = admin_http.request()
-    assert status == 200
-    assert response["data"]["runtime"]["restart_required"] is False
-    desired = response["data"]["settings"]
-    assert desired["host"] == expected_host
-    status, _, saved = admin_http.request(method="POST", body=desired)
-    assert status == 200, saved
-    assert saved["data"]["saved"] is True
-    persisted = yaml.safe_load(admin_http.path.read_text())
-    assert parse_settings(persisted) == original
-    assert admin_http.config["repeater"]["node_name"] == "MCP management fixture"
+    assert "auth" not in response["data"]["settings"]
 
 
 def test_settings_snapshot_excludes_credentials_embedded_in_invalid_url(admin_http):
-    admin_http.config["mcp"]["public_url"] = (
-        "http://account:synthetic-url-secret@192.168.1.50:8001/mcp"
-    )
+    admin_http.config["mcp"]["public_url"] = "http://account:***@192.168.1.50:8001/mcp"
     status, _, response = admin_http.request()
     assert status == 200
     assert response["data"]["settings"]["public_url"] == ""
     assert "synthetic-url-secret" not in json.dumps(response)
-
-
-def test_owner_saves_settings_through_real_manager_with_restart_required(admin_http):
-    before_name = admin_http.config["repeater"]["node_name"]
-    status, _, response = admin_http.request(
-        method="POST",
-        body={
-            "enabled": True,
-            "host": "127.0.0.1",
-            "port": 18001,
-            "public_url": "https://mcp.example.test/mcp",
-            "auth": {"mode": "oauth"},
-        },
-    )
-    assert status == 200, response
-    assert response["success"] is True
-    assert response["data"]["saved"] is True
-    assert response["data"]["restart_required"] is True
-    assert response["data"]["runtime"]["effective_endpoint"] is None
-    assert response["data"]["runtime"]["state"] == "disabled"
-    assert response["data"]["runtime"]["restart_required"] is True
-    persisted = yaml.safe_load(admin_http.path.read_text())
-    assert persisted["mcp"]["port"] == 18001
-    assert persisted["repeater"]["node_name"] == before_name
-    assert admin_http.config["mcp"]["auth"]["mode"] == "oauth"
 
 
 @pytest.mark.parametrize(
@@ -231,28 +164,8 @@ def test_owner_saves_settings_through_real_manager_with_restart_required(admin_h
 def test_invalid_settings_are_rejected_without_writes(admin_http, body):
     before = admin_http.path.read_bytes()
     status, _, response = admin_http.request(method="POST", body=body)
-    assert status == 400
+    assert status == 405
     assert response["success"] is False
-    assert admin_http.path.read_bytes() == before
-    assert admin_http.config["mcp"] == {"enabled": False}
-
-
-def test_settings_write_failure_keeps_memory_and_disk_unchanged(admin_http, monkeypatch):
-    import repeater.config_manager as config_module
-
-    before = admin_http.path.read_bytes()
-    real_replace = config_module.os.replace
-
-    def fail_config_replace(source, target):
-        if str(target) == str(admin_http.path):
-            raise OSError("synthetic atomic replace failure")
-        return real_replace(source, target)
-
-    monkeypatch.setattr(config_module.os, "replace", fail_config_replace)
-    status, _, response = admin_http.request(method="POST", body={"port": 18002})
-    assert status == 500
-    assert response["success"] is False
-    assert response["error_code"] == "save_failed"
     assert admin_http.path.read_bytes() == before
     assert admin_http.config["mcp"] == {"enabled": False}
 
@@ -321,7 +234,7 @@ def test_mcp_management_openapi_covers_routes_and_secret_boundaries():
     root = Path(__file__).resolve().parents[1]
     spec = yaml.safe_load((root / "repeater/web/openapi.yaml").read_text())
     expected = {
-        "/mcp/settings": {"get", "post"},
+        "/mcp/settings": {"get"},
         "/mcp/tokens": {"get"},
         "/mcp/create_token": {"post"},
         "/mcp/revoke_token": {"post"},
@@ -359,7 +272,7 @@ def test_mcp_management_openapi_covers_routes_and_secret_boundaries():
 def test_mcp_settings_schema_matches_import_schema_and_runtime_fields():
     from dataclasses import fields
     from pathlib import Path
-    from repeater.mcp.config import MCPAuthSettings, MCPSettings
+    from repeater.mcp.config import MCPSettings
 
     root = Path(__file__).resolve().parents[1]
     schemas = yaml.safe_load((root / "repeater/web/openapi.yaml").read_text())["components"][
@@ -371,13 +284,11 @@ def test_mcp_settings_schema_matches_import_schema_and_runtime_fields():
             schema = schemas[schema["$ref"].rsplit("/", 1)[1]]
         return schema
 
-    expected = {field.name for field in fields(MCPSettings)} - {"issuer"}
+    expected = {field.name for field in fields(MCPSettings)} - {"origin"}
     for name in ("MCPSettings", "MCPConfig"):
         schema = resolve(schemas[name])
         assert set(schema["properties"]) == expected
-        auth = resolve(schema["properties"]["auth"])
-        assert set(auth["properties"]["mode"]["enum"]) == {"token", "oauth"}
-        assert auth["properties"]["mode"]["default"] == MCPAuthSettings().mode
+        assert "auth" not in schema["properties"]
         assert schema["properties"]["host"]["default"] == MCPSettings().host
 
 
@@ -391,7 +302,6 @@ def running_token_service(admin_http):
         "host": "127.0.0.1",
         "port": 18001,
         "public_url": "http://127.0.0.1:18001/mcp",
-        "auth": {"mode": "token"},
     }
     admin_http.config["mcp"] = profile
     admin_http.path.write_text(yaml.safe_dump(admin_http.config))
@@ -503,7 +413,7 @@ def test_owner_creation_respects_configured_runtime_quota_above_default(
 
     previous, _ = running_token_service
     previous.close()
-    admin_http.config["mcp"]["limits"] = {"max_active_grants": 256}
+    admin_http.config["mcp"]["limits"] = {"max_agent_tokens": 256}
     settings = parse_settings(admin_http.config)
     store = MCPTokenStore(
         previous.directory,

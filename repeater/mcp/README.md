@@ -13,19 +13,19 @@ separate from backend source tests; earlier evidence remains historical.
 
 ## Start here
 
-- [Operator setup, configuration and optional OAuth](../../docs/mcp.md)
+- [Operator setup and configuration](../../docs/mcp.md)
 - [Secret-free copyable agent prompt and client examples](../../docs/mcp-agent-setup.md#copyable-agent-setup-prompt)
-- [Current acceptance gaps and historical OAuth evidence](../../docs/mcp-client-acceptance.md)
+- [Acceptance status](../../docs/mcp-client-acceptance.md)
 - [Canonical configuration example](../../config.yaml.example)
 
-For normal setup, manually set `mcp.enabled: true`, **token** mode and the correct
+For normal setup, manually set `mcp.enabled: true`, the correct
 LAN `public_url` in `config.yaml`, then restart Repeater. Like GPS, the MCP tab is
 hidden while the YAML opt-in is false or absent; the WebUI has no enable toggle.
 Then open **Configuration → Access → MCP** in the existing administrator WebUI,
 check the effective listener is running and desired settings match, and create a
-named token. Select **Read-only** (default, `openhop:read`) or **Read-write**
+named token. Select **Read-only** (default, `openhop:read`) or **Read/write**
 (`openhop:read openhop:write`) at creation; access cannot be upgraded implicitly.
-Creation is disabled until the running/matching token-mode checks pass. The token expires after your
+Creation is disabled until the running/matching listener checks pass. The token expires after your
 selected **1–365 days** (default **365**); the full secret is shown **once**.
 The tab is hidden when MCP is disabled. Existing credentials are not implicitly
 revoked; the owner list/revoke API remains available for recovery while disabled.
@@ -42,8 +42,7 @@ normal profile is direct trusted-LAN **HTTP**, usually port `8001` and path
 `/mcp`, with actual socket-peer LAN admission. HTTP does not encrypt its
 Authorization header or results. Do not forward the port from the WAN. No proxy,
 TLS certificate, domain, external identity provider or mandatory SSH tunnel is
-needed. Explicit OAuth mode remains optional and retains its stricter transport
-requirements; dedicated LAN tokens are not OAuth over plaintext HTTP.
+needed.
 
 The agent/tool runtime must be LAN-reachable; its model backend may still be
 cloud-hosted. A hosted SaaS connector without access to the LAN is not the target.
@@ -64,17 +63,16 @@ Both access choices can use these read-only tools:
 - `query_packets`
 - `get_traffic_summary`
 
-Monitoring reads have hard ceilings of **200 rows** and **168 hours**. Read-write
+Monitoring reads have hard ceilings of **200 rows** and **168 hours**. Read/write
 tokens additionally discover and can call `set_repeater_mode`,
 `update_repeater_settings`, `update_radio_settings`, `set_duty_cycle`,
-`send_advert` and `restart_repeater`. Read-only/OAuth clients cannot invoke these
+`send_advert` and `restart_repeater`. Read-only clients cannot invoke these
 names directly: scope is checked server-side and persisted revocation/expiry is
 rechecked after queued admission, before domain handoff. RF saves are
 restart-required; adverts report local acceptance, not delivery, and restarts
 report scheduling, not completion. Never automatically retry uncertain writes.
 
-Tokens are independently revocable, stored as hashes and separate from OAuth
-grants, Web JWTs and web/API credentials. No tool administers credentials, full
+Tokens are independently revocable, stored as hashes and separate from Web JWTs and web/API credentials. No tool administers credentials, full
 configuration, plugins, arbitrary HTTP or shell commands. Enabling MCP does not
 change the repeater's ordinary radio mode or prove RF reception/delivery. See the
 [exact control arguments and outcomes](../../docs/mcp.md#explicit-write-tools).

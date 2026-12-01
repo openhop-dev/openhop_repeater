@@ -989,39 +989,16 @@ mcp:
   # HTTP headers (including the bearer token) and results are unencrypted.
   # Direct trusted LAN only: no proxy/TLS/domain/external IdP/SSH prerequisite.
   public_url: "http://192.168.1.50:8001/mcp"
-  # Optional OAuth test exception only: HTTP requires BOTH bind/public hosts to
-  # be literal loopback IPs (not localhost); incompatible with trusted proxies.
-  # Normal LAN token mode does not need this flag and is not standard OAuth.
-  allow_insecure_loopback: false
   # Exact canonical browser origins, at most 64; no wildcard, path or slash.
-  # Leave empty for normal headerless native clients. Token mode permits LAN
-  # HTTP origins; OAuth requires HTTPS except its literal-loopback test profile.
+  # Leave empty for normal headerless native clients.
   # This setting does not enable web UI CORS or replace authentication.
   allowed_origins: []
-  # Optional OAuth TLS-proxy setting only; leave empty for direct LAN tokens.
-  # At most 64 trusted socket-peer CIDRs. Forwarded headers cannot establish
-  # LAN admission in token mode; the actual socket peer is checked instead.
-  trusted_proxy_cidrs: []
   # Optional extra private-network prefixes (e.g. a routed LAN IPv6 prefix).
   # Built in: loopback, RFC1918, IPv6 ULA and CGNAT overlay ranges.
   # At most 64 specific IPv4 /8-/32 or IPv6 /16-/128 CIDRs; never public-wide
   # ranges, unspecified or multicast networks. This is not permission for WAN
   # forwarding: admission checks the actual socket peer, not forwarded headers.
   additional_lan_cidrs: []
-  auth:
-    # Normal local profile: independently revocable, hashed MCP tokens with
-    # explicit read-only/read-write access, created in the WebUI (1-365 days,
-    # default 365). Never put a token here.
-    # Tokens are separate from OAuth grants, Web JWTs and web/API credentials.
-    # Explicit mode: oauth retains the optional browser/PKCE flow and its strict
-    # HTTPS requirements (apart from isolated literal-loopback HTTP tests).
-    mode: "token"
-    # The following four settings apply to the optional OAuth flow, not the
-    # lifetime of a WebUI-issued MCP token.
-    access_token_minutes: 15       # integer 1-60
-    refresh_token_days: 30          # integer 1-90
-    authorization_code_seconds: 120 # integer 1-300
-    allow_dynamic_registration: true
   permissions:
     monitoring: true               # required for all MCP tools, including controls
   limits:
@@ -1029,17 +1006,16 @@ mcp:
     max_concurrent_calls: 4          # 1-32 active tool calls
     max_pending_calls: 4             # 0-128 waiting tool calls
     request_timeout_seconds: 15      # 1-120 total request seconds
-    oauth_request_timeout_seconds: 8 # 1-60 total OAuth request seconds
-    max_concurrent_auth_requests: 4  # 1-32 active OAuth requests
-    max_pending_authorizations: 64  # 1-1024 pending authorization records
-    max_registered_clients: 128     # 1-4096 registered OAuth clients
-    max_active_grants: 128          # 1-4096 active OAuth grants
+    auth_request_timeout_seconds: 8 # 1-60 authentication worker seconds
+    max_concurrent_auth_requests: 4 # 1-32 authentication workers
+    max_agent_tokens: 128           # 1-4096 independently revocable tokens
     max_rows: 200                    # 1-200 rows; hard read ceiling
     max_history_hours: 168          # 1-168 hours; hard query-duration ceiling
     max_request_bytes: 65536        # 1024-1048576 inbound body bytes
     max_response_bytes: 65536       # 1024-1048576 response bytes
 
 # HTTP server configuration (web UI + API)
+
 http:
   # Enable/disable the embedded HTTP server at runtime.
   # Changes are applied live via ConfigManager (no daemon restart required).

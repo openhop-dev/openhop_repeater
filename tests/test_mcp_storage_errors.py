@@ -1,7 +1,5 @@
 """Real SQL operational failures must reach clients as safe MCP tool errors."""
 
-import base64
-import hashlib
 import json
 import sqlite3
 from types import SimpleNamespace
@@ -13,11 +11,10 @@ from mcp.client.streamable_http import streamable_http_client
 
 from repeater.data_acquisition.sqlite_handler import SQLiteHandler
 from repeater.data_acquisition.storage_collector import StorageCollector
-from repeater.mcp.clients import validate_metadata
 from repeater.mcp.config import parse_settings
 from repeater.mcp.runtime import MCPRuntime
 from repeater.mcp.server import MCPApplication
-from repeater.mcp.store import OAuthStore
+from repeater.mcp.tokens import MCPTokenStore
 from repeater.mcp.workers import WorkerLane
 
 
@@ -31,7 +28,6 @@ async def test_operational_sql_failure_is_tool_error_but_disabled_subsystem_is_u
         "mcp": {
             "enabled": True,
             "public_url": "https://monitor.example/mcp",
-            "auth": {"mode": "oauth"},
         },
     }
     settings = parse_settings(config)
@@ -51,47 +47,16 @@ async def test_operational_sql_failure_is_tool_error_but_disabled_subsystem_is_u
         local_identity=None,
         repeater_handler=SimpleNamespace(storage=None if backend == "disabled" else collector),
     )
-    store = OAuthStore(tmp_path / "oauth", lambda: "synthetic-test-only")
+    store = MCPTokenStore(tmp_path / "oauth", lambda: "synthetic-test-only")
     lane = WorkerLane(1, 0, 2, name="mcp-storage-error-test")
     runtime = MCPRuntime(daemon, settings)
     application = MCPApplication(daemon, settings, store, lane, runtime)
-    redirect = "http://127.0.0.1:49111/callback"
-    client = store.register_client(
-        validate_metadata(
-            {
-                "redirect_uris": [redirect],
-                "token_endpoint_auth_method": "none",
-                "grant_types": ["authorization_code"],
-                "response_types": ["code"],
-            }
-        )
-    )
-    verifier = "v" * 64
-    challenge = (
-        base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).rstrip(b"=").decode()
-    )
-    pending = store.create_pending(
-        {
-            "client_id": client["client_id"],
-            "redirect_uri": redirect,
-            "resource": settings.public_url,
-            "issuer": settings.issuer,
-            "challenge": challenge,
-            "state": None,
-            "scopes": ["openhop:read"],
-        },
-        "synthetic-cookie",
-        "synthetic-csrf",
-    )
-    approved = store.complete_pending(pending, "synthetic-cookie", "synthetic-csrf", True)
-    token = store.exchange_code(
-        approved["code"], client["client_id"], redirect, settings.public_url, verifier
-    )
+    token = store.issue("Synthetic agent", settings.public_url, access="read_only")
     try:
         async with application.sdk_app.router.lifespan_context(application.sdk_app):
             async with httpx2.AsyncClient(
                 transport=httpx2.ASGITransport(app=application.app),
-                headers={"Authorization": "Bearer " + token["access_token"]},
+                headers={"Authorization": "Bearer " + token["token"]},
                 trust_env=False,
             ) as http:
                 async with streamable_http_client(settings.public_url, http_client=http) as (

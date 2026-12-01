@@ -95,12 +95,8 @@ class MCPAdminAPI:
 
     def _settings(self):
         defaults = asdict(MCPSettings())
-        defaults.pop("issuer", None)
+        defaults.pop("origin", None)
         source = self.config.get("mcp")
-        auth = source.get("auth") if isinstance(source, dict) else None
-        if isinstance(auth, dict) and auth.get("mode") == "oauth":
-            # A no-op WebUI save must preserve OAuth's existing loopback default.
-            defaults["host"] = "127.0.0.1"
         result = self._safe_overlay(defaults, source)
         if result["public_url"]:
             try:
@@ -138,78 +134,22 @@ class MCPAdminAPI:
             "state": health.get("state", "unavailable"),
             "reason": health.get("reason", "unavailable"),
             "effective_endpoint": health.get("effective_endpoint") if running else None,
-            "auth_mode": effective.auth.mode if running else None,
             "restart_required": bool(restart),
         }
 
-    @classmethod
-    def _valid_shape(cls, defaults, update):
-        if type(update) is not dict or set(update) - set(defaults):
-            return False
-        for key, value in update.items():
-            default = defaults[key]
-            if isinstance(default, dict):
-                if not cls._valid_shape(default, value):
-                    return False
-            elif isinstance(default, (tuple, list)):
-                if (
-                    type(value) is not list
-                    or len(value) > 64
-                    or any(type(item) is not str or len(item) > 2048 for item in value)
-                ):
-                    return False
-            elif type(value) is not type(default) or isinstance(value, str) and len(value) > 4096:
-                return False
-        return True
-
     @cherrypy.expose
     @cherrypy.tools.json_out()
-    @cherrypy.tools.json_in(force=False)
     def settings(self, **kwargs):
         if not self._owner():
             return self._error("owner_session_required", "Log in to the WebUI to manage MCP.", 403)
-        if cherrypy.request.method == "GET":
-            return {
-                "success": True,
-                "data": {"settings": self._settings(), "runtime": self._runtime()},
-            }
-        if cherrypy.request.method != "POST":
-            cherrypy.response.headers["Allow"] = "GET, POST"
-            return self._error("method_not_allowed", "This endpoint requires GET or POST.", 405)
-        update = getattr(cherrypy.request, "json", None)
-        defaults = asdict(MCPSettings())
-        defaults.pop("issuer", None)
-        if kwargs or not self._valid_shape(defaults, update):
-            return self._error(
-                "invalid_mcp_settings",
-                "Provide supported MCP settings with the correct value types.",
-            )
-        candidate = copy.deepcopy(self.config)
-        # The manager owns merging, validation and persistence under its write lock.
-        self.config_manager._apply_updates(candidate, {"mcp": update})
-        try:
-            parse_settings(candidate)
-        except ConfigError as error:
-            return self._error(error.code, str(error))
-        result = self.config_manager.update_and_save({"mcp": update}, live_update=False)
-        if not result.get("saved"):
-            if result.get("error_code", "").startswith("invalid_mcp_"):
-                return self._error(
-                    "invalid_mcp_settings", "The MCP settings could not be validated."
-                )
-            return self._error(
-                "save_failed",
-                "Could not save MCP settings. The previous configuration was retained.",
-                500,
-            )
+        if cherrypy.request.method != "GET":
+            cherrypy.response.headers["Allow"] = "GET"
+            return self._error("method_not_allowed", "This endpoint requires GET.", 405)
+        if kwargs:
+            return self._error("invalid_request", "This endpoint takes no query parameters.")
         return {
             "success": True,
-            "data": {
-                "settings": self._settings(),
-                "runtime": self._runtime(),
-                "saved": True,
-                "restart_required": True,
-            },
+            "data": {"settings": self._settings(), "runtime": self._runtime()},
         }
 
     @staticmethod
@@ -257,9 +197,9 @@ class MCPAdminAPI:
         service = getattr(getattr(self.daemon, "mcp_service", None), "service", None)
         effective = getattr(service, "settings", None)
         limit = (
-            effective.limits.max_active_grants
+            effective.limits.max_agent_tokens
             if effective is not None
-            else MCPSettings().limits.max_active_grants
+            else MCPSettings().limits.max_agent_tokens
         )
         store = MCPTokenStore.open_existing(
             directory, self._credential, readonly=False, max_tokens=limit
@@ -324,13 +264,12 @@ class MCPAdminAPI:
         runtime = self._runtime()
         if (
             runtime["state"] != "running"
-            or runtime["auth_mode"] != "token"
             or runtime["restart_required"]
             or self._settings()["permissions"]["monitoring"] is not True
         ):
             return self._error(
                 "mcp_not_ready",
-                "Enable token-mode MCP with monitoring and restart Repeater to apply its settings before creating a token.",
+                "MCP is not ready to issue a token. Refresh status and resolve the reported listener, monitoring or configuration restart issue.",
                 409,
             )
         try:

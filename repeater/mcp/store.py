@@ -1,12 +1,7 @@
-"""Private, versioned opaque OAuth state. No daemon or web-secret dependency.
-
-Back up oauth.sqlite3, initialized.json and epoch.key together, with writers stopped.
-The stable store.lock inode is never replaced, including during explicit reset.
-"""
+"""Secure SQLite credential filesystem and bounded transaction primitives."""
 
 from __future__ import annotations
 
-import base64
 from contextlib import contextmanager
 import fcntl
 import hashlib
@@ -38,78 +33,21 @@ class StoreError(Exception):
         super().__init__(code)
 
 
-class OAuthStore:
-    """Synchronous runtime state; callers own bounded scheduling and lifecycle."""
+class CredentialStore:
+    """Shared private state mechanics; token authority supplies schema and policy."""
 
-    DB_NAME = "oauth.sqlite3"
-    MARKER_NAME = "initialized.json"
-    KEY_NAME = "epoch.key"
-    LOCK_NAME = "store.lock"
     VERSION = 1
-    # Co-located but independent local-agent authority. Never migrate, reset or
-    # write these files from OAuth; only allow first initialization beside them.
-    _COEXISTING_FILES = frozenset(
-        {
-            "agent-tokens.sqlite3",
-            "agent-tokens.sqlite3-journal",
-            "agent-tokens.sqlite3-wal",
-            "agent-tokens.sqlite3-shm",
-            "agent-tokens.json",
-            "agent-tokens.key",
-            "agent-tokens.lock",
-        }
-    )
-    # Retain used refresh hashes to detect replay until the absolute deadline,
-    # but bound an aggressively refreshed family's retained history as well.
-    MAX_TOKENS_PER_GRANT: int = 8192
-    _SCHEMA = """
-        CREATE TABLE meta (name TEXT PRIMARY KEY, value TEXT NOT NULL);
-        CREATE TABLE clients (client_id TEXT PRIMARY KEY, metadata TEXT NOT NULL,
-                              created_at REAL NOT NULL, last_used REAL NOT NULL);
-        CREATE TABLE pending (tx_hash TEXT PRIMARY KEY, client_id TEXT NOT NULL
-                              REFERENCES clients(client_id), params TEXT NOT NULL,
-                              cookie_hash TEXT NOT NULL, csrf_hash TEXT NOT NULL,
-                              expires_at REAL NOT NULL);
-        CREATE TABLE codes (code_hash TEXT PRIMARY KEY, client_id TEXT NOT NULL
-                            REFERENCES clients(client_id), params TEXT NOT NULL,
-                            expires_at REAL NOT NULL);
-        CREATE TABLE grants (grant_id TEXT PRIMARY KEY, client_id TEXT NOT NULL
-                             REFERENCES clients(client_id), resource TEXT NOT NULL,
-                             scopes TEXT NOT NULL, created_at REAL NOT NULL,
-                             expires_at REAL NOT NULL, refresh_enabled INTEGER NOT NULL);
-        CREATE TABLE tokens (token_hash TEXT PRIMARY KEY, kind TEXT NOT NULL,
-                             grant_id TEXT NOT NULL REFERENCES grants(grant_id) ON DELETE CASCADE,
-                             expires_at REAL NOT NULL, used INTEGER NOT NULL DEFAULT 0);
-        CREATE INDEX tokens_grant ON tokens(grant_id);
-        CREATE INDEX pending_expiry ON pending(expires_at);
-        CREATE INDEX codes_expiry ON codes(expires_at);
-        CREATE INDEX grants_expiry ON grants(expires_at);
-        CREATE INDEX tokens_expiry ON tokens(kind, expires_at);
-    """
-    _TABLE_SQL = {
-        statement.strip().split()[2]: " ".join(statement.split())
-        for statement in _SCHEMA.split(";")
-        if statement.strip().startswith("CREATE TABLE ")
-    }
 
     def __init__(
         self,
         directory: Path,
         credential_getter: Callable[[], str | None],
         *,
-        max_clients=128,
-        max_pending=64,
-        max_grants=128,
-        access_seconds=900,
-        refresh_seconds=2592000,
-        code_seconds=120,
         clock=time.time,
     ):
         self.directory = Path(directory).absolute()
         self.credential_getter = credential_getter
-        self.max_clients, self.max_pending, self.max_grants = max_clients, max_pending, max_grants
-        self.access_seconds, self.refresh_seconds = access_seconds, refresh_seconds
-        self.code_seconds, self.clock = code_seconds, clock
+        self.clock = clock
         self._mutex = threading.RLock()
         self._work_context = threading.local()
         self._lock_fd = None
@@ -361,28 +299,6 @@ class OAuthStore:
         ):
             raise StoreError("state_invalid")
 
-    def _sync_credential(self, db):
-        revision = "unavailable"
-        try:
-            credential = self.credential_getter() if self.credential_getter is not None else None
-            if isinstance(credential, str) and credential.strip():
-                revision = hmac.new(
-                    self._key, b"admin-credential\0" + credential.encode(), hashlib.sha256
-                ).hexdigest()
-        except Exception:
-            # Getter/encoding failures are an observed unavailable credential,
-            # not permission to continue using the previous persisted revision.
-            revision = "unavailable"
-        valid = revision != "unavailable"
-        current = db.execute("SELECT value FROM meta WHERE name='credential_revision'").fetchone()
-        if current is None or not hmac.compare_digest(current[0], revision):
-            db.execute("DELETE FROM pending")
-            db.execute("DELETE FROM codes")
-            db.execute("DELETE FROM grants")
-            db.execute("INSERT OR REPLACE INTO meta VALUES ('credential_revision',?)", (revision,))
-        if not valid:
-            raise StoreError("credential_unavailable")
-
     @contextmanager
     def bounded(self, cancel_event, deadline):
         """Bind a worker's real lifetime to its SQLite and mutex operations."""
@@ -431,7 +347,7 @@ class OAuthStore:
                 yield db
                 db.commit()
             except StoreError:
-                # Credential invalidation and refresh-reuse revocations must survive rejection.
+                # Credential invalidation must survive rejection.
                 if db is not None and db.in_transaction:
                     try:
                         db.commit()
@@ -456,82 +372,6 @@ class OAuthStore:
                 if db is not None:
                     db.close()
 
-    def register_client(self, metadata: dict, client_id: str | None = None) -> dict:
-        allowed = {
-            "client_name",
-            "redirect_uris",
-            "grant_types",
-            "response_types",
-            "token_endpoint_auth_method",
-            "scope",
-            "client_uri",
-            "logo_uri",
-            "contacts",
-            "policy_uri",
-            "tos_uri",
-            "software_id",
-            "software_version",
-        }
-        if not isinstance(metadata, dict):
-            raise StoreError("invalid_client_metadata")
-        data = {k: v for k, v in metadata.items() if k in allowed}
-        try:
-            serialized = json.dumps(data, separators=(",", ":"), allow_nan=False)
-        except (ValueError, TypeError):
-            raise StoreError("invalid_client_metadata") from None
-        if len(serialized.encode()) > 16384:
-            raise StoreError("invalid_client_metadata")
-        if client_id is None:
-            client_id = secrets.token_urlsafe(32)
-        if not isinstance(client_id, str) or not 1 <= len(client_id) <= 2048:
-            raise StoreError("invalid_client_metadata")
-        with self._transaction() as db:
-            if db.execute("SELECT COUNT(*) FROM clients").fetchone()[0] >= self.max_clients:
-                raise StoreError("quota_exceeded")
-            if db.execute("SELECT 1 FROM clients WHERE client_id=?", (client_id,)).fetchone():
-                raise StoreError("invalid_client_metadata")
-            now = self.clock()
-            db.execute("INSERT INTO clients VALUES (?,?,?,?)", (client_id, serialized, now, now))
-            return dict(data, client_id=client_id, client_id_issued_at=int(now))
-
-    def get_client(self, client_id: str) -> dict | None:
-        with self._transaction() as db:
-            row = db.execute("SELECT * FROM clients WHERE client_id=?", (client_id,)).fetchone()
-            return (
-                dict(
-                    json.loads(row["metadata"]),
-                    client_id=row["client_id"],
-                    client_id_issued_at=int(row["created_at"]),
-                )
-                if row
-                else None
-            )
-
-    def update_cimd(self, client_id: str, metadata: dict) -> None:
-        """Update only an already validated HTTPS metadata-document identity."""
-        from .clients import validate_metadata
-
-        if not isinstance(client_id, str) or not client_id.startswith("https://"):
-            raise StoreError("invalid_client_metadata")
-        data = validate_metadata(dict(metadata, client_id=client_id), client_id)
-        serialized = json.dumps(data, separators=(",", ":"), allow_nan=False)
-        if len(serialized.encode()) > 16384:
-            raise StoreError("invalid_client_metadata")
-        with self._transaction() as db:
-            changed = db.execute(
-                "UPDATE clients SET metadata=?,last_used=? WHERE client_id=?",
-                (serialized, self.clock(), client_id),
-            ).rowcount
-            if not changed:
-                raise StoreError("invalid_client")
-
-    def _cleanup(self, db):
-        now = self.clock()
-        db.execute("DELETE FROM pending WHERE expires_at<=?", (now,))
-        db.execute("DELETE FROM codes WHERE expires_at<=?", (now,))
-        db.execute("DELETE FROM grants WHERE expires_at<=?", (now,))
-        db.execute("DELETE FROM tokens WHERE kind='access' AND expires_at<=?", (now,))
-
     @staticmethod
     def _hash(kind, value):
         if not isinstance(value, str) or not 1 <= len(value) <= 4096:
@@ -539,338 +379,22 @@ class OAuthStore:
         return hashlib.sha256((kind + "\0" + value).encode()).hexdigest()
 
     @staticmethod
-    def _scopes(scopes):
-        if (
-            not isinstance(scopes, list)
-            or len(scopes) > 16
-            or any(
-                not isinstance(x, str) or not 1 <= len(x) <= 128 or any(c.isspace() for c in x)
-                for x in scopes
-            )
-        ):
-            raise StoreError("invalid_scope")
-        return list(dict.fromkeys(scopes))
-
-    def create_pending(self, params: dict, cookie: str, csrf: str) -> str:
-        cookie_hash, csrf_hash = self._hash("cookie", cookie), self._hash("csrf", csrf)
-        if not isinstance(params, dict):
-            raise StoreError("invalid_request")
-        data = {
-            k: params.get(k)
-            for k in (
-                "client_id",
-                "redirect_uri",
-                "resource",
-                "scopes",
-                "state",
-                "challenge",
-                "issuer",
-            )
-        }
-        for key in ("client_id", "redirect_uri", "resource", "challenge", "issuer"):
-            if not isinstance(data[key], str) or not 1 <= len(data[key]) <= 2048:
-                raise StoreError("invalid_target" if key == "resource" else "invalid_request")
-        if data["state"] is not None and (
-            not isinstance(data["state"], str) or len(data["state"]) > 2048
-        ):
-            raise StoreError("invalid_request")
-        data["scopes"] = self._scopes(data["scopes"])
-        with self._transaction() as db:
-            row = db.execute(
-                "SELECT metadata FROM clients WHERE client_id=?", (data["client_id"],)
-            ).fetchone()
-            if row is None:
-                raise StoreError("invalid_client")
-            metadata = json.loads(row[0])
-            from .clients import redirect_matches
-
-            if not any(
-                redirect_matches(uri, data["redirect_uri"])
-                for uri in metadata.get("redirect_uris", [])
-            ):
-                raise StoreError("invalid_request")
-            if "authorization_code" not in metadata.get("grant_types", ["authorization_code"]):
-                raise StoreError("unauthorized_client")
-            count = db.execute(
-                "SELECT (SELECT COUNT(*) FROM pending) + (SELECT COUNT(*) FROM codes)"
-            ).fetchone()[0]
-            if count >= self.max_pending:
-                raise StoreError("quota_exceeded")
-            tx_id = _OpaqueSecret(secrets.token_urlsafe(32))
-            db.execute(
-                "INSERT INTO pending VALUES (?,?,?,?,?,?)",
-                (
-                    self._hash("tx", tx_id),
-                    data["client_id"],
-                    json.dumps(data),
-                    cookie_hash,
-                    csrf_hash,
-                    self.clock() + 600,
-                ),
-            )
-            db.execute(
-                "UPDATE clients SET last_used=? WHERE client_id=?",
-                (self.clock(), data["client_id"]),
-            )
-            return tx_id
-
-    def get_pending(self, tx_id: str, cookie: str) -> dict | None:
-        with self._transaction() as db:
-            row = db.execute(
-                "SELECT * FROM pending WHERE tx_hash=?", (self._hash("tx", tx_id),)
-            ).fetchone()
-            if row is None or not hmac.compare_digest(
-                row["cookie_hash"], self._hash("cookie", cookie)
-            ):
-                return None
-            return dict(
-                json.loads(row["params"]), csrf_hash=row["csrf_hash"], expires_at=row["expires_at"]
-            )
-
-    def complete_pending(
-        self, tx_id: str, cookie: str, csrf: str, approve: bool, scopes: list | None = None
-    ) -> dict:
-        if type(approve) is not bool:
-            raise StoreError("invalid_request")
-        with self._transaction() as db:
-            row = db.execute(
-                "SELECT * FROM pending WHERE tx_hash=?", (self._hash("tx", tx_id),)
-            ).fetchone()
-            if (
-                row is None
-                or not hmac.compare_digest(row["cookie_hash"], self._hash("cookie", cookie))
-                or not hmac.compare_digest(row["csrf_hash"], self._hash("csrf", csrf))
-            ):
-                raise StoreError("invalid_grant")
-            data = json.loads(row["params"])
-            selected = data["scopes"] if scopes is None else self._scopes(scopes)
-            if not set(selected).issubset(data["scopes"]):
-                raise StoreError("invalid_scope")
-            db.execute("DELETE FROM pending WHERE tx_hash=?", (row["tx_hash"],))
-            data["scopes"] = selected
-            if approve:
-                code = _OpaqueSecret(secrets.token_urlsafe(32))
-                db.execute(
-                    "INSERT INTO codes VALUES (?,?,?,?)",
-                    (
-                        self._hash("code", code),
-                        row["client_id"],
-                        json.dumps(data),
-                        self.clock() + self.code_seconds,
-                    ),
-                )
-                return dict(data, code=code)
-            return data
-
-    def exchange_code(
-        self, code: str, client_id: str, redirect_uri: str, resource: str, verifier: str
-    ) -> dict:
-        self._resource(resource)
-        with self._transaction() as db:
-            row = db.execute(
-                "SELECT * FROM codes WHERE code_hash=?", (self._hash("code", code),)
-            ).fetchone()
-            if row is None:
-                raise StoreError("invalid_grant")
-            data = json.loads(row["params"])
-            # Resource rejection precedes consumption, including direct method callers.
-            if data["resource"] != resource:
-                raise StoreError("invalid_target")
-            if data["client_id"] != client_id or data["redirect_uri"] != redirect_uri:
-                raise StoreError("invalid_grant")
-            if (
-                not isinstance(verifier, str)
-                or not 43 <= len(verifier) <= 128
-                or any(
-                    c not in "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~"
-                    for c in verifier
-                )
-            ):
-                raise StoreError("invalid_grant")
-            challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).rstrip(
-                b"="
-            )
-            if not hmac.compare_digest(challenge, data["challenge"].encode()):
-                raise StoreError("invalid_grant")
-            if db.execute("SELECT COUNT(*) FROM grants").fetchone()[0] >= self.max_grants:
-                raise StoreError("quota_exceeded")
-            grant_id = secrets.token_urlsafe(24)
-            now = self.clock()
-            client = db.execute(
-                "SELECT metadata FROM clients WHERE client_id=?", (client_id,)
-            ).fetchone()
-            refresh_enabled = (
-                "offline_access" in data["scopes"]
-                and client is not None
-                and "refresh_token" in json.loads(client[0]).get("grant_types", [])
-            )
-            grant = {
-                "grant_id": grant_id,
-                "client_id": client_id,
-                "resource": resource,
-                "scopes": json.dumps(data["scopes"]),
-                "created_at": now,
-                "expires_at": now
-                + (self.refresh_seconds if refresh_enabled else self.access_seconds),
-                "refresh_enabled": int(refresh_enabled),
-            }
-            db.execute("INSERT INTO grants VALUES (?,?,?,?,?,?,?)", tuple(grant.values()))
-            result = self._mint(db, grant, now)
-            db.execute("DELETE FROM codes WHERE code_hash=?", (row["code_hash"],))
-            return result
-
-    @staticmethod
     def _resource(resource):
         if not isinstance(resource, str) or not 1 <= len(resource) <= 2048:
             raise StoreError("invalid_target")
-
-    def _mint(self, db, grant, now):
-        token = _OpaqueSecret(secrets.token_urlsafe(32))
-        deadline = min(now + self.access_seconds, grant["expires_at"])
-        db.execute(
-            "INSERT INTO tokens VALUES (?,?,?,?,0)",
-            (self._hash("token", token), "access", grant["grant_id"], deadline),
-        )
-        result = {
-            "access_token": token,
-            "token_type": "Bearer",
-            "expires_in": int(deadline - now),
-            "scope": " ".join(json.loads(grant["scopes"])),
-        }
-        if grant["refresh_enabled"]:
-            refresh = _OpaqueSecret(secrets.token_urlsafe(32))
-            db.execute(
-                "INSERT INTO tokens VALUES (?,?,?,?,0)",
-                (self._hash("token", refresh), "refresh", grant["grant_id"], grant["expires_at"]),
-            )
-            result["refresh_token"] = refresh
-        return result
-
-    def refresh(
-        self, token: str, client_id: str, resource: str, scopes: list | None = None
-    ) -> dict:
-        self._resource(resource)
-        with self._transaction() as db:
-            row = db.execute(
-                "SELECT g.*, t.used AS token_used FROM tokens t "
-                "JOIN grants g ON g.grant_id=t.grant_id "
-                "WHERE t.token_hash=? AND t.kind='refresh'",
-                (self._hash("token", token),),
-            ).fetchone()
-            if row is None:
-                raise StoreError("invalid_grant")
-            if row["resource"] != resource:
-                raise StoreError("invalid_target")
-            if row["client_id"] != client_id:
-                raise StoreError("invalid_grant")
-            if row["token_used"]:
-                db.execute("DELETE FROM grants WHERE grant_id=?", (row["grant_id"],))
-                raise StoreError("invalid_grant")
-            selected = json.loads(row["scopes"]) if scopes is None else self._scopes(scopes)
-            if not set(selected).issubset(json.loads(row["scopes"])):
-                raise StoreError("invalid_scope")
-            count = db.execute(
-                "SELECT COUNT(*) FROM tokens WHERE grant_id=?", (row["grant_id"],)
-            ).fetchone()[0]
-            if count + 2 > self.MAX_TOKENS_PER_GRANT:
-                raise StoreError("quota_exceeded")
-            grant = dict(row)
-            grant["scopes"] = json.dumps(selected)
-            db.execute(
-                "UPDATE grants SET scopes=? WHERE grant_id=?", (grant["scopes"], row["grant_id"])
-            )
-            db.execute("UPDATE tokens SET used=1 WHERE token_hash=?", (self._hash("token", token),))
-            return self._mint(db, grant, self.clock())
-
-    def verify_access(self, token: str, resource: str) -> dict | None:
-        self._resource(resource)
-        with self._transaction() as db:
-            row = db.execute(
-                "SELECT g.*, t.expires_at AS access_expires FROM tokens t "
-                "JOIN grants g ON g.grant_id=t.grant_id "
-                "WHERE t.token_hash=? AND t.kind='access' AND t.used=0",
-                (self._hash("token", token),),
-            ).fetchone()
-            if row is None or row["resource"] != resource or row["access_expires"] <= self.clock():
-                return None
-            return {
-                "grant_id": row["grant_id"],
-                "client_id": row["client_id"],
-                "resource": row["resource"],
-                "scopes": json.loads(row["scopes"]),
-                "subject": "local:admin",
-                "expires_at": row["access_expires"],
-            }
-
-    def revoke(self, token: str, client_id: str, hint=None) -> None:
-        with self._transaction() as db:
-            row = db.execute(
-                "SELECT t.kind, t.token_hash, t.grant_id FROM tokens t "
-                "JOIN grants g ON g.grant_id=t.grant_id "
-                "WHERE t.token_hash=? AND g.client_id=?",
-                (self._hash("token", token), client_id),
-            ).fetchone()
-            if row is not None:
-                if row["kind"] == "refresh":
-                    db.execute("DELETE FROM grants WHERE grant_id=?", (row["grant_id"],))
-                else:
-                    db.execute("DELETE FROM tokens WHERE token_hash=?", (row["token_hash"],))
-
-    def list_grants(self) -> list:
-        with self._transaction(auth=not self._readonly) as db:
-            rows = db.execute(
-                "SELECT g.*, c.metadata FROM grants g JOIN clients c "
-                "ON c.client_id=g.client_id WHERE g.expires_at>? "
-                "ORDER BY g.created_at,g.grant_id",
-                (self.clock(),),
-            ).fetchall()
-            return [
-                {
-                    "grant_id": row["grant_id"],
-                    "client_id": row["client_id"],
-                    "client_name": json.loads(row["metadata"]).get("client_name", ""),
-                    "resource": row["resource"],
-                    "scopes": json.loads(row["scopes"]),
-                    "created_at": row["created_at"],
-                    "expires_at": row["expires_at"],
-                }
-                for row in rows
-            ]
-
-    def revoke_grant(self, grant_id: str) -> bool:
-        with self._transaction(auth=False) as db:
-            return db.execute("DELETE FROM grants WHERE grant_id=?", (grant_id,)).rowcount > 0
-
-    def revoke_all(self) -> int:
-        with self._transaction(auth=False) as db:
-            count = db.execute("DELETE FROM grants").rowcount
-            db.execute("DELETE FROM pending")
-            db.execute("DELETE FROM codes")
-            return count
 
     @classmethod
     def open_existing(cls, directory: Path, credential_getter=None, *, readonly=True, **options):
         """Existing-file-only local inspection/mutation; does not acquire the service lock.
 
-        Only administrative list/revoke operations may omit credential_getter.
         Read-only inspection never synchronizes credentials or changes filesystem metadata.
         """
         self = cls.__new__(cls)
         self.directory, self.credential_getter = Path(directory).absolute(), credential_getter
-        defaults = {
-            "max_clients": 128,
-            "max_pending": 64,
-            "max_grants": 128,
-            "access_seconds": 900,
-            "refresh_seconds": 2592000,
-            "code_seconds": 120,
-            "clock": time.time,
-        }
-        if set(options) - set(defaults):
+        if set(options) - {"clock"}:
             raise StoreError("invalid_request")
-        defaults.update(options)
-        for key, value in defaults.items():
-            setattr(self, key, value)
+        self.clock = options.get("clock", time.time)
+        self._work_context = threading.local()
         self._mutex, self._lock_fd = threading.RLock(), None
         self._closed, self._readonly = False, readonly
         try:
@@ -882,47 +406,6 @@ class OAuthStore:
             self.close()
             raise StoreError("state_invalid") from None
         return self
-
-    @classmethod
-    def reset(cls, directory: Path, *, confirm=False):
-        """Destructive local recovery. Service must be stopped; stable lock is retained."""
-        if confirm is not True:
-            raise StoreError("confirmation_required")
-        directory = Path(directory).absolute()
-        fd = None
-        try:
-            cls._private(directory, directory=True, repair=False)
-            cls._private(directory / cls.LOCK_NAME, repair=False)
-            fd = os.open(directory / cls.LOCK_NAME, os.O_RDWR | os.O_NOFOLLOW)
-            try:
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError:
-                raise StoreError("store_locked") from None
-            self = cls.__new__(cls)
-            self.directory = directory
-            self._write_marker({"version": cls.VERSION, "state": "resetting"})
-            for name in (
-                cls.DB_NAME,
-                cls.DB_NAME + "-wal",
-                cls.DB_NAME + "-shm",
-                cls.DB_NAME + "-journal",
-                cls.KEY_NAME,
-            ):
-                path = directory / name
-                if path.exists() or path.is_symlink():
-                    path.unlink()
-            for path in directory.glob(".initialized.*"):
-                path.unlink()
-            self._sync_directory()
-            (directory / cls.MARKER_NAME).unlink()
-            self._sync_directory()
-        except StoreError:
-            raise
-        except (OSError, ValueError):
-            raise StoreError("state_invalid") from None
-        finally:
-            if fd is not None:
-                os.close(fd)
 
     def close(self):
         with self._mutex:

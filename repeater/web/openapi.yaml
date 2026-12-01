@@ -63,7 +63,7 @@ tags:
   - name: Sensors
     description: Sensor manager — types, configuration, and readings
   - name: MCP
-    description: Owner-only native MCP settings and dedicated read-only agent credentials
+    description: Owner-only native MCP status and scoped per-agent credentials
 
 paths:
   /mcp/settings:
@@ -84,33 +84,7 @@ paths:
           description: Missing or invalid Web session
         '403':
           description: A header Web session is required; API, query and MCP credentials are not accepted
-    post:
-      tags: [MCP]
-      summary: Save MCP listener and authentication settings
-      description: Partial settings update through the authoritative configuration manager. Saved changes require restart; saving does not start or rebind the listener.
-      security:
-        - BearerAuth: []
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              $ref: '#/components/schemas/MCPSettings'
-      responses:
-        '200':
-          description: Settings saved with explicit restart-required status
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/MCPSettingsResponse'
-        '400':
-          description: Unsupported or invalid settings; no write occurred
-        '401':
-          description: Missing or invalid Web session
-        '403':
-          description: Header Web session required
-        '500':
-          description: Persistence failed; prior settings retained
+
   /mcp/tokens:
     get:
       tags: [MCP]
@@ -147,7 +121,7 @@ paths:
     post:
       tags: [MCP]
       summary: Create a named MCP agent token with explicit access
-      description: The raw token is returned once with no-store headers. Requires the effective token-mode listener running with no pending settings restart. Read-only tokens monitor; read-write tokens also authorize the explicit MCP controls, including RF and restart. Neither can administer Web APIs or credentials.
+      description: The raw token is returned once with no-store headers. Requires the effective MCP listener running with no pending configuration restart. Read-only tokens monitor; Read/write tokens also authorize the explicit MCP controls, including RF and restart. Neither can administer Web APIs or credentials.
       security:
         - BearerAuth: []
       requestBody:
@@ -5075,7 +5049,7 @@ paths:
         field/rule messages and error_code, never submitted values. Disabled MCP
         bypasses validation of its inactive fields. MCP settings are restart-only:
         a successful import reports restart_required=true, not a live listener change.
-        The OAuth/MCP protocol runs on a separate ASGI listener, not this web API.
+        The token-authenticated MCP protocol runs on a separate ASGI listener, not this web API.
       security:
         - BearerAuth: []
         - ApiKeyAuth: []
@@ -6376,7 +6350,7 @@ components:
           description: UTC Unix seconds, or null before first use
     MCPRuntime:
       type: object
-      required: [state, reason, effective_endpoint, auth_mode, restart_required]
+      required: [state, reason, effective_endpoint, restart_required]
       properties:
         state:
           type: string
@@ -6386,16 +6360,12 @@ components:
         effective_endpoint:
           type: string
           nullable: true
-        auth_mode:
-          type: string
-          enum: [token, oauth]
-          nullable: true
         restart_required:
           type: boolean
     MCPSettings:
       type: object
       additionalProperties: false
-      description: Safe desired-state settings. All fields are optional in a partial update. Raw agent tokens are runtime state, never configuration fields.
+      description: Safe desired-state settings from YAML. This status endpoint is read-only; supported partial configuration imports require restart. Raw agent tokens are runtime state, never configuration fields.
       properties:
         enabled:
           type: boolean
@@ -6403,7 +6373,7 @@ components:
         host:
           type: string
           default: '0.0.0.0'
-          description: Native listener bind address; token mode enforces local-network socket-peer admission
+          description: Native listener bind address; MCP enforces local-network socket-peer admission
         port:
           type: integer
           minimum: 1
@@ -6417,10 +6387,6 @@ components:
           maxLength: 2048
           default: ''
           description: Canonical agent-reachable MCP URL, normally HTTP on a private LAN address. The setting name does not imply public hosting.
-        allow_insecure_loopback:
-          type: boolean
-          default: false
-          description: Optional OAuth-only literal-loopback test exception; not a LAN token-mode prerequisite
         additional_lan_cidrs:
           type: array
           maxItems: 64
@@ -6434,15 +6400,6 @@ components:
           default: []
           items:
             type: string
-        trusted_proxy_cidrs:
-          type: array
-          maxItems: 64
-          default: []
-          items:
-            type: string
-          description: Optional OAuth profile proxy settings, not needed for direct LAN token mode
-        auth:
-          $ref: '#/components/schemas/MCPAuthConfig'
         permissions:
           $ref: '#/components/schemas/MCPPermissionsConfig'
         limits:
@@ -6461,12 +6418,7 @@ components:
               $ref: '#/components/schemas/MCPSettings'
             runtime:
               $ref: '#/components/schemas/MCPRuntime'
-            saved:
-              type: boolean
-              description: Present on a successful settings update
-            restart_required:
-              type: boolean
-              description: Present on a successful settings update; saving does not imply activation
+
 
     ConfigImportRequest:
       type: object
@@ -6476,7 +6428,7 @@ components:
           type: object
           minProperties: 1
           additionalProperties: true
-          description: Supported sections merge shallowly; nested MCP auth/limits mappings replace their previous mappings.
+          description: Supported sections merge shallowly; nested MCP permissions/limits mappings replace their previous mappings.
           properties:
             mcp:
               $ref: '#/components/schemas/MCPConfig'
@@ -6539,33 +6491,6 @@ components:
     MCPConfig:
       $ref: '#/components/schemas/MCPSettings'
 
-    MCPAuthConfig:
-      type: object
-      additionalProperties: false
-      properties:
-        mode:
-          type: string
-          enum: [token, oauth]
-          default: token
-        access_token_minutes:
-          type: integer
-          minimum: 1
-          maximum: 60
-          default: 15
-        refresh_token_days:
-          type: integer
-          minimum: 1
-          maximum: 90
-          default: 30
-        authorization_code_seconds:
-          type: integer
-          minimum: 1
-          maximum: 300
-          default: 120
-        allow_dynamic_registration:
-          type: boolean
-          default: true
-
     MCPPermissionsConfig:
       type: object
       additionalProperties: false
@@ -6573,7 +6498,7 @@ components:
         monitoring:
           type: boolean
           default: true
-          description: Monitoring admission only; no write/RF tools exist.
+          description: Enables authenticated MCP tool admission. Write tools additionally require a Read/write token.
 
     MCPLimitsConfig:
       type: object
@@ -6594,7 +6519,7 @@ components:
           minimum: 1
           maximum: 120
           default: 15
-        oauth_request_timeout_seconds:
+        auth_request_timeout_seconds:
           type: integer
           minimum: 1
           maximum: 60
@@ -6604,17 +6529,7 @@ components:
           minimum: 1
           maximum: 32
           default: 4
-        max_pending_authorizations:
-          type: integer
-          minimum: 1
-          maximum: 1024
-          default: 64
-        max_registered_clients:
-          type: integer
-          minimum: 1
-          maximum: 4096
-          default: 128
-        max_active_grants:
+        max_agent_tokens:
           type: integer
           minimum: 1
           maximum: 4096

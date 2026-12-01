@@ -1,7 +1,6 @@
-"""Explicit origin/TLS/proxy policy and bounded stateless HTTP request ownership."""
+"""Explicit direct LAN/origin policy and bounded stateless HTTP request ownership."""
 
 import asyncio
-import ipaddress
 import time
 from urllib.parse import urlsplit
 
@@ -19,10 +18,6 @@ class HTTPEdge:
         self.inner = application.sdk_app
         self.settings = application.settings
         self.authority = urlsplit(self.settings.public_url).netloc
-        self.networks = tuple(
-            ipaddress.ip_network(cidr) for cidr in self.settings.trusted_proxy_cidrs
-        )
-        self.auth_active = 0
         self.rpc_active = 0
 
     def _headers(self, scope):
@@ -56,50 +51,10 @@ class HTTPEdge:
     def _peer(self, scope, headers):
         peer = scope.get("client") or ("unknown", 0)
         peer = peer[0]
-        if self.settings.auth.mode == "token":
-            return peer if lan_peer(peer, self.settings.additional_lan_cidrs) else None
-        try:
-            address = ipaddress.ip_address(peer)
-            trusted = any(address in network for network in self.networks)
-        except ValueError:
-            trusted = False
-        scheme = scope.get("scheme", "http")
-        forwarded = {
-            key: headers.get(key)
-            for key in ("x-forwarded-for", "x-forwarded-proto", "x-forwarded-host")
-        }
-        if trusted and any(value is not None for value in forwarded.values()):
-            if (
-                headers.get("forwarded")
-                or any(value is None or "," in value for value in forwarded.values())
-                or forwarded["x-forwarded-proto"] != "https"
-                or forwarded["x-forwarded-host"] != self.authority
-            ):
-                return None
-            try:
-                peer = str(ipaddress.ip_address(forwarded["x-forwarded-for"]))
-            except ValueError:
-                return None
-            scheme = "https"
-        if not self.settings.allow_insecure_loopback and scheme != "https":
-            return None
-        return peer
+        return peer if lan_peer(peer, self.settings.additional_lan_cidrs) else None
 
     def _cors_methods(self, path):
-        if self.settings.auth.mode == "token":
-            return ("POST",) if path == self.settings.path else ()
-        if path in (self.settings.path, "/token", "/revoke") or (
-            path == "/register" and self.settings.auth.allow_dynamic_registration
-        ):
-            return ("POST",)
-        if path in (
-            "/.well-known/oauth-authorization-server",
-            "/.well-known/oauth-protected-resource",
-            "/.well-known/oauth-protected-resource" + self.settings.path,
-            "/health",
-        ):
-            return ("GET",)
-        return ()
+        return ("POST",) if path == self.settings.path else ()
 
     async def __call__(self, scope, receive, send):
         if scope["type"] != "http":
@@ -138,21 +93,14 @@ class HTTPEdge:
         peer = self._peer(scope, headers)
         if peer is None:
             # Deliberately before reading even the first credential/body byte.
-            error = "lan_peer_required" if self.settings.auth.mode == "token" else "https_required"
+            error = "lan_peer_required"
             return await JSONResponse({"error": error}, status_code=403)(scope, receive, send)
         scope["mcp.peer"] = peer
-        if self.settings.auth.mode == "token" and scope["path"] != self.settings.path:
+        if scope["path"] != self.settings.path:
             return await JSONResponse({"error": "not_found"}, status_code=404)(scope, receive, send)
-        browser = scope["path"] == "/consent"
         origin = headers.get("origin")
-        allowed = {self.settings.issuer, *self.settings.allowed_origins}
-        if (origin is not None and origin not in allowed) or (
-            browser and origin is not None and origin != self.settings.issuer
-        ):
-            return await JSONResponse({"error": "invalid_origin"}, status_code=403)(
-                scope, receive, send
-            )
-        if browser and scope["method"] == "POST" and origin != self.settings.issuer:
+        allowed = {self.settings.origin, *self.settings.allowed_origins}
+        if origin is not None and origin not in allowed:
             return await JSONResponse({"error": "invalid_origin"}, status_code=403)(
                 scope, receive, send
             )
@@ -191,22 +139,15 @@ class HTTPEdge:
             # Browser preflights never carry bearer authority or dispatch tools.
             return await Response(status_code=204)(scope, receive, send)
         limits = self.settings.limits
-        rpc = scope["path"] == self.settings.path
-        field = "rpc_active" if rpc else "auth_active"
-        cap = (
-            limits.max_concurrent_calls + limits.max_pending_calls
-            if rpc
-            else limits.max_concurrent_auth_requests
-        )
-        if getattr(self, field) >= cap:
+        if self.rpc_active >= limits.max_concurrent_calls + limits.max_pending_calls:
             return await JSONResponse({"error": "temporarily_unavailable"}, status_code=503)(
                 scope, receive, send
             )
-        setattr(self, field, getattr(self, field) + 1)
-        timeout = limits.request_timeout_seconds if rpc else limits.oauth_request_timeout_seconds
-        deadline_token = HTTP_RPC_DEADLINE.set(time.monotonic() + timeout if rpc else None)
+        self.rpc_active += 1
+        timeout = limits.request_timeout_seconds
+        deadline_token = HTTP_RPC_DEADLINE.set(time.monotonic() + timeout)
         try:
-            await asyncio.wait_for(self._request(scope, receive, send, headers, rpc), timeout)
+            await asyncio.wait_for(self._request(scope, receive, send, headers), timeout)
         except asyncio.TimeoutError:
             await JSONResponse({"error": "request_timeout"}, status_code=503)(scope, receive, send)
         except asyncio.CancelledError:
@@ -219,10 +160,10 @@ class HTTPEdge:
             )
         finally:
             HTTP_RPC_DEADLINE.reset(deadline_token)
-            setattr(self, field, getattr(self, field) - 1)
+            self.rpc_active -= 1
 
-    async def _request(self, scope, receive, send, headers, rpc):
-        if rpc and scope["method"] != "POST":
+    async def _request(self, scope, receive, send, headers):
+        if scope["method"] != "POST":
             record = await self.application.access_record(headers.get("authorization", ""))
             if record is None:
                 response = self.application.unauthorized()
@@ -303,7 +244,7 @@ class HTTPEdge:
         start["headers"] = [
             (key, value) for key, value in start.get("headers", []) if key.lower() not in blocked
         ]
-        if start["status"] == 401 and rpc:
+        if start["status"] == 401:
             start["headers"] = [
                 (key, value)
                 for key, value in start["headers"]

@@ -15,15 +15,6 @@ class ConfigError(ValueError):
 
 
 @dataclass(frozen=True)
-class MCPAuthSettings:
-    mode: str = "token"
-    access_token_minutes: int = 15
-    refresh_token_days: int = 30
-    authorization_code_seconds: int = 120
-    allow_dynamic_registration: bool = True
-
-
-@dataclass(frozen=True)
 class MCPPermissions:
     monitoring: bool = True
 
@@ -33,11 +24,9 @@ class MCPLimits:
     max_concurrent_calls: int = 4
     max_pending_calls: int = 4
     request_timeout_seconds: int = 15
-    oauth_request_timeout_seconds: int = 8
+    auth_request_timeout_seconds: int = 8
     max_concurrent_auth_requests: int = 4
-    max_pending_authorizations: int = 64
-    max_registered_clients: int = 128
-    max_active_grants: int = 128
+    max_agent_tokens: int = 128
     max_rows: int = 200
     max_history_hours: int = 168
     max_request_bytes: int = 65536
@@ -51,13 +40,10 @@ class MCPSettings:
     port: int = 8001
     path: str = "/mcp"
     public_url: str = ""
-    issuer: str = ""
-    allow_insecure_loopback: bool = False
+    origin: str = ""
     allowed_origins: tuple[str, ...] = ()
     # Canonical string CIDRs; no DNS lookups are performed.
-    trusted_proxy_cidrs: tuple[str, ...] = ()
     additional_lan_cidrs: tuple[str, ...] = ()
-    auth: MCPAuthSettings = field(default_factory=MCPAuthSettings)
     permissions: MCPPermissions = field(default_factory=MCPPermissions)
     limits: MCPLimits = field(default_factory=MCPLimits)
 
@@ -134,13 +120,6 @@ def _host(value, name: str) -> str:
     return lowered
 
 
-def _literal_loopback(host: str) -> bool:
-    try:
-        return ipaddress.ip_address(host).is_loopback
-    except ValueError:
-        return False
-
-
 def _path(value) -> str:
     if (
         type(value) is not str
@@ -150,7 +129,7 @@ def _path(value) -> str:
     ):
         raise _invalid("path", "must be a canonical absolute nonempty resource path")
     if any(value == route or value.startswith(route + "/") for route in _RESERVED):
-        raise _invalid("path", "collides with a reserved OAuth route")
+        raise _invalid("path", "collides with a reserved route")
     return value
 
 
@@ -197,29 +176,17 @@ def _list(value, name: str) -> list:
     return value
 
 
-def _origins(
-    root: dict, insecure: bool, host: str, *, token=False, lan_cidrs=()
-) -> tuple[str, ...]:
+def _origins(root: dict, lan_cidrs=()) -> tuple[str, ...]:
     origins = []
     for entry in _list(root.get("allowed_origins", []), "allowed_origins"):
         canonical, _, origin_host = _url(entry, "allowed_origins")
-        if token:
-            _token_host(origin_host, lan_cidrs, "allowed_origins")
-            if canonical not in origins:
-                origins.append(canonical)
-            continue
-        if not canonical.startswith("https://") and not (
-            insecure and _literal_loopback(host) and _literal_loopback(origin_host)
-        ):
-            raise _invalid(
-                "allowed_origins", "requires HTTPS except explicitly allowed literal loopback"
-            )
+        _token_host(origin_host, lan_cidrs, "allowed_origins")
         if canonical not in origins:
             origins.append(canonical)
     return tuple(origins)
 
 
-def _proxy_cidrs(root: dict, name="trusted_proxy_cidrs") -> tuple[str, ...]:
+def _lan_cidrs(root: dict, name="additional_lan_cidrs") -> tuple[str, ...]:
     cidrs = []
     for entry in _list(root.get(name, []), name):
         if type(entry) is not str or len(entry) > 64 or "/" not in entry or "%" in entry:
@@ -280,20 +247,13 @@ _LIMIT_BOUNDS = {
     "max_concurrent_calls": (1, 32),
     "max_pending_calls": (0, 128),
     "request_timeout_seconds": (1, 120),
-    "oauth_request_timeout_seconds": (1, 60),
+    "auth_request_timeout_seconds": (1, 60),
     "max_concurrent_auth_requests": (1, 32),
-    "max_pending_authorizations": (1, 1024),
-    "max_registered_clients": (1, 4096),
-    "max_active_grants": (1, 4096),
+    "max_agent_tokens": (1, 4096),
     "max_rows": (1, 200),
     "max_history_hours": (1, 168),
     "max_request_bytes": (1024, 1048576),
     "max_response_bytes": (1024, 1048576),
-}
-_AUTH_BOUNDS = {
-    "access_token_minutes": (1, 60),
-    "refresh_token_days": (1, 90),
-    "authorization_code_seconds": (1, 300),
 }
 
 
@@ -303,24 +263,6 @@ def _mapping(value, name: str, allowed: set[str]) -> dict:
     if set(value) - allowed:
         raise _invalid(name, "contains unsupported settings")
     return value
-
-
-def _auth(root: dict) -> MCPAuthSettings:
-    value = _mapping(root.get("auth", {}), "auth", {f.name for f in fields(MCPAuthSettings)})
-    mode = value.get("mode", "token")
-    if type(mode) is not str or mode not in ("token", "oauth"):
-        raise _invalid("auth.mode", "must be token or oauth")
-    kwargs = {
-        name: _integer(value.get(name, getattr(MCPAuthSettings(), name)), "auth." + name, *bounds)
-        for name, bounds in _AUTH_BOUNDS.items()
-    }
-    return MCPAuthSettings(
-        mode=mode,
-        allow_dynamic_registration=_boolean(
-            value.get("allow_dynamic_registration", True), "auth.allow_dynamic_registration"
-        ),
-        **kwargs,
-    )
 
 
 def _limits(root: dict) -> MCPLimits:
@@ -348,41 +290,21 @@ def parse_settings(config: dict) -> MCPSettings:
         raise ConfigError("mcp.enabled must be a boolean", "invalid_mcp_enabled")
     if not enabled:
         return MCPSettings()
-    _mapping(root, "config", {f.name for f in fields(MCPSettings)} - {"issuer"})
-    auth = _auth(root)
+    _mapping(root, "config", {f.name for f in fields(MCPSettings)} - {"origin"})
     permissions = _mapping(root.get("permissions", {}), "permissions", {"monitoring"})
     permissions = MCPPermissions(
         _boolean(permissions.get("monitoring", True), "permissions.monitoring")
     )
     limits = _limits(root)
-    token = auth.mode == "token"
-    host = _host(root.get("host", "0.0.0.0" if token else "127.0.0.1"), "host")
+    host = _host(root.get("host", "0.0.0.0"), "host")
     port = _integer(root.get("port", 8001), "port", 1, 65535)
     path = _path(root.get("path", "/mcp"))
-    public_url, issuer, public_host = _url(root.get("public_url", ""), "public_url", path=path)
-    insecure = _boolean(root.get("allow_insecure_loopback", False), "allow_insecure_loopback")
-    if insecure and (
-        not public_url.startswith("http://")
-        or not _literal_loopback(host)
-        or not _literal_loopback(public_host)
-    ):
-        raise _invalid(
-            "allow_insecure_loopback", "requires an HTTP literal-loopback bind/public profile"
-        )
-    lan_cidrs = _proxy_cidrs(root, "additional_lan_cidrs")
-    if token:
-        _token_host(public_host, lan_cidrs, "public_url")
-        if host not in ("0.0.0.0", "::"):
-            _token_host(host, lan_cidrs, "host")
-    elif not public_url.startswith("https://"):
-        if not insecure or not _literal_loopback(host) or not _literal_loopback(public_host):
-            raise _invalid(
-                "public_url", "requires HTTPS except explicitly allowed literal loopback"
-            )
-    origins = _origins(root, insecure, host, token=token, lan_cidrs=lan_cidrs)
-    cidrs = _proxy_cidrs(root)
-    if insecure and cidrs:
-        raise _invalid("trusted_proxy_cidrs", "cannot be combined with insecure loopback mode")
+    public_url, origin, public_host = _url(root.get("public_url", ""), "public_url", path=path)
+    lan_cidrs = _lan_cidrs(root)
+    _token_host(public_host, lan_cidrs, "public_url")
+    if host not in ("0.0.0.0", "::"):
+        _token_host(host, lan_cidrs, "host")
+    origins = _origins(root, lan_cidrs)
     _check_web_listener(config, host, port)
     return MCPSettings(
         enabled=True,
@@ -390,12 +312,9 @@ def parse_settings(config: dict) -> MCPSettings:
         port=port,
         path=path,
         public_url=public_url,
-        issuer=issuer,
-        allow_insecure_loopback=insecure,
+        origin=origin,
         allowed_origins=origins,
-        trusted_proxy_cidrs=cidrs,
         additional_lan_cidrs=lan_cidrs,
-        auth=auth,
         permissions=permissions,
         limits=limits,
     )

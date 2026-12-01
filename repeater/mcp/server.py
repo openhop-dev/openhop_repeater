@@ -1,4 +1,4 @@
-"""Official MCP SDK resource-server integration (OAuth routes are assembled here)."""
+"""Official MCP SDK resource-server integration."""
 
 from mcp.server import MCPServer
 from mcp.server.auth.provider import AccessToken
@@ -21,21 +21,17 @@ from .workers import WorkerError
 class MonitoringMCPServer(MCPServer):
     """Keep SDK argument/error diagnostics out of responses and SDK info logs."""
 
-    token_mode: bool = False
-
     async def list_tools(self):
         # MCPServer's actual on_list_tools hook delegates here in SDK 2.3.0.
         token = get_access_token()
-        can_write = self.token_mode and token is not None and "openhop:write" in token.scopes
+        can_write = token is not None and "openhop:write" in token.scopes
         return [
             tool for tool in await super().list_tools() if can_write or tool.name not in WRITE_TOOLS
         ]
 
     async def call_tool(self, name, arguments, context=None):
         token = get_access_token()
-        if name in WRITE_TOOLS and (
-            not self.token_mode or token is None or "openhop:write" not in token.scopes
-        ):
+        if name in WRITE_TOOLS and (token is None or "openhop:write" not in token.scopes):
             raise ToolError("forbidden")
         try:
             # The SDK otherwise ignores extra top-level kwargs. Never silently
@@ -78,19 +74,10 @@ class MonitoringMCPServer(MCPServer):
 
 
 class MCPApplication:
-    def __init__(self, daemon, settings, store, auth_lane, runtime, cimd=None):
+    def __init__(self, daemon, settings, store, auth_lane, runtime):
         self.daemon, self.settings, self.store = daemon, settings, store
         self.auth_lane, self.runtime = auth_lane, runtime
-        self.token_mode = settings.auth.mode == "token"
-        self.challenge = (
-            'Bearer resource_metadata="'
-            + settings.issuer
-            + "/.well-known/oauth-protected-resource"
-            + settings.path
-            + '", scope="openhop:read offline_access"'
-        )
-        if self.token_mode:
-            self.challenge = 'Bearer realm="openHop MCP", scope="openhop:read"'
+        self.challenge = 'Bearer realm="openHop MCP", scope="openhop:read"'
         application = self
 
         class Verifier:
@@ -115,9 +102,9 @@ class MCPApplication:
             "openHop Repeater",
             token_verifier=Verifier(),
             auth=AuthSettings(
-                issuer_url=settings.issuer,
-                resource_server_url=None if self.token_mode else settings.public_url,
-                validate_token_resource=not self.token_mode,
+                issuer_url=settings.origin,
+                resource_server_url=None,
+                validate_token_resource=False,
                 required_scopes=["openhop:read"],
             ),
         )
@@ -129,34 +116,25 @@ class MCPApplication:
             transport_security=TransportSecuritySettings(
                 enable_dns_rebinding_protection=True,
                 allowed_hosts=[urlsplit(settings.public_url).netloc],
-                allowed_origins=[settings.issuer, *settings.allowed_origins],
+                allowed_origins=[settings.origin, *settings.allowed_origins],
             ),
         )
-        self.sdk.token_mode = self.token_mode
         register_tools(self)
-        self.oauth = None
-        if not self.token_mode:
-            from .oauth import OAuthHTTP
-
-            self.oauth = OAuthHTTP(self, cimd)
-            self.sdk_app.router.routes[:0] = self.oauth.routes()
         self.app = HTTPEdge(self)
 
     def verify_access(self, token):
-        if self.token_mode:
-            desired = self.daemon.config.get("mcp")
-            if not isinstance(desired, dict) or desired.get("enabled") is not True:
-                return None
-            permissions = desired.get("permissions", {})
-            if not isinstance(permissions, dict) or permissions.get("monitoring", True) is not True:
-                return None
-            if not self.settings.permissions.monitoring:
-                return None
-            return self.store.verify(token, self.settings.public_url)
-        return self.store.verify_access(token, self.settings.public_url)
+        desired = self.daemon.config.get("mcp")
+        if not isinstance(desired, dict) or desired.get("enabled") is not True:
+            return None
+        permissions = desired.get("permissions", {})
+        if not isinstance(permissions, dict) or permissions.get("monitoring", True) is not True:
+            return None
+        if not self.settings.permissions.monitoring:
+            return None
+        return self.store.verify(token, self.settings.public_url)
 
     async def db(self, operation):
-        # Preserve a safe OAuth reason across the generic worker's sanitization,
+        # Preserve a safe storage reason across the generic worker's sanitization,
         # without moving SQLite/fsync/epoch work back onto the daemon event loop.
         def invoke(cancel, deadline):
             try:

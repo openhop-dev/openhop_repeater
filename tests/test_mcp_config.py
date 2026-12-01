@@ -9,15 +9,14 @@ import pytest
 def test_absent_and_disabled_return_immutable_safe_defaults():
     settings = importlib.import_module("repeater.mcp.config").parse_settings({})
     assert settings.enabled is False
-    assert (settings.host, settings.port, settings.path, settings.public_url, settings.issuer) == (
+    assert (settings.host, settings.port, settings.path, settings.public_url, settings.origin) == (
         "0.0.0.0",
         8001,
         "/mcp",
         "",
         "",
     )
-    assert settings.auth.mode == "token"
-    assert settings.allowed_origins == settings.trusted_proxy_cidrs == ()
+    assert settings.allowed_origins == ()
     with pytest.raises(FrozenInstanceError):
         settings.enabled = True
 
@@ -52,7 +51,6 @@ def _enabled(**updates):
         "mcp": {
             "enabled": True,
             "public_url": "https://monitor.example/mcp",
-            "auth": {"mode": "oauth"},
             **updates,
         }
     }
@@ -65,7 +63,7 @@ def test_enabled_public_resource_and_root_issuer_are_normalized():
     assert settings.enabled
     assert settings.host == "0.0.0.0" and settings.port == 9001
     assert settings.public_url == "https://monitor.example/mcp"
-    assert settings.issuer == "https://monitor.example"
+    assert settings.origin == "https://monitor.example"
 
 
 @pytest.mark.parametrize("port", [True, False, 0, 65536, "8001", 1.0, None])
@@ -123,7 +121,7 @@ def test_noncanonical_or_reserved_resource_paths_are_rejected(path):
         None,
         "monitor.example/mcp",
         "ftp://monitor.example/mcp",
-        "https://person:private@monitor.example/mcp",
+        "https://person:***@monitor.example/mcp",
         "https://monitor.example/mcp?x=1",
         "https://monitor.example/mcp#x",
         "https://monitor.example/other",
@@ -148,48 +146,6 @@ def test_public_url_must_exactly_identify_canonical_resource(url):
 
 
 @pytest.mark.parametrize(
-    "bind,public", [("127.0.0.1", "http://127.0.0.1:8001/mcp"), ("::1", "http://[::1]:8001/mcp")]
-)
-def test_plain_http_requires_explicit_literal_loopback_exception(bind, public):
-    from repeater.mcp.config import ConfigError, parse_settings
-
-    with pytest.raises(ConfigError):
-        parse_settings(_enabled(host=bind, public_url=public))
-    settings = parse_settings(_enabled(host=bind, public_url=public, allow_insecure_loopback=True))
-    assert settings.issuer == public.removesuffix("/mcp")
-
-
-@pytest.mark.parametrize(
-    "bind,public",
-    [
-        ("0.0.0.0", "http://127.0.0.1:8001/mcp"),
-        ("127.0.0.1", "http://localhost:8001/mcp"),
-        ("localhost", "http://127.0.0.1:8001/mcp"),
-        ("192.168.1.2", "http://192.168.1.2:8001/mcp"),
-        ("127.0.0.1", "http://monitor.example/mcp"),
-    ],
-)
-def test_no_plaintext_lan_or_hostname_exception(bind, public):
-    from repeater.mcp.config import ConfigError, parse_settings
-
-    with pytest.raises(ConfigError):
-        parse_settings(_enabled(host=bind, public_url=public, allow_insecure_loopback=True))
-
-
-def test_exact_origins_and_canonical_proxy_cidrs_are_immutable():
-    from repeater.mcp.config import parse_settings
-
-    settings = parse_settings(
-        _enabled(
-            allowed_origins=["https://ui.example", "https://ui.example:8443"],
-            trusted_proxy_cidrs=["192.0.2.0/24", "2001:db8::/32"],
-        )
-    )
-    assert settings.allowed_origins == ("https://ui.example", "https://ui.example:8443")
-    assert settings.trusted_proxy_cidrs == ("192.0.2.0/24", "2001:db8::/32")
-
-
-@pytest.mark.parametrize(
     "origins",
     [
         "*",
@@ -197,11 +153,10 @@ def test_exact_origins_and_canonical_proxy_cidrs_are_immutable():
         ["null"],
         ["https://ui.example/"],
         ["https://*.example"],
-        ["https://user:private@ui.example"],
+        ["https://user:***@ui.example"],
         ["https://ui.example/path"],
         ["https://ui.example?x=1"],
         ["HTTPS://ui.example"],
-        ["http://ui.example"],
         [None],
         None,
     ],
@@ -232,19 +187,6 @@ def test_proxy_trust_requires_valid_cidr_list(cidrs):
         parse_settings(_enabled(trusted_proxy_cidrs=cidrs))
 
 
-def test_plaintext_loopback_must_not_trust_proxies():
-    from repeater.mcp.config import ConfigError, parse_settings
-
-    with pytest.raises(ConfigError):
-        parse_settings(
-            _enabled(
-                public_url="http://127.0.0.1:8001/mcp",
-                allow_insecure_loopback=True,
-                trusted_proxy_cidrs=["127.0.0.0/8"],
-            )
-        )
-
-
 @pytest.mark.parametrize(
     "http_host,mcp_host",
     [
@@ -270,11 +212,9 @@ _LIMIT_DEFAULTS = {
     "max_concurrent_calls": 4,
     "max_pending_calls": 4,
     "request_timeout_seconds": 15,
-    "oauth_request_timeout_seconds": 8,
+    "auth_request_timeout_seconds": 8,
     "max_concurrent_auth_requests": 4,
-    "max_pending_authorizations": 64,
-    "max_registered_clients": 128,
-    "max_active_grants": 128,
+    "max_agent_tokens": 128,
     "max_rows": 200,
     "max_history_hours": 168,
     "max_request_bytes": 65536,
@@ -294,26 +234,13 @@ def test_all_auth_permission_and_limit_keys_are_effective_and_frozen():
     }
     settings = parse_settings(
         _enabled(
-            auth={
-                "mode": "oauth",
-                "access_token_minutes": 12,
-                "refresh_token_days": 7,
-                "authorization_code_seconds": 90,
-                "allow_dynamic_registration": False,
-            },
             permissions={"monitoring": False},
             limits=overrides,
         )
     )
-    assert settings.auth.access_token_minutes == 12
-    assert settings.auth.refresh_token_days == 7
-    assert settings.auth.authorization_code_seconds == 90
-    assert settings.auth.allow_dynamic_registration is False
     assert settings.permissions.monitoring is False
     for key, value in overrides.items():
         assert getattr(settings.limits, key) == value
-    with pytest.raises(FrozenInstanceError):
-        settings.auth.mode = "none"
     with pytest.raises(FrozenInstanceError):
         settings.permissions.monitoring = True
     with pytest.raises(FrozenInstanceError):
@@ -329,17 +256,6 @@ def test_active_nested_sections_require_mappings(section, value):
         parse_settings(_enabled(**{section: value}))
 
 
-@pytest.mark.parametrize("mode", ["none", "token", "password", "OAUTH", "", None, False])
-def test_authentication_modes_are_explicit_and_bounded(mode):
-    from repeater.mcp.config import ConfigError, parse_settings
-
-    if mode == "token":
-        assert parse_settings(_enabled(auth={"mode": mode})).auth.mode == "token"
-    else:
-        with pytest.raises(ConfigError):
-            parse_settings(_enabled(auth={"mode": mode}))
-
-
 @pytest.mark.parametrize("field", list(_LIMIT_DEFAULTS))
 @pytest.mark.parametrize(
     "value", [None, True, False, -1, 1.5, "4", float("nan"), float("inf"), 10**20]
@@ -349,17 +265,6 @@ def test_limits_are_strict_finite_bounded_integers(field, value):
 
     with pytest.raises(ConfigError):
         parse_settings(_enabled(limits={field: value}))
-
-
-@pytest.mark.parametrize(
-    "field", ["access_token_minutes", "refresh_token_days", "authorization_code_seconds"]
-)
-@pytest.mark.parametrize("value", [None, True, 0, -1, 1.5, "15", float("inf"), 10**20])
-def test_token_lifetimes_are_bounded_real_integers(field, value):
-    from repeater.mcp.config import ConfigError, parse_settings
-
-    with pytest.raises(ConfigError):
-        parse_settings(_enabled(auth={field: value}))
 
 
 @pytest.mark.parametrize("value", [None, 0, 1, "true", [], {}])
@@ -407,14 +312,12 @@ def test_example_documents_every_supported_operator_key_and_default():
         (Path(__file__).resolve().parents[1] / "config.yaml.example").read_text()
     )
     documented = example["mcp"]
-    assert set(documented) == {f.name for f in fields(MCPSettings)} - {"issuer"}
-    for section in ("auth", "permissions", "limits"):
+    assert set(documented) == {f.name for f in fields(MCPSettings)} - {"origin"}
+    for section in ("permissions", "limits"):
         assert set(documented[section]) == {f.name for f in fields(getattr(MCPSettings(), section))}
     documented["enabled"] = True
     documented["public_url"] = "https://monitor.example/mcp"
     settings = parse_settings(example)
-    assert settings.auth.mode == "token"
-    assert settings.auth == MCPSettings().auth
     assert settings.permissions == MCPSettings().permissions
     assert settings.limits == MCPSettings().limits
 
@@ -434,17 +337,8 @@ def test_nested_resource_path_and_nondefault_port_keep_root_issuer():
     settings = parse_settings(
         _enabled(path="/api/v1/mcp", public_url="https://[::1]:8443/api/v1/mcp")
     )
-    assert settings.issuer == "https://[::1]:8443"
+    assert settings.origin == "https://[::1]:8443"
     assert settings.path == "/api/v1/mcp"
-
-
-@pytest.mark.parametrize("host", ["0.0.0.0", "127.0.0.1", "192.0.2.2"])
-@pytest.mark.parametrize("public", ["https://monitor.example/mcp", "https://127.0.0.1:8001/mcp"])
-def test_loopback_exception_cannot_disable_https_on_an_https_profile(host, public):
-    from repeater.mcp.config import ConfigError, parse_settings
-
-    with pytest.raises(ConfigError):
-        parse_settings(_enabled(host=host, public_url=public, allow_insecure_loopback=True))
 
 
 @pytest.mark.parametrize("field,value", [("max_rows", 201), ("max_history_hours", 169)])

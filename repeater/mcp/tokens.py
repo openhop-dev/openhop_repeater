@@ -1,8 +1,7 @@
-"""Private local-agent token authority (stdlib only; never an OAuth migration).
+"""Private scoped agent-token authority, independent of Web credentials.
 
-The service constructor creates separate ``agent-tokens.*`` files. Administrative
-``open_existing`` handles share its SQLite transactions without taking the
-service's lifetime lock. The accepted OAuth files in ``directory`` are untouched.
+Administrative ``open_existing`` handles share SQLite transactions without taking
+the service's lifetime lock. Foreign state files are never opened or migrated.
 """
 
 from __future__ import annotations
@@ -16,25 +15,26 @@ import threading
 import time
 import unicodedata
 
-from .store import OAuthStore, StoreError, _OpaqueSecret
+from .store import CredentialStore, StoreError, _OpaqueSecret
 
 
-class MCPTokenStore(OAuthStore):
+class MCPTokenStore(CredentialStore):
     """Scoped opaque bearer tokens; persistent authority follows the local admin."""
 
     DB_NAME = "agent-tokens.sqlite3"
     MARKER_NAME = "agent-tokens.json"
     KEY_NAME = "agent-tokens.key"
     LOCK_NAME = "agent-tokens.lock"
+    # Foreign former-authority files are allowed but never opened or migrated.
     _COEXISTING_FILES = frozenset(
         {
-            OAuthStore.DB_NAME,
-            OAuthStore.DB_NAME + "-journal",
-            OAuthStore.DB_NAME + "-wal",
-            OAuthStore.DB_NAME + "-shm",
-            OAuthStore.MARKER_NAME,
-            OAuthStore.KEY_NAME,
-            OAuthStore.LOCK_NAME,
+            "oauth.sqlite3",
+            "oauth.sqlite3-journal",
+            "oauth.sqlite3-wal",
+            "oauth.sqlite3-shm",
+            "initialized.json",
+            "epoch.key",
+            "store.lock",
         }
     )
     PREFIX = "ohmcp_agent_"

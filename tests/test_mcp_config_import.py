@@ -16,7 +16,6 @@ def _mcp(**updates):
     return {
         "enabled": True,
         "public_url": "https://monitor.example/mcp",
-        "auth": {"mode": "oauth"},
         **updates,
     }
 
@@ -102,7 +101,7 @@ def import_env(tmp_path, monkeypatch):
         {"enabled": "yes"},
         {"port": True},
         {"path": "/new-path"},
-        {"public_url": "http://monitor.example/mcp"},
+        {"public_url": "http://8.8.8.8/mcp"},
         {"auth": {"mode": "none"}},
     ],
 )
