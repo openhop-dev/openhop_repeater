@@ -1,14 +1,17 @@
-"""Explicit bounded monitoring catalog; no generic REST/command adapters."""
+"""Explicit scoped read/control catalog; no generic REST/command adapters."""
 
 from typing import Annotated, Any, Literal
 
 from mcp.server.auth.middleware.auth_context import get_access_token
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import ToolAnnotations
-from pydantic import BaseModel, BeforeValidator, Field
+from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, with_config
+from typing_extensions import TypedDict
 
 from .models import RuntimeReadError
+from .controls import WRITE_TOOLS
 from .workers import WorkerError
+from .store import StoreError
 
 
 def _integer_hours(value: Any) -> int:
@@ -35,6 +38,42 @@ class MonitoringOutput(BaseModel):
     data: dict[str, Any]
 
 
+@with_config(ConfigDict(extra="forbid", strict=True))
+class RepeaterSettingsPatch(TypedDict, total=False):
+    node_name: Annotated[str, Field(max_length=31)]
+    owner_info: Annotated[str, Field(max_length=1024)]
+    latitude: Annotated[float, Field(ge=-90, le=90, allow_inf_nan=False)]
+    longitude: Annotated[float, Field(ge=-180, le=180, allow_inf_nan=False)]
+    max_flood_hops: Annotated[int, Field(ge=0, le=64)]
+    send_advert_interval_hours: Annotated[int, Field(ge=0, le=168)]
+    advert_interval_minutes: Annotated[int, Field(ge=0, le=10080)]
+    direct_advert_interval_hours: Annotated[int, Field(ge=0, le=168)]
+
+
+@with_config(ConfigDict(extra="forbid", strict=True))
+class RadioSettingsPatch(TypedDict, total=False):
+    frequency: Annotated[int, Field(ge=100000000, le=1000000000)]
+    bandwidth: Annotated[int, Field(ge=7800, le=500000)]
+    spreading_factor: Annotated[int, Field(ge=5, le=12)]
+    coding_rate: Annotated[int, Field(ge=5, le=8)]
+    tx_power: Annotated[int, Field(ge=2, le=30)]
+
+
+@with_config(ConfigDict(extra="forbid", strict=True))
+class DutyCyclePatch(TypedDict, total=False):
+    enforcement_enabled: bool
+    max_airtime_percent: Annotated[float, Field(ge=0.1, le=100, allow_inf_nan=False)]
+
+
+class ControlOutput(BaseModel):
+    status: Literal["applied", "saved", "accepted", "scheduled", "failed", "unknown"]
+    saved: bool | None
+    applied: bool | None
+    restart_required: bool
+    scheduled: bool | None
+    error_code: str | None
+
+
 def register_tools(application):
     sdk, settings = application.sdk, application.settings
     RowLimit = Annotated[int, Field(strict=True, ge=1, le=settings.limits.max_rows)]
@@ -43,31 +82,126 @@ def register_tools(application):
         read_only_hint=True, destructive_hint=False, idempotent_hint=True, open_world_hint=False
     )
 
-    async def invoke(name, arguments):
+    async def invoke(name: str, arguments: dict) -> Any:
         token = get_access_token()
+        write = name in WRITE_TOOLS
+        scope = "openhop:write" if write else "openhop:read"
+
+        credential = token.token if token is not None else ""
+
+        def permitted():
+            cfg = application.daemon.config.get("mcp")
+            permissions = cfg.get("permissions", {}) if isinstance(cfg, dict) else None
+            return bool(
+                isinstance(cfg, dict)
+                and cfg.get("enabled") is True
+                and isinstance(permissions, dict)
+                and permissions.get("monitoring", True) is True
+                and token is not None
+                and scope in token.scopes
+                and (not write or application.token_mode)
+            )
 
         async def authorize():
-            cfg = application.daemon.config.get("mcp") or {}
-            permissions = cfg.get("permissions") or {}
-            if (
-                cfg.get("enabled") is not True
-                or permissions.get("monitoring", True) is not True
-                or token is None
-                or "openhop:read" not in token.scopes
-            ):
+            if not permitted():
                 return False
-            record = await application.db(
-                lambda: application.store.verify_access(token.token, settings.public_url)
-            )
-            return bool(record and "openhop:read" in record["scopes"])
+            record = await application.db(lambda: application.verify_access(credential))
+            return bool(record and scope in record["scopes"])
+
+        def admit(cancel, deadline):
+            # Runs on the existing bounded tool worker, after ConfigManager's
+            # lock wait. Never await the event loop while holding its write lock.
+            if not permitted():
+                raise RuntimeReadError("forbidden")
+            try:
+                with application.store.bounded(cancel, deadline):
+                    record = application.verify_access(credential)
+            except (StoreError, WorkerError):
+                raise RuntimeReadError("forbidden") from None
+            if not record or scope not in record["scopes"]:
+                raise RuntimeReadError("forbidden")
 
         try:
-            result = await application.runtime.call(name, arguments, authorize=authorize)
-            return MonitoringOutput.model_validate(result)
+            result = await application.runtime.call(
+                name, arguments, authorize=authorize, admit=admit
+            )
+            return (ControlOutput if write else MonitoringOutput).model_validate(result)
         except (RuntimeReadError, WorkerError) as error:
             raise ToolError(error.code) from None
         except Exception:
             raise ToolError("unavailable") from None
+
+    @sdk.tool(annotations=annotations, structured_output=True)
+    async def get_repeater_settings() -> MonitoringOutput:
+        """Read allowlisted public node/settings and radio IDs before editing; no credentials or hardware polling."""
+        return await invoke("get_repeater_settings", {})
+
+    @sdk.tool(
+        annotations=ToolAnnotations(
+            read_only_hint=False, destructive_hint=True, idempotent_hint=True, open_world_hint=False
+        ),
+        structured_output=True,
+    )
+    async def set_repeater_mode(mode: Literal["forward", "monitor", "no_tx"]) -> ControlOutput:
+        """Persist/apply repeater mode. Forward permits relaying; no_tx disables transmission. Requires write access."""
+        return await invoke("set_repeater_mode", {"mode": mode})
+
+    @sdk.tool(
+        annotations=ToolAnnotations(
+            read_only_hint=False, destructive_hint=True, idempotent_hint=True, open_world_hint=False
+        ),
+        structured_output=True,
+    )
+    async def update_repeater_settings(settings: RepeaterSettingsPatch) -> ControlOutput:
+        """Persist/apply only public node/location/hop/advert settings. Empty/null/unknown fields are rejected; inspect settings first."""
+        return await invoke("update_repeater_settings", {"settings": dict(settings)})
+
+    @sdk.tool(
+        annotations=ToolAnnotations(
+            read_only_hint=False, destructive_hint=True, idempotent_hint=True, open_world_hint=False
+        ),
+        structured_output=True,
+    )
+    async def update_radio_settings(
+        settings: RadioSettingsPatch, radio_id: str | None = None
+    ) -> ControlOutput:
+        """Save RF frequency(Hz), bandwidth(Hz), SF/CR/power(dBm). Requires restart; does not retune live. Null ID selects current default; inspect IDs first."""
+        return await invoke(
+            "update_radio_settings", {"settings": dict(settings), "radio_id": radio_id}
+        )
+
+    @sdk.tool(
+        annotations=ToolAnnotations(
+            read_only_hint=False, destructive_hint=True, idempotent_hint=True, open_world_hint=False
+        ),
+        structured_output=True,
+    )
+    async def set_duty_cycle(settings: DutyCyclePatch) -> ControlOutput:
+        """Persist/apply duty-cycle enforcement and/or max airtime percent (0.1–100). Disabling enforcement may violate local regulations."""
+        return await invoke("set_duty_cycle", {"settings": dict(settings)})
+
+    @sdk.tool(
+        annotations=ToolAnnotations(
+            read_only_hint=False, destructive_hint=True, idempotent_hint=False, open_world_hint=True
+        ),
+        structured_output=True,
+    )
+    async def send_advert(mode: Literal["direct", "flood"]) -> ControlOutput:
+        """Transmit one direct/flood advert via the normal send path. Local acceptance is not remote delivery. Never automatically retry an uncertain call."""
+        return await invoke("send_advert", {"mode": mode})
+
+    @sdk.tool(
+        annotations=ToolAnnotations(
+            read_only_hint=False,
+            destructive_hint=True,
+            idempotent_hint=False,
+            open_world_hint=False,
+        ),
+        structured_output=True,
+    )
+    async def restart_repeater() -> ControlOutput:
+        """Request service restart via the existing scheduler. Scheduled is not completed; disconnect is expected. Never automatically retry an uncertain result."""
+        return await invoke("restart_repeater", {})
 
     @sdk.tool(annotations=annotations, structured_output=True)
     async def get_repeater_status() -> MonitoringOutput:

@@ -954,13 +954,16 @@ logging:
 # Host service bootstrap policy (manual YAML, applied at daemon startup).
 # Set false for embedded/isolated instances or externally managed plugin services.
 # This prevents the daemon from provisioning/starting the host plugin-manager unit;
-# it does not grant MCP clients any service-management capability.
+# it does not grant MCP clients plugin-manager administration.
 services:
   plugin_manager:
     enabled: true
 
-# Optional read-only MCP listener, separate from the web UI/API listener.
-# All MCP changes require a daemon restart; saving never live-rebinds a listener.
+# Optional scoped MCP listener, separate from the web UI/API listener.
+# All MCP listener-setting changes require restart; saves never live-rebind it.
+# Token creation explicitly selects read_only (UI default) or read_write.
+# Read-write also permits allowlisted settings, duty cycle, RF saves, adverts and
+# repeater restart. No global writes-enable knob; no credentials or full-config tool.
 # Manually set enabled: true and the correct public_url here, then restart.
 # The MCP tab is hidden when disabled or absent, like GPS. Once enabled, use
 # WebUI -> Configuration / Access / MCP for tokens and the agent setup prompt.
@@ -1006,8 +1009,9 @@ mcp:
   # forwarding: admission checks the actual socket peer, not forwarded headers.
   additional_lan_cidrs: []
   auth:
-    # Normal local profile: independently revocable, hashed, read-only MCP tokens
-    # created in the WebUI (expiry 1-365 days, default 365). Never put a token here.
+    # Normal local profile: independently revocable, hashed MCP tokens with
+    # explicit read-only/read-write access, created in the WebUI (1-365 days,
+    # default 365). Never put a token here.
     # Tokens are separate from OAuth grants, Web JWTs and web/API credentials.
     # Explicit mode: oauth retains the optional browser/PKCE flow and its strict
     # HTTPS requirements (apart from isolated literal-loopback HTTP tests).
@@ -1019,7 +1023,7 @@ mcp:
     authorization_code_seconds: 120 # integer 1-300
     allow_dynamic_registration: true
   permissions:
-    monitoring: true               # read-only monitoring tools
+    monitoring: true               # required for all MCP tools, including controls
   limits:
     # Strict integers; booleans, strings, fractions and nonfinite values reject.
     max_concurrent_calls: 4          # 1-32 active tool calls

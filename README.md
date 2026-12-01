@@ -17,7 +17,7 @@ integrations.
 - [Supported Hardware](https://docs.openhop.dev/projects/openhop-repeater/hardware-setup/)
 - [Installation](https://docs.openhop.dev/projects/openhop-repeater/installation/)
 - [Configuration](https://docs.openhop.dev/projects/openhop-repeater/config-file/)
-- [Optional LAN MCP monitoring](repeater/mcp/README.md)
+- [Optional LAN MCP access](repeater/mcp/README.md)
 - [MCP agent setup prompt and client configuration](docs/mcp-agent-setup.md)
 - [Policy Engine](https://docs.openhop.dev/projects/openhop-repeater/web-dashboard/)
 - [Upgrading](https://docs.openhop.dev/projects/openhop-repeater/installation/#upgrading-an-older-pymc-installation)
@@ -283,11 +283,11 @@ sudo ./manage.sh
 sudo systemctl restart openhop-repeater
 ```
 
-### Optional LAN MCP monitoring
+### Optional LAN MCP access
 
 The native MCP code lives in [`repeater/mcp/`](repeater/mcp/README.md), inside
-this Repeater repository. It exposes five read-only monitoring tools through a
-separate Streamable HTTP listener, **off by default**. There is no separate MCP
+this Repeater repository. It exposes bounded monitoring/settings reads and explicit
+write-scoped controls through a separate Streamable HTTP listener, **off by default**. There is no separate MCP
 repository or server to install on the agent's machine, and no Core change is
 needed to connect a client.
 
@@ -295,7 +295,10 @@ The normal profile is a direct trusted-LAN HTTP URL with a dedicated MCP token:
 manually set `mcp.enabled: true`, token mode and the advertised LAN URL in
 `config.yaml`, then restart Repeater. Like GPS, the **Configuration → Access →
 MCP** tab is hidden while disabled or absent. After opting in, use that tab to
-create a named token. The WebUI does not enable or disable MCP. Keep the one-time
+create a named token and select **Read-only** (default) or **Read-write** access.
+Read-write permits the explicit settings, radio, duty-cycle, advert and restart
+tools; it is not Web/API or credential administration. The WebUI does not enable
+or disable MCP. Keep the one-time
 token in the agent's credential store or
 `OPENHOP_MCP_TOKEN`, not in the URL, YAML, source or chat. Copy the
 [secret-free agent setup prompt](docs/mcp-agent-setup.md#copyable-agent-setup-prompt)

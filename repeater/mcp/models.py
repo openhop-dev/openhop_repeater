@@ -4,10 +4,16 @@ from __future__ import annotations
 
 import json
 import re
+from contextvars import ContextVar
 from datetime import datetime, timedelta, timezone
 from typing import Literal, TypedDict
 
 from .workers import WorkerError
+
+
+# Set/reset by the HTTP owner; inherited by SDK request tasks, never global
+# mutable request state. Direct runtime callers retain their own bounded budget.
+HTTP_RPC_DEADLINE: ContextVar[float | None] = ContextVar("mcp_http_rpc_deadline", default=None)
 
 
 class RuntimeReadError(WorkerError):

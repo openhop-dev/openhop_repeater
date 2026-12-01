@@ -50,7 +50,10 @@ async def wire(tmp_path):
     )
     runtime, lane = MCPRuntime(daemon, settings), WorkerLane(4, 0, 2, "synthetic-token-auth")
     app = MCPApplication(daemon, settings, store, lane, runtime)
-    first, second = store.issue("Laptop", RESOURCE), store.issue("Desktop", RESOURCE)
+    first, second = (
+        store.issue("Laptop", RESOURCE, access="read_only"),
+        store.issue("Desktop", RESOURCE, access="read_only"),
+    )
     ready, stop = asyncio.Event(), asyncio.Event()
 
     async def lifespan():
@@ -110,6 +113,7 @@ async def test_two_agents_execute_unchanged_tools_and_revocation_is_immediate(wi
                 tools = (await session.list_tools()).tools
                 assert {tool.name for tool in tools} == {
                     "get_repeater_status",
+                    "get_repeater_settings",
                     "get_sensor_readings",
                     "get_neighbor_links",
                     "query_packets",

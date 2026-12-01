@@ -267,7 +267,7 @@ def test_empty_token_list_does_not_create_state(admin_http):
 
 def test_create_requires_running_effective_token_profile(admin_http):
     status, _, response = admin_http.request(
-        "create_token", "POST", {"name": "Agent", "expires_days": 365}
+        "create_token", "POST", {"name": "Agent", "expires_days": 365, "access": "read_only"}
     )
     assert status == 409
     assert response["error_code"] == "mcp_not_ready"
@@ -286,7 +286,7 @@ def test_revoke_absent_token_is_idempotent_without_creating_state(admin_http):
     "endpoint,method,body",
     [
         ("tokens", "GET", None),
-        ("create_token", "POST", {"name": "Agent"}),
+        ("create_token", "POST", {"name": "Agent", "access": "read_only"}),
         ("revoke_token", "POST", {"id": "id"}),
     ],
 )
@@ -299,10 +299,10 @@ def test_token_management_rejects_api_credentials(admin_http, endpoint, method, 
 @pytest.mark.parametrize(
     "endpoint,body",
     [
-        ("create_token", {"name": "Agent", "expires_days": True}),
-        ("create_token", {"name": "Agent", "expires_days": 366}),
-        ("create_token", {"name": ""}),
-        ("create_token", {"name": "Agent", "scope": "admin"}),
+        ("create_token", {"name": "Agent", "expires_days": True, "access": "read_only"}),
+        ("create_token", {"name": "Agent", "expires_days": 366, "access": "read_only"}),
+        ("create_token", {"name": "", "access": "read_only"}),
+        ("create_token", {"name": "Agent", "scope": "admin", "access": "read_only"}),
         ("revoke_token", {"id": ""}),
         ("revoke_token", {"id": "id", "token": "synthetic-unaccepted-secret"}),
     ],
@@ -334,11 +334,21 @@ def test_mcp_management_openapi_covers_routes_and_secret_boundaries():
     assert set(metadata["properties"]) == {
         "id",
         "name",
+        "access",
         "scope",
         "created_at",
         "expires_at",
         "last_used_at",
     }
+    assert "access" in metadata["required"]
+    assert metadata["properties"]["access"]["enum"] == ["read_only", "read_write"]
+    assert metadata["properties"]["scope"]["enum"] == ["openhop:read", "openhop:read openhop:write"]
+    create = spec["paths"]["/mcp/create_token"]["post"]["requestBody"]["content"][
+        "application/json"
+    ]["schema"]
+    assert "access" in create["required"]
+    assert create["properties"]["access"]["enum"] == ["read_only", "read_write"]
+    assert "default" not in create["properties"]["access"]
     assert metadata["properties"]["created_at"]["type"] == "number"
     assert metadata["properties"]["last_used_at"]["nullable"] is True
     checker = runpy.run_path(str(root / "scripts/check_openapi_contract.py"))
@@ -401,6 +411,47 @@ def running_token_service(admin_http):
         admin_http.daemon.mcp_service.service = None
 
 
+@pytest.mark.parametrize("access", ["read_only", "read_write"])
+def test_owner_selects_required_access_and_reads_back_actual_scope(
+    admin_http, running_token_service, access
+):
+    store, settings = running_token_service
+    status, _, response = admin_http.request(
+        "create_token", "POST", {"name": "Agent", "expires_days": 1, "access": access}
+    )
+    assert status == 200, response
+    issued = response["data"]
+    scopes = ["openhop:read"] + (["openhop:write"] if access == "read_write" else [])
+    assert issued["token_info"]["access"] == access
+    assert issued["token_info"]["scope"] == " ".join(scopes)
+    assert store.verify(issued["token"], settings.public_url)["scopes"] == scopes
+    metadata = admin_http.request("tokens")[2]["data"]["tokens"][0]
+    assert metadata["access"] == access
+    assert metadata["scope"] == " ".join(scopes)
+    assert issued["token"] not in json.dumps(metadata)
+
+
+@pytest.mark.parametrize(
+    "access", [None, "read", "write", "READ_ONLY", "read-write", "", True, [], {}]
+)
+def test_owner_rejects_invalid_access_before_issuing(admin_http, running_token_service, access):
+    store, _ = running_token_service
+    status, _, response = admin_http.request(
+        "create_token", "POST", {"name": "Agent", "access": access}
+    )
+    assert status == 400
+    assert response["error_code"] == "invalid_request"
+    assert store.list_tokens() == []
+
+
+def test_owner_rejects_missing_access_before_issuing(admin_http, running_token_service):
+    store, _ = running_token_service
+    status, _, response = admin_http.request("create_token", "POST", {"name": "Agent"})
+    assert status == 400
+    assert response["error_code"] == "invalid_request"
+    assert store.list_tokens() == []
+
+
 def test_owner_created_token_is_usable_hash_only_and_independently_revocable(
     admin_http, running_token_service
 ):
@@ -408,7 +459,7 @@ def test_owner_created_token_is_usable_hash_only_and_independently_revocable(
     created = []
     for name in ("First agent", "Second agent"):
         status, headers, response = admin_http.request(
-            "create_token", "POST", {"name": name, "expires_days": 365}
+            "create_token", "POST", {"name": name, "expires_days": 365, "access": "read_only"}
         )
         assert status == 200
         assert headers["Cache-Control"] == "no-store"
@@ -464,9 +515,11 @@ def test_owner_creation_respects_configured_runtime_quota_above_default(
     )
     try:
         for index in range(128):
-            store.issue(f"Synthetic quota fixture {index}", settings.public_url)
+            store.issue(f"Synthetic quota fixture {index}", settings.public_url, access="read_only")
         status, _, _ = admin_http.request(
-            "create_token", "POST", {"name": "Beyond default, within selected quota"}
+            "create_token",
+            "POST",
+            {"name": "Beyond default, within selected quota", "access": "read_only"},
         )
         assert status == 200
     finally:
@@ -482,14 +535,16 @@ def test_no_token_issuance_for_disabled_monitoring(admin_http, running_token_ser
     admin_http.daemon.mcp_service.service.settings = replace(
         settings, permissions=MCPPermissions(False)
     )
-    status, _, response = admin_http.request("create_token", "POST", {"name": "Agent"})
+    status, _, response = admin_http.request(
+        "create_token", "POST", {"name": "Agent", "access": "read_only"}
+    )
     assert status == 409
     assert response["error_code"] == "mcp_not_ready"
 
 
 def test_token_names_with_unicode_controls_are_input_errors(admin_http, running_token_service):
     status, _, response = admin_http.request(
-        "create_token", "POST", {"name": "Invisible\u200bname"}
+        "create_token", "POST", {"name": "Invisible\u200bname", "access": "read_only"}
     )
     assert status == 400
     assert response["error_code"] == "invalid_request"

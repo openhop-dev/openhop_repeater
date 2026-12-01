@@ -38,10 +38,12 @@ class MCPTokenStore(OAuthStore):
         }
     )
     PREFIX = "ohmcp_agent_"
+    SCOPES = {"read_only": "openhop:read", "read_write": "openhop:read openhop:write"}
     _SCHEMA = """
         CREATE TABLE meta (name TEXT PRIMARY KEY, value TEXT NOT NULL);
         CREATE TABLE agent_tokens (id TEXT PRIMARY KEY, name TEXT NOT NULL,
                                   token_hash TEXT NOT NULL UNIQUE, resource TEXT NOT NULL,
+                                  access TEXT NOT NULL CHECK(access IN ('read_only','read_write')),
                                   created_at REAL NOT NULL, expires_at REAL NOT NULL,
                                   last_used_at REAL);
         CREATE INDEX agent_tokens_expiry ON agent_tokens(expires_at);
@@ -141,18 +143,21 @@ class MCPTokenStore(OAuthStore):
     def _cleanup(self, db):
         db.execute("DELETE FROM agent_tokens WHERE expires_at<=?", (self.clock(),))
 
-    @staticmethod
-    def _metadata(row):
+    @classmethod
+    def _metadata(cls, row):
         return {
             "id": row["id"],
             "name": row["name"],
-            "scope": "openhop:read",
+            "access": row["access"],
+            "scope": cls.SCOPES[row["access"]],
             "created_at": float(row["created_at"]),
             "expires_at": float(row["expires_at"]),
             "last_used_at": float(row["last_used_at"]) if row["last_used_at"] is not None else None,
         }
 
-    def issue(self, name, resource, expires_days=365):
+    def issue(self, name, resource, *, access, expires_days=365):
+        if type(access) is not str or access not in self.SCOPES:
+            raise StoreError("invalid_request")
         self._resource(resource)
         if type(name) is not str or any(
             unicodedata.category(char).startswith("C") for char in name
@@ -183,11 +188,12 @@ class MCPTokenStore(OAuthStore):
                 "name": name,
                 "token_hash": self._hash("agent-token", token),
                 "resource": resource,
+                "access": access,
                 "created_at": now,
                 "expires_at": now + expires_days * 86400,
                 "last_used_at": None,
             }
-            db.execute("INSERT INTO agent_tokens VALUES (?,?,?,?,?,?,?)", tuple(row.values()))
+            db.execute("INSERT INTO agent_tokens VALUES (?,?,?,?,?,?,?,?)", tuple(row.values()))
             return {"token": token, "token_info": self._metadata(row)}
 
     def list_tokens(self):
@@ -233,7 +239,7 @@ class MCPTokenStore(OAuthStore):
                 "grant_id": row["id"],
                 "client_id": row["id"],
                 "resource": row["resource"],
-                "scopes": ["openhop:read"],
+                "scopes": self.SCOPES[row["access"]].split(),
                 "subject": "local:admin",
                 "expires_at": row["expires_at"],
             }

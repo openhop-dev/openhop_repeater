@@ -92,6 +92,7 @@ def harness(monkeypatch, tmp_path, *, stop_at=None, ready=True, mode="oauth"):
 
     class Runtime:
         def __init__(self, *args):
+            self.lane = SimpleNamespace(active_count=0, pending_count=0)
             state.events.append("runtime_created")
 
         def stop_admission(self):

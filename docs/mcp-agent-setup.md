@@ -1,9 +1,10 @@
 # Connect an agent to the existing LAN MCP listener
 
 This guide describes the unreleased LAN-token feature branch, not a published
-release. The [acceptance record](mcp-client-acceptance.md) records passed LAN,
-packaged-WebUI and installed Hermes native-client checks, distinguishes pending
-Codex/Claude native tool calls, and keeps earlier OAuth results separate.
+release. The [prior acceptance record](mcp-client-acceptance.md) describes the
+earlier read-only snapshot; it is not acceptance of the new token-access choice
+or write tools. Current packaged-UI, installed-client and deployment checks must
+be performed separately.
 
 The server already belongs to **openHop Repeater**, under `repeater/mcp/` in the
 existing Repeater repository. Do not install a second repeater, clone a separate
@@ -18,7 +19,9 @@ MCP project, start a helper server or change Core just to connect a client.
    disabled or absent; there is no WebUI enable toggle.
    Check the effective listener is running in token mode and
    `restart_required` is false; saved settings alone are not effective settings.
-3. Create a named token for this agent. Expiry defaults to **365 days**, with
+3. Create a named token for this agent. Choose **Read-only** (default) unless the
+   agent needs explicit control tools; select **Read-write** deliberately for
+   those capabilities. OAuth remains read-only. Expiry defaults to **365 days**, with
    choices of **1–365 days**. The full token is shown **once**, separately from
    the reusable URL and setup prompt. List/settings views cannot recover it.
 4. Copy the **MCP URL**. Through the agent's supported secret-entry facility,
@@ -50,8 +53,8 @@ LAN transport and never send the credential as model content.
 
 The management UI source is in the standalone RepeaterUI repository, but backend
 packages/images still ship built UI assets. A UI-source change alone does not
-deliver the controls. Matching packaged-UI acceptance passed for the combined
-local candidate wheel, not an already-published upgrade. See the [operator guide](mcp.md)
+deliver the controls. Earlier packaged-UI acceptance does not establish delivery
+of the changed token-access UI. See the [operator guide](mcp.md)
 for configuration, state and optional OAuth details.
 
 ## Copyable agent setup prompt
@@ -65,7 +68,7 @@ Connect this agent to my EXISTING openHop Repeater MCP listener:
 
   URL: http://192.168.1.50:8001/mcp
   Transport: MCP Streamable HTTP (not stdio or the legacy SSE endpoint)
-  Authentication: dedicated read-only MCP agent token
+  Authentication: dedicated MCP agent token with owner-selected read-only or read-write access
   Credential source: OPENHOP_MCP_TOKEN in the local tool runtime environment,
                      or the agent's supported native secret store
   Request header: Authorization: Bearer [credential read securely at runtime]
@@ -84,16 +87,26 @@ This server is already part of the existing Repeater installation. Do NOT
 install/start another repeater or MCP server, create another repository/service,
 require OAuth/HTTPS/a proxy/a tunnel, use my administrator password/Web JWT/web
 API credentials as the MCP token, publish or forward ports, change Core, change
-radio settings, send RF, or restart/reconfigure the repeater. Plain HTTP is an
+radio settings, send RF, or restart/reconfigure the repeater during onboarding. Plain HTTP is an
 intentional trusted-LAN profile; it is not OAuth over plaintext HTTP. A cloud
 model backend is fine if the agent/tool runtime is local and LAN-reachable.
 
-The expected server tools are exactly:
+The expected read-only server tools are:
   get_repeater_status
+  get_repeater_settings
   get_sensor_readings
   get_neighbor_links
   query_packets
   get_traffic_summary
+
+Only a read-write token also exposes set_repeater_mode, update_repeater_settings,
+update_radio_settings, set_duty_cycle, send_advert and restart_repeater. Do not
+call these to test the connection. For later user-requested changes, first read
+get_repeater_settings and use only the explicit tool/schema for that action.
+Radio saves require restart; local advert acceptance is not delivery; scheduled
+restart is not completed restart. Never automatically retry a write after a
+timeout, disconnect or unknown result. No tool manages credentials, full config,
+arbitrary REST requests or commands.
 
 Verify the connection with an ACTUAL get_repeater_status invocation with no
 arguments. Tool discovery, a saved entry, a login, or a connected indicator is
@@ -206,5 +219,5 @@ The self-contained prompt above defines the required connection and verification
   independent.
 - **Status returned:** record the actual result and source identity without
   dumping secrets or unrelated measurements. An unavailable subsystem or empty
-  history is not fresh RF evidence. Do not mark other clients, all five reads,
+  history is not fresh RF evidence. Do not mark other clients, all reads or controls,
   expiry, restart, packaging or UI acceptance complete from this one call.

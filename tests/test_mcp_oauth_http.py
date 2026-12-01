@@ -59,7 +59,7 @@ async def wire(tmp_path):
     store = OAuthStore(tmp_path / "mcp", lambda: cfg["repeater"]["security"]["admin_password"])
 
     class Runtime:
-        async def call(self, name, args, authorize):
+        async def call(self, name, args, authorize, admit):
             await authorize()
             return {
                 "source": {"public_key": "ab" * 32, "name": "synthetic-oauth"},
@@ -369,6 +369,31 @@ async def test_sdk_does_not_coerce_invalid_numeric_tool_arguments(wire, name, ar
             await session.discover()
             response = await session.call_tool(name, arguments)
             assert response.is_error
+
+
+@pytest.mark.asyncio
+async def test_oauth_remains_read_only_and_never_escalates_to_control_tools(wire):
+    client, app, store, cfg = wire
+    registration = await registered(client)
+    tx = await authorize(client, registration)
+    issued = await token(client, tx, await complete(client, cfg, tx))
+    assert "openhop:write" not in issued.json()["scope"].split()
+    client.headers["Authorization"] = f"Bearer {Secret(issued.json()['access_token'])}"
+    names = {
+        "set_repeater_mode",
+        "update_repeater_settings",
+        "update_radio_settings",
+        "set_duty_cycle",
+        "send_advert",
+        "restart_repeater",
+    }
+    async with streamable_http_client(app.settings.public_url, http_client=client) as (read, write):
+        async with ClientSession(read, write, read_timeout_seconds=3) as session:
+            await session.discover()
+            assert not {tool.name for tool in (await session.list_tools()).tools} & names
+            for name in names:
+                denied = await session.call_tool(name, {})
+                assert denied.is_error and denied.content[0].text == "forbidden"
 
 
 @pytest.mark.asyncio

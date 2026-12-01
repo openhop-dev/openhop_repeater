@@ -304,9 +304,12 @@ class MCPAdminAPI:
             return self._error("owner_session_required", "Log in to the WebUI to manage MCP.", 403)
         self._require_post()
         body = getattr(cherrypy.request, "json", None)
-        if kwargs or type(body) is not dict or set(body) - {"name", "expires_days"}:
+        if kwargs or type(body) is not dict or set(body) - {"name", "expires_days", "access"}:
             return self._error("invalid_request", "Provide a token name and expiry in days.")
         name, days = body.get("name"), body.get("expires_days", 365)
+        access = body.get("access")
+        if type(access) is not str or access not in ("read_only", "read_write"):
+            return self._error("invalid_request", "Select access: read_only or read_write.")
         if (
             type(name) is not str
             or not name.strip()
@@ -333,7 +336,7 @@ class MCPAdminAPI:
         try:
             result = self._store_call(
                 lambda store: store.issue(
-                    name.strip(), runtime["effective_endpoint"], expires_days=days
+                    name.strip(), runtime["effective_endpoint"], access=access, expires_days=days
                 ),
                 None,
             )

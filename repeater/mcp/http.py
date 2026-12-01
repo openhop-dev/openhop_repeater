@@ -2,11 +2,13 @@
 
 import asyncio
 import ipaddress
+import time
 from urllib.parse import urlsplit
 
 from starlette.responses import JSONResponse, Response
 
 from .config import lan_peer
+from .models import HTTP_RPC_DEADLINE
 
 
 class HTTPEdge:
@@ -202,6 +204,7 @@ class HTTPEdge:
             )
         setattr(self, field, getattr(self, field) + 1)
         timeout = limits.request_timeout_seconds if rpc else limits.oauth_request_timeout_seconds
+        deadline_token = HTTP_RPC_DEADLINE.set(time.monotonic() + timeout if rpc else None)
         try:
             await asyncio.wait_for(self._request(scope, receive, send, headers, rpc), timeout)
         except asyncio.TimeoutError:
@@ -215,6 +218,7 @@ class HTTPEdge:
                 scope, receive, send
             )
         finally:
+            HTTP_RPC_DEADLINE.reset(deadline_token)
             setattr(self, field, getattr(self, field) - 1)
 
     async def _request(self, scope, receive, send, headers, rpc):

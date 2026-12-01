@@ -1,24 +1,28 @@
-# Optional MCP monitoring
+# Optional MCP monitoring and controls
 
-**Candidate status:** these are instructions for the unreleased feature-branch candidate,
-not a published release. Direct-LAN tokens, the matching packaged production
-WebUI and the installed Hermes native client passed local acceptance. The
-[acceptance record](mcp-client-acceptance.md) names exact artifacts, remaining
-client/platform and quality boundaries, and separate historical OAuth results.
+**Candidate status:** unreleased feature branch, not a published release. The
+[prior acceptance record](mcp-client-acceptance.md) describes an earlier read-only
+snapshot. It is historical evidence, not acceptance of the new token-access
+choice or write tools. Current backend tests, packaged UI, installed clients and
+deployment must be accepted separately.
 
-openHop Repeater can expose five read-only monitoring tools over **Streamable
-HTTP**, using the official Python MCP SDK. The listener is part of the native
+openHop Repeater exposes bounded monitoring/settings reads and explicit
+write-scoped controls over **Streamable HTTP**, using the official Python MCP SDK. The listener is part of the native
 daemon lifecycle but separate from the CherryPy web/API listener. It is disabled
 by default. Installing the extra does not enable it, open a port, or configure a
 proxy. There is no stdio server or legacy SSE endpoint.
 
-This is observation access, not remote administration. Tools cannot transmit,
-send messages, probe neighbors, poll sensors, install packages, change radio or
-configuration settings, restart services, run commands, or export packet bodies,
-keys, passwords, web sessions or arbitrary files. Ordinary repeater operation is
-unchanged: a read-only MCP interface does **not** turn an otherwise transmitting
-repeater into a no-TX installation. Use the repeater's own monitor/no-TX/null-radio
-settings for an isolated test.
+Choose token access at creation: **Read-only** (UI default) grants `openhop:read`;
+**Read-write** grants `openhop:read openhop:write`. Read-write also authorizes
+allowlisted public settings, RF configuration saves, duty cycle, direct/flood
+adverts and repeater restart. It is not unrestricted administration: no tool
+exposes credential/private-key management, arbitrary commands/HTTP, full-config
+mutation, package installation, sensor polling or packet bodies.
+
+A read-only token cannot invoke known write-tool names, and unauthorized writes
+are omitted from discovery. Optional OAuth remains read-only. Enabling MCP does
+not itself change repeater mode or stop ordinary RF traffic. Use the repeater's
+own monitor/no-TX/null-radio settings for isolated tests.
 
 ## Normal setup: YAML opt-in, then a dedicated agent token
 
@@ -49,7 +53,9 @@ public ingress or mandatory SSH tunnel is needed.
    the **effective** listener is running in token mode. Opted-in startup failures
    remain visible for diagnosis, but do not permit token creation. Saving later
    listener settings is not a restart; apply any required restart before onboarding.
-4. Create a separate named token for each agent. The expiry defaults to **365
+4. Create a separate named token for each agent. Select **Read-only** unless that
+   agent needs the explicit controls; select **Read-write** deliberately for those
+   capabilities. There is no separate global writes-enable switch. The expiry defaults to **365
    days**, with an integer choice of **1–365 days**. Creation is available only
    when the effective MCP listener is running in token mode and desired settings
    match it (`restart_required: false`).
@@ -67,9 +73,11 @@ If a token is lost or exposed, revoke its ID and create a replacement; it cannot
 be recovered from the list. Disabling MCP hides its tab, but the owner listing
 and revocation API remains available for recovery; neither operation enables a
 listener. Disabling MCP stops access
-but is not a substitute for revoking unwanted tokens. The tokens authorize only
-the five monitoring tools below, not RF, configuration or web/API administration.
-They are separate from OAuth grants, Web JWTs and web/API credentials.
+but is not a substitute for revoking unwanted tokens. A token retains its
+explicit access choice; list metadata includes required `access` and its actual
+`scope` string. Privileges cannot be changed implicitly: revoke and issue a new
+token if the access choice changes. Tokens do not authorize Web/API or credential
+administration and are separate from OAuth grants, Web JWTs and web/API credentials.
 
 **HTTP is unencrypted, including its Authorization header and returned data.**
 Read-only scope does not prevent credential interception. Use only a trusted
@@ -102,8 +110,8 @@ but normal backend packages/images still ship the built `repeater/web/html` UI.
 A UI-source change or merge alone does not deliver these controls. A matching
 built UI must be included and verified separately; see
 [frontend packaging](frontend-packaging.md). The combined local candidate wheel
-passed packaged-UI acceptance; that does not publish or deploy it, or refresh the
-backend checkout's existing generated assets automatically.
+passed earlier packaged-UI acceptance; that does not accept the new access
+choice/controls, publish or deploy them, or refresh generated assets automatically.
 
 These routes belong to the existing local web/API listener, not port 8001:
 
@@ -112,7 +120,7 @@ These routes belong to the existing local web/API listener, not port 8001:
 | `GET /api/mcp/settings` | Read safe desired settings, effective listener state and whether restart is required |
 | `POST /api/mcp/settings` | Save validated configuration through the configuration manager; saved does not mean effective |
 | `GET /api/mcp/tokens` | List nonsecret token metadata/IDs, including while disabled |
-| `POST /api/mcp/create_token` | Body `{"name":"local-agent","expires_days":365}`; returns one-time `{"token":...,"token_info":...}` only after the running/matching token-mode checks |
+| `POST /api/mcp/create_token` | Body `{"name":"local-agent","expires_days":365,"access":"read_only"}`; `access` is required, exactly `read_only` or `read_write`; returns one-time `{"token":...,"token_info":...}` only after the running/matching token-mode checks |
 | `POST /api/mcp/revoke_token` | Body `{"id":"TOKEN_ID"}`; revoke one token, including while disabled |
 
 All management routes require the administrator's **Web JWT in the request
@@ -416,7 +424,7 @@ a native Claude Code loopback callback. Register each actual client callback,
 not a guessed generic URL. A loopback callback browser must run on the client
 host or use that client's documented remote-login flow.
 
-`openhop:read` grants the five tools. If `offline_access` was requested, the
+`openhop:read` grants the read-only tools; OAuth cannot request or obtain `openhop:write`. If `offline_access` was requested, the
 operator may leave **Allow background access** unchecked and approve access-only
 authorization. Refresh issuance also requires the client's refresh grant type.
 Refresh tokens rotate; reuse revokes the family, including current access. The
@@ -428,9 +436,9 @@ in-memory legacy credential after a failed save. Rotating only the web JWT secre
 does **not** rotate the MCP epoch. Never restore the old credential just to revive
 an old grant.
 
-## Five monitoring tools
+## Read-only tools
 
-Every successful call has structured output (also represented in MCP text content):
+Read calls have structured output (also represented in MCP text content):
 
 ```json
 {
@@ -470,6 +478,18 @@ available scalar RX/forwarded/dropped/flood/direct/duplicate counters, bounded
 lifetime airtime totals, version and `radio_state` (`ok`, `disabled`, `degraded`,
 `unknown`). `observed_at` is null: these are current cached counters, not a newly
 measured radio sample. An `ok` state is not proof of RF reception or delivery.
+
+### `get_repeater_settings()`
+
+No parameters. Returns allowlisted public `repeater` settings, persistent
+`duty_cycle`, `default_radio_id`, and `radios` entries containing `id` and
+allowlisted RF `settings`. Numbers describe configured values (including existing
+per-radio inheritance), not proof that hardware adopted a pending change. IDs
+are checked against the running Fabric/default map; unknown, duplicate or
+mismatched mappings fail rather than selecting another radio silently. No
+hardware poll, transport address, token, password, key or full config is returned.
+Read this before changing settings. Like all tools, monitoring permission is
+required even for a write-scoped token.
 
 ### `get_sensor_readings(names=null, limit=50)`
 
@@ -537,9 +557,73 @@ window even when a breakdown is truncated. Counts include duplicate records.
 `not_transmitted_count` is **not proven packet loss**; drop reasons report local
 recorded decisions, not end-to-end delivery or radio health.
 
+## Explicit write tools
+
+These tools require **both** read/write scopes from a token created with
+`access: "read_write"`. Their SDK annotations are not an authorization mechanism:
+server-side guards reject direct calls from read-only/OAuth clients and recheck
+persisted revocation/expiry after the worker queue and ConfigManager lock waits,
+before the domain handoff. Disabling MCP or monitoring permission denies all
+tools; no global write-enable knob is introduced.
+
+- `set_repeater_mode(mode)`: exact `forward`, `monitor` or `no_tx`; persists via
+  ConfigManager and invokes its existing live-update callbacks.
+- `update_repeater_settings(settings)`: a nonempty object allowing only
+  `node_name`, `owner_info`, `latitude`, `longitude`, `max_flood_hops`,
+  `send_advert_interval_hours`, `advert_interval_minutes` and
+  `direct_advert_interval_hours`. Node name must be nonblank, at most **31 UTF-8
+  bytes**, with no Unicode controls. Owner info is at most **1024 UTF-8 bytes**;
+  newline is allowed, other controls are not. Latitude is −90–90; longitude
+  −180–180; hops is integer 0–64. Flood advert interval is integer 0 (off) or
+  3–168 hours; local interval is 0 or 1–10080 minutes; direct interval is 0 or
+  1–168 hours. No security/admin fields are accepted.
+- `update_radio_settings(settings, radio_id=null)`: a nonempty typed RF object
+  allowing only integer `frequency` (**100000000–1000000000 Hz**), `bandwidth`
+  (**7800, 10400, 15600, 20800, 31250, 41700, 62500, 125000, 250000, 500000 Hz**),
+  `spreading_factor` (**5–12**), `coding_rate` (**5–8**), and `tx_power`
+  (**2–30 dBm**). These are application bounds, not assurance that every board
+  or local regulation permits every value. Omitted/null radio ID selects the
+  current default; a named ID must match exactly. Empty/unknown/ambiguous IDs
+  never fall back. Default saves synchronize its configured entry/top-level RF
+  defaults while preserving other radios' inherited settings. RF writes are
+  deliberately **restart-only**: saved=true, applied=false, restart_required=true.
+  The existing live RF path cannot confirm every power/Fabric hardware variant;
+  a successful or queued retune must not be reported as confirmed application.
+  No transport, GPIO, modem credential, board type or arbitrary hardware setting
+  can be changed by this tool.
+- `set_duty_cycle(settings)`: a nonempty object allowing boolean
+  `enforcement_enabled` and/or finite numeric `max_airtime_percent` (**0.1–100**).
+  Stores the existing `duty_cycle.max_airtime_per_minute` value as integer
+  milliseconds per minute and invokes the existing budget-refresh path.
+  Disabling enforcement may violate local regulations.
+- `send_advert(mode)`: explicitly choose `direct` or `flood`. Uses the daemon's
+  existing advert/send callback and respects `no_tx`. `accepted` is local send
+  acceptance, **never remote delivery**. No generic message/packet passthrough.
+- `restart_repeater()`: uses the existing `service_utils` scheduler. `scheduled`
+  means scheduling was accepted, **not that restart completed**. Legacy or
+  interrupted/timeout results without confirmed scheduling report `unknown`.
+
+Unknown fields, explicit null patch values, booleans used as numbers, nonfinite
+values and invalid types/bounds reject before any save/callback. Patches are
+validated in full before persistence, never applied field-by-field in advance.
+Failed saves retain previous memory/disk state and do not run live callbacks.
+Tool output uses `status` (`applied`, `saved`, `accepted`, `scheduled`, `failed`,
+`unknown`), `saved`, `applied`, `restart_required`, `scheduled` and safe `error_code`.
+Null means not applicable or unconfirmed, not false. A saved but unsuccessful live
+apply reports `saved` with `applied: null` and `restart_required: true`; settings
+may be partially effective until restart. Domain rejection/save/scheduler failure
+is a structured `failed` outcome, not necessarily a protocol-level tool error.
+
+Timeout, disconnect or cancellation after domain handoff can leave an **unknown
+outcome** even if a save or send finishes later. The existing bounded worker keeps
+ownership until the underlying operation actually finishes. No automatic retries
+are made. Inspect safe settings/service status first; never blindly retry an
+advert or restart. Admission/revocation cannot undo a handoff already accepted by
+the normal send/configuration/service subsystem.
+
 ### Admission and failures
 
-The defaults admit four concurrent monitoring workers plus four pending calls,
+The defaults admit four concurrent tool workers (reads and writes share them) plus four pending calls,
 with a 15-second total request deadline. OAuth has its own four-request bound and
 8-second deadline; persistent client/pending/grant quotas are independent. Request
 and response bodies are each bounded to 65536 bytes by default. Sensor traversal
@@ -551,7 +635,7 @@ MCP does not block the daemon event loop with synchronous storage work.
 Tool failures expose safe codes such as `invalid_arguments`, `forbidden`,
 `overloaded`, `timeout`, `cancelled`, `unavailable` or `response_too_large`, not
 internal exception text or submitted arguments. HTTP admission can return 413,
-429 or 503; retry with bounded backoff rather than spawning unbounded calls.
+429 or 503. Bound retries for reads; do not automatically retry uncertain writes.
 OAuth metadata and an HTTP 200 liveness response in the optional OAuth profile do
 not prove a tool is authorized. The direct token profile exposes the MCP resource,
 not OAuth discovery, consent or `/health` routes.
@@ -561,8 +645,9 @@ not OAuth discovery, consent or `/health` routes.
 State lives at **`<storage.storage_dir>/mcp/`** (or the existing legacy/default
 storage selection), not a directory named `mcp-oauth`. Relative storage paths
 resolve against the config directory. The LAN-token authority uses the private
-**`agent-tokens/` subdirectory** and does not migrate or overwrite existing OAuth
-grants. It stores token hashes and nonsecret metadata, never a recoverable token.
+**`agent-tokens.sqlite3`, `agent-tokens.json`, `agent-tokens.key` and
+`agent-tokens.lock` files at that same root**, separate from OAuth grants. It has
+no old-token-schema migration or access fallback. It stores token hashes and nonsecret metadata, never a recoverable token.
 Tokens are bound to the advertised resource URL; changing that URL requires new
 matching tokens. Current local administrator credential changes/removal invalidate
 the token authority as well; rotating only a Web JWT secret is not token rotation.
@@ -666,8 +751,8 @@ hermes mcp list
 Complete the browser approval with the current local repeater administrator
 credential; choose whether to allow background access. Hermes can identify itself
 with CIMD or fall back to DCR; do not add a static Authorization header or a web
-JWT. Then use `/reload-mcp` where supported, or a new session, and verify the five
-server tools are actually loaded. Saved configuration, a standalone connection
+JWT. Then use `/reload-mcp` where supported, or a new session, and verify the
+read-only server tools are actually loaded. Saved configuration, a standalone connection
 test and tools available to the running agent are distinct checks.
 
 #### Codex CLI (OAuth)
@@ -709,8 +794,8 @@ Official references:
 
 ### Acceptance boundary
 
-The LAN-token profile changes configuration, transport, credential management and
-onboarding. Earlier accepted OAuth test/source/artifact receipts remain historical
+The LAN-token access/control changes require new acceptance of configuration,
+transport, credential management, least-privilege denial and onboarding. Earlier accepted OAuth test/source/artifact receipts remain historical
 evidence only; they are **not acceptance of the changed LAN profile**. Runtime,
 actual LAN admission, native status-tool execution, restart/revocation and the
 matching built WebUI must be verified against the final reconciled candidate.
@@ -721,7 +806,8 @@ They do not establish installed Hermes/Codex/Claude browser approval, hosted
 connector access, real reverse-proxy/public TLS ingress, installer system behavior,
 ARMv7/Buildroot execution, or RF operation. Those operator/client/platform checks
 remain pending until performed on explicitly authorized targets. Verify source
-identity in every result, denial without the applicable token/grant, all five
-tools, revocation/restart behavior, private durable state and shutdown separately.
+identity in every result, denial without the applicable token/grant, all read
+tools, scoped-control denial/execution, revocation/restart behavior, private
+durable state and shutdown separately.
 For optional OAuth, also verify initial browser approval and the background-access
 choice; neither is a requirement of the normal LAN-token profile.

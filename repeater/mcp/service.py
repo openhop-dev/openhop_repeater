@@ -3,6 +3,7 @@
 import asyncio
 import contextlib
 import socket
+import threading
 import time
 
 import uvicorn
@@ -29,6 +30,8 @@ class MCPService:
         )
         self._health = {"state": "starting", "reason": "starting"}
         self._stop_task = None
+        self._resource_thread = None
+        self._resource_close_failed = False
         self._accepting = True
         self.auth_lane = WorkerLane(
             settings.limits.max_concurrent_auth_requests,
@@ -205,6 +208,42 @@ class MCPService:
             self.runtime.stop_admission()
         self.auth_lane.stop_admission()
 
+    def _reclaim_resources(self):
+        """Own late reclamation even if shutdown or its event loop has ended."""
+        lanes = [self.auth_lane]
+        if self.runtime is not None:
+            lanes.append(self.runtime.lane)
+        try:
+            # Final token admission uses the store on the tool lane too. A
+            # timed-out waiter does not mean that either lane's worker exited.
+            while any(lane.active_count or lane.pending_count for lane in lanes):
+                time.sleep(0.005)
+            try:
+                if self.listener is not None:
+                    self.listener.close()
+            finally:
+                if self.store is not None:
+                    self.store.close()
+        except Exception:
+            self._resource_close_failed = True
+            self._health = {"state": "failed", "reason": "resource_close_failed"}
+
+    async def _finish_resources(self):
+        if self._resource_thread is None:
+            # One retained owner per service, never one detached task per call.
+            # It must not depend on the stopped event loop to release the store.
+            self._resource_thread = threading.Thread(
+                target=self._reclaim_resources, name="mcp-resource-close", daemon=True
+            )
+            self._resource_thread.start()
+        deadline = time.monotonic() + 0.25
+        while self._resource_thread.is_alive():
+            if time.monotonic() >= deadline:
+                raise WorkerError("shutdown_timeout")
+            await asyncio.sleep(0.005)
+        if self._resource_close_failed:
+            raise WorkerError("unavailable")
+
     async def _close(self):
         self.stop_admission()
         if self.server is not None:
@@ -228,16 +267,10 @@ class MCPService:
             try:
                 await self.auth_lane.close()
             finally:
-                # A startup worker can publish ownership after shutdown begins.
-                # Inspect both resources only after that lane has really drained.
-                # If its bound expires, the worker still owns abandonment cleanup.
-                if not self.auth_lane.active_count and not self.auth_lane.pending_count:
-                    try:
-                        if self.listener is not None:
-                            self.listener.close()
-                    finally:
-                        if self.store is not None:
-                            self.store.close()
+                # Both lanes can still own store locks after bounded draining.
+                # Reclaim off-loop only after their real completion, retaining
+                # the cleanup owner when this bounded await also expires.
+                await self._finish_resources()
         if self._health["state"] not in ("failed", "disabled"):
             self._health = {"state": "stopped", "reason": "stopped"}
 

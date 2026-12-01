@@ -5,11 +5,11 @@ repository**. It runs as part of the Repeater daemon, with a separate Streamable
 HTTP listener. There is **no separate MCP repository or service to install on the
 agent machine**, and connecting an agent does not require a Core change.
 
-**Status:** unreleased feature-branch candidate, not a published release. The feature is
-**off by default**. Direct-LAN token, packaged WebUI and installed Hermes native
-client acceptance passed; see the [exact evidence and remaining client/platform
-and quality boundaries](../../docs/mcp-client-acceptance.md). Codex/Claude native
-LAN tool calls remain untested. Earlier OAuth results are historical.
+**Status:** unreleased feature-branch candidate, **off by default**. The
+[prior acceptance record](../../docs/mcp-client-acceptance.md) describes an earlier
+read-only snapshot, not acceptance of the new access choice/control tools.
+Packaged UI, installed-client and deployment acceptance of those changes are
+separate from backend source tests; earlier evidence remains historical.
 
 ## Start here
 
@@ -23,8 +23,9 @@ LAN `public_url` in `config.yaml`, then restart Repeater. Like GPS, the MCP tab 
 hidden while the YAML opt-in is false or absent; the WebUI has no enable toggle.
 Then open **Configuration → Access → MCP** in the existing administrator WebUI,
 check the effective listener is running and desired settings match, and create a
-named token. Creation is disabled until the running/matching token-mode checks
-pass. The token expires after your
+named token. Select **Read-only** (default, `openhop:read`) or **Read-write**
+(`openhop:read openhop:write`) at creation; access cannot be upgraded implicitly.
+Creation is disabled until the running/matching token-mode checks pass. The token expires after your
 selected **1–365 days** (default **365**); the full secret is shown **once**.
 The tab is hidden when MCP is disabled. Existing credentials are not implicitly
 revoked; the owner list/revoke API remains available for recovery while disabled.
@@ -52,19 +53,28 @@ The controls' source lives in the standalone **RepeaterUI** repository, but the
 backend distribution still ships built UI assets. A UI-source merge alone does
 not deliver those controls; matching built assets and acceptance are separate.
 
-## Read-only surface
+## Scoped tools
 
-Exactly five tools are exposed:
+Both access choices can use these read-only tools:
 
 - `get_repeater_status`
+- `get_repeater_settings` (allowlisted configuration and current radio IDs)
 - `get_sensor_readings`
 - `get_neighbor_links`
 - `query_packets`
 - `get_traffic_summary`
 
-They read bounded cached/stored observations, with hard ceilings of **200 rows**
-and **168 hours**. Tokens are independently revocable, stored as hashes and
-separate from OAuth grants, Web JWTs and web/API credentials. They cannot
-administer the web/API, change configuration, send RF, start another service or
-run shell commands. Enabling this read-only interface does not change the
-repeater's ordinary radio mode or prove RF reception/delivery.
+Monitoring reads have hard ceilings of **200 rows** and **168 hours**. Read-write
+tokens additionally discover and can call `set_repeater_mode`,
+`update_repeater_settings`, `update_radio_settings`, `set_duty_cycle`,
+`send_advert` and `restart_repeater`. Read-only/OAuth clients cannot invoke these
+names directly: scope is checked server-side and persisted revocation/expiry is
+rechecked after queued admission, before domain handoff. RF saves are
+restart-required; adverts report local acceptance, not delivery, and restarts
+report scheduling, not completion. Never automatically retry uncertain writes.
+
+Tokens are independently revocable, stored as hashes and separate from OAuth
+grants, Web JWTs and web/API credentials. No tool administers credentials, full
+configuration, plugins, arbitrary HTTP or shell commands. Enabling MCP does not
+change the repeater's ordinary radio mode or prove RF reception/delivery. See the
+[exact control arguments and outcomes](../../docs/mcp.md#explicit-write-tools).

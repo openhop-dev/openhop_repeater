@@ -1,4 +1,4 @@
-"""Read-only monitoring facade over bounded owner projections and strict SQLite reads."""
+"""Bounded monitoring and explicit controls over existing domain owners."""
 
 from __future__ import annotations
 
@@ -6,12 +6,21 @@ import asyncio
 import concurrent.futures
 import math
 import time
+import threading
 from datetime import datetime, timedelta, timezone
 
 from repeater import __version__
 from repeater.data_acquisition.sqlite_handler import MonitoringStorageError
 
-from .models import RuntimeReadError, bound_envelope, packet_window, parse_rfc3339, utc_string
+from .models import (
+    HTTP_RPC_DEADLINE,
+    RuntimeReadError,
+    bound_envelope,
+    packet_window,
+    parse_rfc3339,
+    utc_string,
+)
+from . import controls
 from .workers import WorkerError, WorkerLane
 
 
@@ -63,6 +72,8 @@ class MCPRuntime:
         return {"public_key": public_key, "name": name[:128] if isinstance(name, str) else None}
 
     def _arguments(self, name, args, now):
+        if name in controls.SETTINGS_TOOLS:
+            return controls.validate(name, args)
         allowed = {
             "get_repeater_status": set(),
             "get_sensor_readings": {"names", "limit"},
@@ -135,46 +146,108 @@ class MCPRuntime:
             }
         return out
 
-    async def call(self, name: str, args: dict, authorize=None) -> dict:
-        """Read an allowlisted tool with an optional zero-argument async guard.
+    async def call(self, name: str, args: dict, authorize=None, admit=None) -> dict:
+        """Run an allowlisted tool on the existing owned worker lane.
 
-        The guard must raise on rejection or return False; a successful raising-
-        style guard may return None. It is repeated after worker queue waits.
+        Writes require async authorization and synchronous worker admission.
+        Both reject by raising or returning False; the worker guard rechecks
+        persisted authority after ConfigManager lock waits, before handoff.
         """
+        if name in controls.WRITE_TOOLS and (authorize is None or admit is None):
+            raise RuntimeReadError("forbidden")
         if not self._accepting or bool(getattr(self.daemon, "_stop_requested", False)):
             raise RuntimeReadError("unavailable")
         now = datetime.now(timezone.utc)
         call_deadline = time.monotonic() + self.settings.limits.request_timeout_seconds
+        http_deadline = HTTP_RPC_DEADLINE.get()
+        if http_deadline is not None:
+            # Authentication/body parsing already consumed part of HTTP's
+            # budget. Leave bounded time for the SDK to serialize an explicit
+            # unknown write outcome before the outer transport deadline fires.
+            reserve = min(0.25, self.settings.limits.request_timeout_seconds / 4)
+            call_deadline = min(call_deadline, http_deadline - reserve)
+        remaining = call_deadline - time.monotonic()
+        if remaining <= 0:
+            raise RuntimeReadError("timeout")
         args = self._arguments(name, args, now)
         try:
-            await asyncio.wait_for(
-                self._authorize(authorize), self.settings.limits.request_timeout_seconds
-            )
+            await asyncio.wait_for(self._authorize(authorize), remaining)
         except asyncio.TimeoutError:
             raise RuntimeReadError("timeout") from None
         loop = asyncio.get_running_loop()
+        handed_off = threading.Event()
 
         def operation(cancel_event, deadline):
             deadline = min(deadline, call_deadline)
             # Execute the async credential recheck on its owning event loop AFTER
             # this job leaves the worker queue, and before reading any domain data.
-            check = asyncio.run_coroutine_threadsafe(self._authorize(authorize), loop)
+            authorization = asyncio.run_coroutine_threadsafe(self._authorize(authorize), loop)
             try:
                 while True:
                     if cancel_event.is_set() or time.monotonic() >= deadline:
                         raise RuntimeReadError("timeout")
                     try:
-                        check.result(timeout=min(0.02, max(0.001, deadline - time.monotonic())))
+                        authorization.result(
+                            timeout=min(0.02, max(0.001, deadline - time.monotonic()))
+                        )
                         break
                     except concurrent.futures.TimeoutError:
                         continue
             finally:
-                if not check.done():
-                    check.cancel()
+                if not authorization.done():
+                    authorization.cancel()
             if cancel_event.is_set() or not self._accepting:
                 raise RuntimeReadError("cancelled")
             if time.monotonic() >= deadline:
                 raise RuntimeReadError("timeout")
+            if name == "send_advert":
+                if admit is None or admit(cancel_event, deadline) is False:
+                    raise RuntimeReadError("forbidden")
+
+                async def transmit():
+                    # This coroutine runs on the daemon's owning event loop.
+                    # Recheck after its scheduling wait, before domain handoff.
+                    await self._authorize(authorize)
+                    if cancel_event.is_set() or not self._accepting or time.monotonic() >= deadline:
+                        raise RuntimeReadError("cancelled")
+                    handed_off.set()
+                    return await controls.transmit(self.daemon, args)
+
+                handoff = asyncio.run_coroutine_threadsafe(transmit(), loop)
+                # The worker owns this future until it actually finishes, even
+                # if the HTTP waiter has gone away. No retry or detached task.
+                return handoff.result()
+            if name in controls.SETTINGS_TOOLS:
+
+                def check():
+                    if cancel_event.is_set() or not self._accepting:
+                        raise RuntimeReadError("cancelled")
+                    if time.monotonic() >= deadline:
+                        raise RuntimeReadError("timeout")
+
+                with controls.config_lock(check):
+                    # Same persisted check, now after the ConfigManager lock
+                    # wait, synchronously on this worker (never the event loop).
+                    if admit is not None and admit(cancel_event, deadline) is False:
+                        raise RuntimeReadError("forbidden")
+                    check()
+                    if name in controls.WRITE_TOOLS:
+                        handed_off.set()
+                    result = controls.execute(self.daemon, name, args)
+                if name in controls.WRITE_TOOLS:
+                    return result
+                return bound_envelope(
+                    {
+                        "source": self._source(),
+                        "generated_at": utc_string(now),
+                        "observed_at": None,
+                        "data_source": "runtime-cache",
+                        "availability": "available",
+                        "truncated": False,
+                        "data": result,
+                    },
+                    self.settings.limits.max_response_bytes,
+                )
             data, observed_at = {}, None
             if name == "get_repeater_status":
                 handler = getattr(self.daemon, "repeater_handler", None)
@@ -267,8 +340,12 @@ class MCPRuntime:
                 raise RuntimeReadError("timeout")
             return await asyncio.wait_for(self.lane.run(operation), remaining)
         except asyncio.TimeoutError:
+            if name in controls.WRITE_TOOLS and handed_off.is_set():
+                return controls.outcome("unknown", "outcome_unknown")
             raise RuntimeReadError("timeout") from None
         except RuntimeReadError:
             raise
         except WorkerError as error:
+            if name in controls.WRITE_TOOLS and handed_off.is_set():
+                return controls.outcome("unknown", "outcome_unknown")
             raise RuntimeReadError(error.code) from None

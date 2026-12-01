@@ -2,6 +2,7 @@
 
 from mcp.server import MCPServer
 from mcp.server.auth.provider import AccessToken
+from mcp.server.auth.middleware.auth_context import get_access_token
 from mcp.server.auth.settings import AuthSettings
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.server.transport_security import TransportSecuritySettings
@@ -10,6 +11,7 @@ from starlette.responses import JSONResponse
 from urllib.parse import urlsplit
 
 from .http import HTTPEdge
+from .controls import WRITE_TOOLS
 
 from .store import StoreError
 from .tools import register_tools
@@ -19,8 +21,31 @@ from .workers import WorkerError
 class MonitoringMCPServer(MCPServer):
     """Keep SDK argument/error diagnostics out of responses and SDK info logs."""
 
+    token_mode: bool = False
+
+    async def list_tools(self):
+        # MCPServer's actual on_list_tools hook delegates here in SDK 2.3.0.
+        token = get_access_token()
+        can_write = self.token_mode and token is not None and "openhop:write" in token.scopes
+        return [
+            tool for tool in await super().list_tools() if can_write or tool.name not in WRITE_TOOLS
+        ]
+
     async def call_tool(self, name, arguments, context=None):
+        token = get_access_token()
+        if name in WRITE_TOOLS and (
+            not self.token_mode or token is None or "openhop:write" not in token.scopes
+        ):
+            raise ToolError("forbidden")
         try:
+            # The SDK otherwise ignores extra top-level kwargs. Never silently
+            # accept a misspelled or credential-shaped mutation field.
+            tool = next((tool for tool in await super().list_tools() if tool.name == name), None)
+            if tool is not None and (
+                type(arguments) is not dict
+                or set(arguments) - set(tool.input_schema.get("properties", {}))
+            ):
+                raise ToolError("invalid_arguments")
             return await super().call_tool(name, arguments, context)
         except Exception as error:
             code = "unavailable"
@@ -107,6 +132,7 @@ class MCPApplication:
                 allowed_origins=[settings.issuer, *settings.allowed_origins],
             ),
         )
+        self.sdk.token_mode = self.token_mode
         register_tools(self)
         self.oauth = None
         if not self.token_mode:

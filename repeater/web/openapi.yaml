@@ -146,8 +146,8 @@ paths:
   /mcp/create_token:
     post:
       tags: [MCP]
-      summary: Create a named read-only MCP agent token
-      description: The raw token is returned once with no-store headers. Requires the effective token-mode listener running with no pending settings restart. This credential cannot administer Web APIs or transmit RF.
+      summary: Create a named MCP agent token with explicit access
+      description: The raw token is returned once with no-store headers. Requires the effective token-mode listener running with no pending settings restart. Read-only tokens monitor; read-write tokens also authorize the explicit MCP controls, including RF and restart. Neither can administer Web APIs or credentials.
       security:
         - BearerAuth: []
       requestBody:
@@ -157,8 +157,12 @@ paths:
             schema:
               type: object
               additionalProperties: false
-              required: [name]
+              required: [name, access]
               properties:
+                access:
+                  type: string
+                  enum: [read_only, read_write]
+                  description: Required explicit token access; the UI defaults to read_only.
                 name:
                   type: string
                   minLength: 1
@@ -6344,16 +6348,19 @@ components:
     MCPAgentToken:
       type: object
       additionalProperties: false
-      required: [id, name, scope, created_at, expires_at, last_used_at]
+      required: [id, name, access, scope, created_at, expires_at, last_used_at]
       properties:
         id:
           type: string
         name:
           type: string
           maxLength: 128
+        access:
+          type: string
+          enum: [read_only, read_write]
         scope:
           type: string
-          enum: ['openhop:read']
+          enum: ['openhop:read', 'openhop:read openhop:write']
         created_at:
           type: number
           format: double
