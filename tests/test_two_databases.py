@@ -136,3 +136,48 @@ def test_default_layout_keeps_both_files_in_storage_dir(tmp_path):
     assert (tmp_path / "repeater.db").exists()
     assert (tmp_path / "repeater-volatile.db").exists()
     assert _tables(tmp_path / "repeater.db") == DURABLE_TABLES
+
+
+def test_synchronous_is_normal_for_volatile_and_full_for_durable(tmp_path):
+    handler = SQLiteHandler(tmp_path / "disk", volatile_dir=tmp_path / "ram")
+    with handler._connect() as conn:
+        # PRAGMA synchronous: 1 = NORMAL, 2 = FULL.
+        assert conn.execute("PRAGMA main.synchronous").fetchone()[0] == 1
+        assert conn.execute("PRAGMA durable.synchronous").fetchone()[0] == 2
+
+
+def test_durable_tables_are_always_schema_qualified_in_the_handler_sql():
+    import inspect
+    import re
+
+    from repeater.data_acquisition import sqlite_handler
+
+    names = "|".join(sorted(DURABLE_TABLES))
+    unqualified = re.compile(
+        r"\b(?:FROM|INTO|UPDATE|JOIN|TABLE(?: IF NOT EXISTS)?)\s+(?:" + names + r")\b"
+    )
+    offenders = [
+        line.strip()
+        for line in inspect.getsource(sqlite_handler).splitlines()
+        if unqualified.search(line)
+    ]
+    assert offenders == []
+
+
+def test_a_duplicate_durable_table_in_the_volatile_file_does_not_shadow_the_durable_one(
+    tmp_path,
+):
+    disk, ram = tmp_path / "disk", tmp_path / "ram"
+    handler = SQLiteHandler(disk, volatile_dir=ram)
+    token_id = handler.create_api_token("ci", "hash-1")
+
+    # Simulate a stray same-named table in ``main``: unqualified queries would hit it.
+    with sqlite3.connect(handler.volatile_path) as conn:
+        conn.execute(
+            "CREATE TABLE api_tokens (id INTEGER PRIMARY KEY, name TEXT, "
+            "token_hash TEXT, created_at REAL, last_used REAL)"
+        )
+
+    restarted = SQLiteHandler(disk, volatile_dir=ram)
+    assert [t["id"] for t in restarted.list_api_tokens()] == [token_id]
+    assert restarted.verify_api_token("hash-1") is not None

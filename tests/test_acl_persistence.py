@@ -496,14 +496,14 @@ def test_an_acl_table_from_before_last_login_is_migrated(tmp_path):
     db = SQLiteHandler(tmp_path)
     admin = LocalIdentity().get_public_key().hex()
     with db._connect() as conn:
-        conn.execute("DROP TABLE acl_entries")
+        conn.execute("DROP TABLE durable.acl_entries")
         conn.execute(
-            "CREATE TABLE acl_entries (identity_pubkey TEXT NOT NULL, identity_label TEXT NOT NULL, "
+            "CREATE TABLE durable.acl_entries (identity_pubkey TEXT NOT NULL, identity_label TEXT NOT NULL, "
             "client_pubkey TEXT NOT NULL, permissions INTEGER NOT NULL, updated_at REAL NOT NULL, "
             "PRIMARY KEY (identity_pubkey, client_pubkey))"
         )
         conn.execute(
-            "INSERT INTO acl_entries VALUES ('aa', 'repeater', ?, 3, 0)",
+            "INSERT INTO durable.acl_entries VALUES ('aa', 'repeater', ?, 3, 0)",
             (admin,),
         )
 
