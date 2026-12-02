@@ -221,7 +221,7 @@ def resolve_volatile_dir(
     """Directory holding ``repeater-volatile.db``: ``storage.volatile_dir`` if set, else ``storage_dir``.
 
     Lets the volatile data (packets, stats) live on a tmpfs (e.g. ``/dev/shm``) while
-    ``repeater.db``, plugins, config and RRD stay in ``storage_dir``.
+    ``repeater.db``, plugins and config stay in ``storage_dir``.
     """
     volatile_dir_cfg = config.get("storage", {}).get("volatile_dir")
     if not volatile_dir_cfg:

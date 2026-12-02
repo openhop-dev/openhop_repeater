@@ -740,11 +740,12 @@ class SQLiteHandler:
           operate concurrently — critical on SD-card storage where a single
           write can take 5–20 ms.
 
-        synchronous=NORMAL:
-          Default FULL flushes WAL frames to disk after every transaction.
-          NORMAL flushes only at WAL checkpoints — safe (no data loss on power
-          failure beyond the current transaction) and significantly faster on
-          SD cards, which have slow fsync.
+        synchronous (per database):
+          ``main`` (volatile) uses NORMAL: WAL frames are flushed only at
+          checkpoints, significantly faster on SD cards, and losing the last
+          transactions is harmless for statistics.  ``durable`` uses FULL so
+          that tokens, ACL and transport keys are flushed at every commit;
+          those writes are rare, so the fsync cost is negligible.
 
         busy_timeout=5000:
           Under concurrent access SQLite would immediately raise
@@ -764,7 +765,10 @@ class SQLiteHandler:
             conn.execute("ATTACH DATABASE ? AS durable", (str(self.sqlite_path),))
             conn.execute("PRAGMA main.journal_mode=WAL")
             conn.execute("PRAGMA durable.journal_mode=WAL")
-            conn.execute("PRAGMA synchronous=NORMAL")
+            # NORMAL for volatile data (fast, losing the tail is harmless); FULL for
+            # durable data so tokens, ACL and transport keys survive a power loss.
+            conn.execute("PRAGMA main.synchronous=NORMAL")
+            conn.execute("PRAGMA durable.synchronous=FULL")
             conn.execute("PRAGMA busy_timeout=5000")
             self._local.conn = conn
         return conn
@@ -1182,9 +1186,9 @@ class SQLiteHandler:
                 # Added to a table created before last_login, here rather than
                 # in the migrations: the ACL load reads it, and a failed
                 # earlier migration must not stop stored admins logging in.
-                columns = [c[1] for c in conn.execute("PRAGMA table_info(acl_entries)")]
+                columns = [c[1] for c in conn.execute("PRAGMA durable.table_info(acl_entries)")]
                 if "last_login" not in columns:
-                    conn.execute("ALTER TABLE acl_entries ADD COLUMN last_login REAL")
+                    conn.execute("ALTER TABLE durable.acl_entries ADD COLUMN last_login REAL")
                     logger.info("Added last_login column to acl_entries table")
 
                 conn.commit()
@@ -1436,11 +1440,11 @@ class SQLiteHandler:
 
                 if not existing:
                     conn.execute(
-                        "UPDATE companion_contacts SET companion_hash = '0x' || companion_hash "
+                        "UPDATE durable.companion_contacts SET companion_hash = '0x' || companion_hash "
                         "WHERE companion_hash NOT LIKE '0x%'"
                     )
                     conn.execute(
-                        "UPDATE companion_channels SET companion_hash = '0x' || companion_hash "
+                        "UPDATE durable.companion_channels SET companion_hash = '0x' || companion_hash "
                         "WHERE companion_hash NOT LIKE '0x%'"
                     )
                     conn.execute(
@@ -1564,11 +1568,11 @@ class SQLiteHandler:
                     (migration_name,),
                 ).fetchone()
                 if not existing:
-                    cursor = conn.execute("PRAGMA table_info(companion_contacts)")
+                    cursor = conn.execute("PRAGMA durable.table_info(companion_contacts)")
                     columns = [column[1] for column in cursor.fetchall()]
                     if "last_advert_packet" not in columns:
                         conn.execute(
-                            "ALTER TABLE companion_contacts ADD COLUMN last_advert_packet BLOB"
+                            "ALTER TABLE durable.companion_contacts ADD COLUMN last_advert_packet BLOB"
                         )
                         logger.info("Added last_advert_packet column to companion_contacts")
                     conn.execute(
@@ -2033,7 +2037,7 @@ class SQLiteHandler:
         try:
             with self._connect() as conn:
                 cursor = conn.execute(
-                    "INSERT INTO api_tokens (name, token_hash, created_at) VALUES (?, ?, ?)",
+                    "INSERT INTO durable.api_tokens (name, token_hash, created_at) VALUES (?, ?, ?)",
                     (name, token_hash, time.time()),
                 )
                 return cursor.lastrowid
@@ -2046,7 +2050,7 @@ class SQLiteHandler:
         try:
             with self._connect() as conn:
                 cursor = conn.execute(
-                    "SELECT id, name, created_at, last_used FROM api_tokens WHERE token_hash = ?",
+                    "SELECT id, name, created_at, last_used FROM durable.api_tokens WHERE token_hash = ?",
                     (token_hash,),
                 )
                 row = cursor.fetchone()
@@ -2059,7 +2063,8 @@ class SQLiteHandler:
                     last_update = self._api_token_last_used_updates.get(token_id, 0.0)
                     if now - last_update >= self._api_token_last_used_interval_sec:
                         conn.execute(
-                            "UPDATE api_tokens SET last_used = ? WHERE id = ?", (now, token_id)
+                            "UPDATE durable.api_tokens SET last_used = ? WHERE id = ?",
+                            (now, token_id),
                         )
                         conn.commit()
                         self._api_token_last_used_updates[token_id] = now
@@ -2074,7 +2079,7 @@ class SQLiteHandler:
         """Revoke (delete) an API token"""
         try:
             with self._connect() as conn:
-                cursor = conn.execute("DELETE FROM api_tokens WHERE id = ?", (token_id,))
+                cursor = conn.execute("DELETE FROM durable.api_tokens WHERE id = ?", (token_id,))
                 return cursor.rowcount > 0
         except Exception as e:
             logger.error(f"Failed to revoke API token: {e}")
@@ -2085,7 +2090,7 @@ class SQLiteHandler:
         try:
             with self._connect() as conn:
                 cursor = conn.execute(
-                    "SELECT id, name, created_at, last_used FROM api_tokens ORDER BY created_at DESC"
+                    "SELECT id, name, created_at, last_used FROM durable.api_tokens ORDER BY created_at DESC"
                 )
 
                 tokens = []
@@ -4022,12 +4027,12 @@ class SQLiteHandler:
                 "migrations",
             ]
             count_queries = {
-                "transport_keys": "SELECT COUNT(*) FROM transport_keys",
-                "api_tokens": "SELECT COUNT(*) FROM api_tokens",
+                "transport_keys": "SELECT COUNT(*) FROM durable.transport_keys",
+                "api_tokens": "SELECT COUNT(*) FROM durable.api_tokens",
                 "room_client_sync": "SELECT COUNT(*) FROM room_client_sync",
-                "companion_contacts": "SELECT COUNT(*) FROM companion_contacts",
-                "companion_channels": "SELECT COUNT(*) FROM companion_channels",
-                "companion_prefs": "SELECT COUNT(*) FROM companion_prefs",
+                "companion_contacts": "SELECT COUNT(*) FROM durable.companion_contacts",
+                "companion_channels": "SELECT COUNT(*) FROM durable.companion_channels",
+                "companion_prefs": "SELECT COUNT(*) FROM durable.companion_prefs",
                 "migrations": "SELECT COUNT(*) FROM migrations",
             }
 
@@ -4113,10 +4118,10 @@ class SQLiteHandler:
             "crc_errors": "DELETE FROM crc_errors",
             "room_messages": "DELETE FROM room_messages",
             "room_client_sync": "DELETE FROM room_client_sync",
-            "companion_contacts": "DELETE FROM companion_contacts",
-            "companion_channels": "DELETE FROM companion_channels",
+            "companion_contacts": "DELETE FROM durable.companion_contacts",
+            "companion_channels": "DELETE FROM durable.companion_channels",
             "companion_messages": "DELETE FROM companion_messages",
-            "companion_prefs": "DELETE FROM companion_prefs",
+            "companion_prefs": "DELETE FROM durable.companion_prefs",
         }
 
         try:
@@ -4401,7 +4406,7 @@ class SQLiteHandler:
             with self._connect() as conn:
                 cursor = conn.execute(
                     """
-                    INSERT INTO transport_keys (name, flood_policy, transport_key, parent_id, last_used, created_at, updated_at)
+                    INSERT INTO durable.transport_keys (name, flood_policy, transport_key, parent_id, last_used, created_at, updated_at)
                     VALUES (?, ?, ?, ?, ?, ?, ?)
                 """,
                     (
@@ -4428,7 +4433,7 @@ class SQLiteHandler:
                 rows = conn.execute(
                     """
                     SELECT id, name, flood_policy, transport_key, parent_id, last_used, created_at, updated_at
-                    FROM transport_keys
+                    FROM durable.transport_keys
                     ORDER BY created_at ASC
                 """
                 ).fetchall()
@@ -4457,7 +4462,7 @@ class SQLiteHandler:
                 row = conn.execute(
                     """
                     SELECT id, name, flood_policy, transport_key, parent_id, last_used, created_at, updated_at
-                    FROM transport_keys WHERE id = ?
+                    FROM durable.transport_keys WHERE id = ?
                 """,
                     (key_id,),
                 ).fetchone()
@@ -4523,7 +4528,7 @@ class SQLiteHandler:
             with self._connect() as conn:
                 cursor = conn.execute(
                     """
-                    UPDATE transport_keys
+                    UPDATE durable.transport_keys
                     SET
                         name = CASE WHEN ? THEN ? ELSE name END,
                         flood_policy = CASE WHEN ? THEN ? ELSE flood_policy END,
@@ -4546,7 +4551,7 @@ class SQLiteHandler:
     def delete_transport_key(self, key_id: int) -> bool:
         try:
             with self._connect() as conn:
-                cursor = conn.execute("DELETE FROM transport_keys WHERE id = ?", (key_id,))
+                cursor = conn.execute("DELETE FROM durable.transport_keys WHERE id = ?", (key_id,))
                 changed = cursor.rowcount > 0
             if changed:
                 self._notify_transport_keys_changed()
@@ -4631,7 +4636,7 @@ class SQLiteHandler:
         now = time.time()
         with self._connect() as conn:
             conn.execute("PRAGMA foreign_keys = ON")
-            conn.execute("DELETE FROM transport_keys")
+            conn.execute("DELETE FROM durable.transport_keys")
             db_ids: Dict[str, int] = {}
             for node in ordered:
                 transport_key = node.get("transport_key")
@@ -4643,7 +4648,7 @@ class SQLiteHandler:
                 )
                 cursor = conn.execute(
                     """
-                    INSERT INTO transport_keys (
+                    INSERT INTO durable.transport_keys (
                         name,
                         flood_policy,
                         transport_key,
@@ -5104,9 +5109,7 @@ class SQLiteHandler:
                     found[pubkey.lower()] = {"name": name, "contact_type": contact_type}
                 missing = [k for k in keys if k not in found]
                 if missing:
-                    query = (
-                        "SELECT lower(hex(pubkey)), name FROM companion_contacts WHERE name != ''"
-                    )
+                    query = "SELECT lower(hex(pubkey)), name FROM durable.companion_contacts WHERE name != ''"
                     query += f" AND lower(hex(pubkey)) IN ({','.join('?' * len(missing))})"
                     query += " ORDER BY lastmod DESC"
                     for pubkey, name in conn.execute(query, missing):
@@ -5145,7 +5148,7 @@ class SQLiteHandler:
 
         def select(conn):
             query = (
-                "SELECT client_pubkey, permissions, last_login FROM acl_entries "
+                "SELECT client_pubkey, permissions, last_login FROM durable.acl_entries "
                 "WHERE identity_pubkey = ?"
             )
             args = [identity_pubkey]
@@ -5158,7 +5161,7 @@ class SQLiteHandler:
             conn.row_factory = sqlite3.Row
             if label:
                 foreign = conn.execute(
-                    "SELECT identity_label, COUNT(*) AS n FROM acl_entries "
+                    "SELECT identity_label, COUNT(*) AS n FROM durable.acl_entries "
                     "WHERE identity_pubkey = ? AND identity_label != ? GROUP BY identity_label",
                     (identity_pubkey, label),
                 ).fetchall()
@@ -5175,8 +5178,8 @@ class SQLiteHandler:
             # This key owns no rows under this label, so moving the label's
             # rows onto it cannot hit the primary key.
             moved = conn.execute(
-                "UPDATE acl_entries SET identity_pubkey = ? WHERE identity_label = ? "
-                "AND client_pubkey NOT IN (SELECT client_pubkey FROM acl_entries "
+                "UPDATE durable.acl_entries SET identity_pubkey = ? WHERE identity_label = ? "
+                "AND client_pubkey NOT IN (SELECT client_pubkey FROM durable.acl_entries "
                 "WHERE identity_pubkey = ?)",
                 (identity_pubkey, adopt_label, identity_pubkey),
             ).rowcount
@@ -5203,7 +5206,7 @@ class SQLiteHandler:
         with self._connect() as conn:
             conn.execute(
                 """
-                INSERT INTO acl_entries (identity_pubkey, identity_label, client_pubkey,
+                INSERT INTO durable.acl_entries (identity_pubkey, identity_label, client_pubkey,
                                          permissions, updated_at, last_login)
                 VALUES (?, ?, ?, ?, ?, ?)
                 ON CONFLICT(identity_pubkey, client_pubkey) DO UPDATE SET
@@ -5230,14 +5233,14 @@ class SQLiteHandler:
         """Record a stored entry's last successful login. A missing entry is left missing."""
         with self._connect() as conn:
             conn.execute(
-                "UPDATE acl_entries SET last_login = ? WHERE identity_pubkey = ? AND client_pubkey = ?",
+                "UPDATE durable.acl_entries SET last_login = ? WHERE identity_pubkey = ? AND client_pubkey = ?",
                 (float(last_login), identity_pubkey.lower(), client_pubkey.lower()),
             )
 
     def delete_acl_entry(self, identity_pubkey: str, client_pubkey: str) -> None:
         with self._connect() as conn:
             conn.execute(
-                "DELETE FROM acl_entries WHERE identity_pubkey = ? AND client_pubkey = ?",
+                "DELETE FROM durable.acl_entries WHERE identity_pubkey = ? AND client_pubkey = ?",
                 (identity_pubkey.lower(), client_pubkey.lower()),
             )
 
@@ -5263,19 +5266,19 @@ class SQLiteHandler:
         new_key = new_identity_pubkey.lower()
         with self._connect() as conn:
             foreign = conn.execute(
-                "SELECT 1 FROM acl_entries WHERE identity_pubkey = ? AND identity_label != ? "
+                "SELECT 1 FROM durable.acl_entries WHERE identity_pubkey = ? AND identity_label != ? "
                 "LIMIT 1",
                 (new_key, new_label),
             ).fetchone()
             if foreign:
                 raise ValueError(f"key {new_key[:8]}... already has another identity's ACL entries")
-            conn.execute("DELETE FROM acl_entries WHERE identity_pubkey = ?", (new_key,))
+            conn.execute("DELETE FROM durable.acl_entries WHERE identity_pubkey = ?", (new_key,))
             return conn.execute(
                 """
-                INSERT INTO acl_entries (identity_pubkey, identity_label, client_pubkey,
+                INSERT INTO durable.acl_entries (identity_pubkey, identity_label, client_pubkey,
                                          permissions, updated_at, last_login)
                 SELECT ?, ?, client_pubkey, permissions, ?, last_login
-                FROM acl_entries WHERE identity_pubkey = ? AND identity_label = ?
+                FROM durable.acl_entries WHERE identity_pubkey = ? AND identity_label = ?
                 """,
                 (new_key, new_label, time.time(), old_key, old_label),
             ).rowcount
@@ -5284,7 +5287,7 @@ class SQLiteHandler:
         """Record a renamed identity's new label on its own entries."""
         with self._connect() as conn:
             conn.execute(
-                "UPDATE acl_entries SET identity_label = ? "
+                "UPDATE durable.acl_entries SET identity_label = ? "
                 "WHERE identity_pubkey = ? AND identity_label = ?",
                 (new_label, identity_pubkey.lower(), old_label),
             )
@@ -5300,11 +5303,11 @@ class SQLiteHandler:
         with self._connect() as conn:
             if except_key:
                 return conn.execute(
-                    "DELETE FROM acl_entries WHERE identity_label = ? AND identity_pubkey != ?",
+                    "DELETE FROM durable.acl_entries WHERE identity_label = ? AND identity_pubkey != ?",
                     (identity_label, except_key.lower()),
                 ).rowcount
             return conn.execute(
-                "DELETE FROM acl_entries WHERE identity_label = ?", (identity_label,)
+                "DELETE FROM durable.acl_entries WHERE identity_label = ?", (identity_label,)
             ).rowcount
 
     def delete_acl_identity(
@@ -5314,11 +5317,11 @@ class SQLiteHandler:
         with self._connect() as conn:
             if identity_label:
                 return conn.execute(
-                    "DELETE FROM acl_entries WHERE identity_pubkey = ? AND identity_label = ?",
+                    "DELETE FROM durable.acl_entries WHERE identity_pubkey = ? AND identity_label = ?",
                     (identity_pubkey.lower(), identity_label),
                 ).rowcount
             return conn.execute(
-                "DELETE FROM acl_entries WHERE identity_pubkey = ?",
+                "DELETE FROM durable.acl_entries WHERE identity_pubkey = ?",
                 (identity_pubkey.lower(),),
             ).rowcount
 
@@ -5328,7 +5331,7 @@ class SQLiteHandler:
         try:
             with self._connect() as conn:
                 cursor = conn.execute(
-                    "SELECT COUNT(*) FROM companion_contacts WHERE companion_hash = ?",
+                    "SELECT COUNT(*) FROM durable.companion_contacts WHERE companion_hash = ?",
                     (companion_hash,),
                 )
                 row = cursor.fetchone()
@@ -5351,7 +5354,7 @@ class SQLiteHandler:
                     SELECT pubkey, name, adv_type, flags, out_path_len, out_path,
                            last_advert_timestamp, last_advert_packet,
                            lastmod, gps_lat, gps_lon, sync_since
-                    FROM companion_contacts WHERE companion_hash = ?
+                    FROM durable.companion_contacts WHERE companion_hash = ?
                 """,
                     (companion_hash,),
                 )
@@ -5365,7 +5368,8 @@ class SQLiteHandler:
         try:
             with self._connect() as conn:
                 conn.execute(
-                    "DELETE FROM companion_contacts WHERE companion_hash = ?", (companion_hash,)
+                    "DELETE FROM durable.companion_contacts WHERE companion_hash = ?",
+                    (companion_hash,),
                 )
                 now = time.time()
                 # Batch insert all contacts at once instead of loop-based inserts
@@ -5391,7 +5395,7 @@ class SQLiteHandler:
                 if rows:
                     conn.executemany(
                         """
-                        INSERT INTO companion_contacts
+                        INSERT INTO durable.companion_contacts
                         (companion_hash, pubkey, name, adv_type, flags, out_path_len, out_path,
                          last_advert_timestamp, last_advert_packet,
                          lastmod, gps_lat, gps_lon, sync_since, updated_at)
@@ -5412,7 +5416,7 @@ class SQLiteHandler:
                 now = time.time()
                 conn.execute(
                     """
-                    INSERT INTO companion_contacts
+                    INSERT INTO durable.companion_contacts
                     (companion_hash, pubkey, name, adv_type, flags, out_path_len, out_path,
                      last_advert_timestamp, last_advert_packet,
                      lastmod, gps_lat, gps_lon, sync_since, updated_at)
@@ -5456,7 +5460,7 @@ class SQLiteHandler:
         try:
             with self._connect() as conn:
                 conn.execute(
-                    "DELETE FROM companion_contacts WHERE companion_hash = ? AND pubkey = ?",
+                    "DELETE FROM durable.companion_contacts WHERE companion_hash = ? AND pubkey = ?",
                     (companion_hash, pubkey),
                 )
                 conn.commit()
@@ -5565,7 +5569,7 @@ class SQLiteHandler:
                 with self._connect() as conn:
                     conn.executemany(
                         """
-                        INSERT INTO companion_contacts
+                        INSERT INTO durable.companion_contacts
                         (companion_hash, pubkey, name, adv_type, flags, out_path_len, out_path,
                          last_advert_timestamp, lastmod, gps_lat, gps_lon, sync_since, updated_at)
                         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -5592,7 +5596,7 @@ class SQLiteHandler:
         try:
             with self._connect() as conn:
                 cursor = conn.execute(
-                    "SELECT prefs_json FROM companion_prefs WHERE companion_hash = ?",
+                    "SELECT prefs_json FROM durable.companion_prefs WHERE companion_hash = ?",
                     (companion_hash,),
                 )
                 row = cursor.fetchone()
@@ -5611,7 +5615,7 @@ class SQLiteHandler:
             with self._connect() as conn:
                 conn.execute(
                     """
-                    INSERT INTO companion_prefs (companion_hash, prefs_json)
+                    INSERT INTO durable.companion_prefs (companion_hash, prefs_json)
                     VALUES (?, ?)
                     ON CONFLICT(companion_hash) DO UPDATE SET prefs_json = excluded.prefs_json
                     """,
@@ -5628,7 +5632,7 @@ class SQLiteHandler:
         try:
             with self._connect() as conn:
                 cursor = conn.execute(
-                    "SELECT COUNT(*) FROM companion_channels WHERE companion_hash = ?",
+                    "SELECT COUNT(*) FROM durable.companion_channels WHERE companion_hash = ?",
                     (companion_hash,),
                 )
                 row = cursor.fetchone()
@@ -5648,7 +5652,7 @@ class SQLiteHandler:
                 conn.row_factory = sqlite3.Row
                 cursor = conn.execute(
                     """
-                    SELECT channel_idx, name, secret FROM companion_channels
+                    SELECT channel_idx, name, secret FROM durable.companion_channels
                     WHERE companion_hash = ? ORDER BY channel_idx
                 """,
                     (companion_hash,),
@@ -5663,7 +5667,8 @@ class SQLiteHandler:
         try:
             with self._connect() as conn:
                 conn.execute(
-                    "DELETE FROM companion_channels WHERE companion_hash = ?", (companion_hash,)
+                    "DELETE FROM durable.companion_channels WHERE companion_hash = ?",
+                    (companion_hash,),
                 )
                 now = time.time()
                 # Batch insert all channels at once instead of loop-based inserts
@@ -5680,7 +5685,7 @@ class SQLiteHandler:
                 if rows:
                     conn.executemany(
                         """
-                        INSERT INTO companion_channels
+                        INSERT INTO durable.companion_channels
                         (companion_hash, channel_idx, name, secret, updated_at)
                         VALUES (?, ?, ?, ?, ?)
                     """,
