@@ -485,26 +485,39 @@ class TestInFlightCap(unittest.IsolatedAsyncioTestCase):
         must discard each task so the set doesn't grow unboundedly.
         """
         router = PacketRouter(_make_daemon())
+        all_completed = asyncio.Event()
+        completed = 0
+        original_done = router._on_route_done
 
         async def fast_route(pkt):
             await asyncio.sleep(0)  # yield, then done
 
+        def observe_completion(task):
+            nonlocal completed
+            original_done(task)
+            completed += 1
+            if completed == 10:
+                all_completed.set()
+
         router._route_packet = fast_route
+        router._on_route_done = observe_completion
 
         await router.start()
+        try:
+            for _ in range(10):
+                await router.enqueue(_make_packet())
 
-        for _ in range(10):
-            await router.enqueue(_make_packet())
-
-        # Give tasks time to complete
-        await asyncio.sleep(0.1)
-
-        self.assertEqual(
-            len(router._route_tasks), 0, "_route_tasks not cleaned up after task completion"
-        )
-        self.assertEqual(router._in_flight, 0, "_in_flight counter not back to 0 after completion")
-
-        await router.stop()
+            # Observe actual done-callback completion, not a scheduler delay.
+            await asyncio.wait_for(all_completed.wait(), timeout=5.0)
+            self.assertEqual(completed, 10)
+            self.assertEqual(
+                len(router._route_tasks), 0, "_route_tasks not cleaned up after task completion"
+            )
+            self.assertEqual(
+                router._in_flight, 0, "_in_flight counter not back to 0 after completion"
+            )
+        finally:
+            await router.stop()
 
     # ── 5. Counter and set always agree ─────────────────────────────────────
 
