@@ -10,6 +10,7 @@ import threading
 from datetime import datetime, timedelta, timezone
 
 from repeater import __version__
+from repeater.radio_configuration import RadioConfigurationError, RadioTopologyService
 from repeater.data_acquisition.sqlite_handler import MonitoringStorageError
 
 from .models import (
@@ -20,7 +21,7 @@ from .models import (
     parse_rfc3339,
     utc_string,
 )
-from . import controls
+from . import controls, diagnostics
 from .workers import WorkerError, WorkerLane
 
 
@@ -29,6 +30,7 @@ class MCPRuntime:
         self.daemon = daemon
         self.settings = settings
         self._accepting = True
+        self.radio_configuration = RadioTopologyService(daemon)
         limits = settings.limits
         self.lane = WorkerLane(
             limits.max_concurrent_calls,
@@ -80,13 +82,19 @@ class MCPRuntime:
             "get_neighbor_links": {"active_within_seconds", "limit"},
             "query_packets": {"start_time", "end_time", "packet_type", "route", "limit"},
             "get_traffic_summary": {"hours"},
+            "get_radio_diagnostics": {"radio_id", "start_time", "end_time", "limit"},
         }
         if name not in allowed:
             raise RuntimeReadError("unknown_tool")
         if type(args) is not dict or set(args) - allowed[name]:
             raise RuntimeReadError("invalid_arguments")
         out = dict(args)
-        if name in ("get_sensor_readings", "get_neighbor_links", "query_packets"):
+        if name in (
+            "get_sensor_readings",
+            "get_neighbor_links",
+            "query_packets",
+            "get_radio_diagnostics",
+        ):
             maximum = min(1000, self.settings.limits.max_rows)
             limit = args.get("limit", min(50, maximum))
             if type(limit) is not int or not 1 <= limit <= self.settings.limits.max_rows:
@@ -94,6 +102,10 @@ class MCPRuntime:
             # Accept the configured public schema range while independently
             # capping source selection at its hard ceiling, not just output bytes.
             out["limit"] = min(limit, maximum)
+            if name == "get_radio_diagnostics":
+                out["limit"] = min(out["limit"], diagnostics.MAX_RADIOS)
+                if args.get("radio_id") is not None:
+                    controls.text(args["radio_id"], maximum=128, name=True)
         if name == "get_sensor_readings":
             names = args.get("names")
             if names is not None and (
@@ -112,7 +124,7 @@ class MCPRuntime:
             ):
                 raise RuntimeReadError("invalid_arguments")
             out["active_within_seconds"] = active
-        if name == "query_packets":
+        if name in ("query_packets", "get_radio_diagnostics"):
             start, end = packet_window(
                 args.get("start_time"),
                 args.get("end_time"),
@@ -122,6 +134,7 @@ class MCPRuntime:
             out.pop("start_time", None)
             out.pop("end_time", None)
             out.update(start_timestamp=start.timestamp(), end_timestamp=end.timestamp())
+        if name == "query_packets":
             for field, maximum in (("packet_type", 15), ("route", 3)):
                 value = args.get(field)
                 if value is not None and (type(value) is not int or not 0 <= value <= maximum):
@@ -231,9 +244,45 @@ class MCPRuntime:
                     if admit is not None and admit(cancel_event, deadline) is False:
                         raise RuntimeReadError("forbidden")
                     check()
-                    if name in controls.WRITE_TOOLS:
+                    if name in controls.WRITE_TOOLS and name not in (
+                        "apply_radio_changes",
+                        "update_radio_settings",
+                    ):
                         handed_off.set()
-                    result = controls.execute(self.daemon, name, args)
+                    try:
+                        if name == "get_radio_configuration":
+                            result = self.radio_configuration.snapshot()
+                        elif name == "preview_radio_changes":
+                            result = self.radio_configuration.preview(args["operations"])
+                        elif name in ("apply_radio_changes", "update_radio_settings"):
+
+                            def before_commit():
+                                check()
+                                if admit is None or admit(cancel_event, deadline) is False:
+                                    raise RuntimeReadError("forbidden")
+                                check()
+                                handed_off.set()
+
+                            if name == "apply_radio_changes":
+                                result = self.radio_configuration.apply(
+                                    args["operations"],
+                                    args["expected_revision"],
+                                    before_commit,
+                                )
+                            else:
+                                ids, default, _ = controls.radio_targets(self.daemon)
+                                target = args.get("radio_id") or default
+                                if target not in ids:
+                                    raise RuntimeReadError("invalid_arguments")
+                                result = self.radio_configuration.update_rf(
+                                    args["settings"],
+                                    target,
+                                    before_commit,
+                                )
+                        else:
+                            result = controls.execute(self.daemon, name, args)
+                    except RadioConfigurationError as error:
+                        raise RuntimeReadError(error.code) from None
                 if name in controls.WRITE_TOOLS:
                     return result
                 return bound_envelope(
@@ -241,7 +290,11 @@ class MCPRuntime:
                         "source": self._source(),
                         "generated_at": utc_string(now),
                         "observed_at": None,
-                        "data_source": "runtime-cache",
+                        "data_source": (
+                            "configuration"
+                            if name in ("get_radio_configuration", "preview_radio_changes")
+                            else "runtime-cache"
+                        ),
                         "availability": "available",
                         "truncated": False,
                         "data": result,
@@ -249,7 +302,15 @@ class MCPRuntime:
                     self.settings.limits.max_response_bytes,
                 )
             data, observed_at = {}, None
-            if name == "get_repeater_status":
+            if name == "get_radio_diagnostics":
+                data = diagnostics.snapshot(
+                    self.daemon,
+                    **args,
+                    cancel_event=cancel_event,
+                    deadline=deadline,
+                )
+                available = data["availability"] == "available"
+            elif name == "get_repeater_status":
                 handler = getattr(self.daemon, "repeater_handler", None)
                 available = handler is not None
                 if available:
@@ -324,7 +385,9 @@ class MCPRuntime:
                     "source": self._source(),
                     "generated_at": utc_string(now),
                     "observed_at": observed_at,
-                    "data_source": "sqlite"
+                    "data_source": "runtime-cache+sqlite"
+                    if name == "get_radio_diagnostics"
+                    else "sqlite"
                     if name in ("query_packets", "get_traffic_summary")
                     else "runtime-cache",
                     "availability": "available" if available else "unavailable",

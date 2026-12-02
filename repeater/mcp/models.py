@@ -29,7 +29,7 @@ class MonitoringEnvelope(TypedDict):
     source: MonitoringSource
     generated_at: str
     observed_at: str | None
-    data_source: Literal["runtime-cache", "sqlite"]
+    data_source: Literal["runtime-cache", "sqlite", "configuration", "runtime-cache+sqlite"]
     availability: Literal["available", "unavailable"]
     truncated: bool
     data: dict

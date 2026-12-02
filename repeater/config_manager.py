@@ -12,6 +12,12 @@ import yaml
 from repeater.logging_utils import normalize_log_level
 from repeater.mcp.config import ConfigError as MCPConfigError, parse_settings as parse_mcp_settings
 from repeater.modem_config import normalize_modem_config_in_place
+from repeater.radio_pending import (
+    RADIO_CONFIG_KEYS,
+    pending_radio_configuration,
+    protect_pending_radio_configuration,
+    read_pending_saved_config,
+)
 
 logger = logging.getLogger("ConfigManager")
 
@@ -576,12 +582,16 @@ class ConfigManager:
                 logger.exception("Failed to save config to %s", self.config_path)
                 return False
 
-    def _persist_config(self, config: dict, *, normalize_modem: bool = True) -> bool:
+    def _persist_config(
+        self, config: dict, *, normalize_modem: bool = True, preserve_pending_radio: bool = True
+    ) -> bool:
         """Write a private candidate; the atomic replace is the commit point."""
         temporary_path = None
         try:
             if normalize_modem:
                 normalize_modem_config_in_place(config)
+            if preserve_pending_radio:
+                config = protect_pending_radio_configuration(config, self.config_path)
             # Follow existing symlinks rather than replacing the link itself.
             path = os.path.realpath(self.config_path)
             directory = os.path.dirname(path)
@@ -825,7 +835,25 @@ class ConfigManager:
             try:
                 # Stage privately so a failed write cannot leak into running state.
                 updates = copy.deepcopy(updates)
-                candidate = copy.deepcopy(self.config)
+                pending = pending_radio_configuration(self.config_path)
+                if pending is not None and not updates and live_update_sections:
+                    # Legacy owner handlers mutate their declared live sections
+                    # before calling this method. Carry those edits into the
+                    # disk-based candidate, never the pending radio definition.
+                    updates = {
+                        key: copy.deepcopy(self.config[key])
+                        for key in live_update_sections
+                        if key in self.config
+                    }
+                if pending is not None and set(updates).intersection(RADIO_CONFIG_KEYS):
+                    result["error"] = "Apply or restore pending radio configuration first"
+                    result["error_code"] = "pending_radio_configuration"
+                    return result
+                candidate = (
+                    read_pending_saved_config(self.config_path)
+                    if pending is not None
+                    else copy.deepcopy(self.config)
+                )
                 self._apply_updates(candidate, updates)
                 if "mcp" in updates:
                     # Optional startup validation must not become a global config

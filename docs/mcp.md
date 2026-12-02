@@ -83,7 +83,7 @@ target. Do not publish the listener to work around client reachability.
 
 | Token type | Scope | Authority |
 |---|---|---|
-| Read-only | `openhop:read` | Bounded monitoring and allowlisted settings reads |
+| Read-only | `openhop:read` | Bounded monitoring, saved/loaded inspection and non-mutating topology preview |
 | Read/write | `openhop:read openhop:write` | Those reads plus explicit configuration/control tools |
 
 The server omits write tools from Read-only discovery and rejects direct calls
@@ -113,6 +113,12 @@ its model provider; that is a separate client data-sharing decision.
 
 - `get_repeater_status`: allowlisted cached identity, counters and radio state.
 - `get_repeater_settings`: allowlisted public configuration and current radio IDs.
+- `get_radio_configuration`: fresh saved versus loaded radio/default/fabric
+  definitions, opaque revision and server-side TCP credential-source references.
+- `preview_radio_changes`: validate a complete bounded typed radio/fabric edit
+  without saving, hardware I/O, restart or transmission.
+- `get_radio_diagnostics`: loaded endpoint caches and bounded physical-egress
+  history, with explicit unknown readiness/freshness and local-only outcomes.
 - `get_sensor_readings`: cached readings, optional names and a bounded row limit;
   no active polling or package installation.
 - `get_neighbor_links`: observed link samples with bounded recency/row limits;
@@ -140,12 +146,18 @@ then use the advertised strict schema rather than guessing field names:
 | `set_duty_cycle` | Enforcement and/or permitted airtime percentage; respect local regulations |
 | `send_advert` | One `direct` or `flood` advert through the normal send path; local acceptance is not delivery |
 | `restart_repeater` | Existing restart scheduler; scheduled is not completed restart |
+| `apply_radio_changes` | Bounded typed radio add/remove/rename/RF/default/fabric batch and current `expected_revision`; saves for restart without changing live routing |
 
 Write results distinguish `applied`, `saved`, `accepted`, `scheduled`, `failed`
 and `unknown`, with separate saved/applied/restart/scheduled fields. A timeout
 or disconnect after handoff can leave the outcome **unknown** while owned work
 continues. Never automatically retry an uncertain disruptive action. Enabling
 MCP does not itself change the repeater's radio mode or stop ordinary RF traffic.
+
+For the full inspect → preview → save → authorized restart → fresh verification
+workflow, credential reuse, pending-editor conflicts and diagnostic limits, read
+[Native MCP radio management](mcp-radio-management.md). `restore_loaded` discards
+pending radio-owned settings; it is not a historical backup/restore facility.
 
 ## Owner API and configuration
 

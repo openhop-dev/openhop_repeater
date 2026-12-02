@@ -96,25 +96,36 @@ radio settings, send RF, or restart/reconfigure the repeater during onboarding. 
 intentional trusted-LAN profile; it is not OAuth over plaintext HTTP. A cloud
 model backend is fine if the agent/tool runtime is local and LAN-reachable.
 
-The expected read-only server tools are:
-  get_repeater_status
-  get_repeater_settings
-  get_sensor_readings
-  get_neighbor_links
-  query_packets
-  get_traffic_summary
+Use this client's native tool discovery and the running server's advertised
+schemas; do not assume a fixed catalogue or invent operations. During connection
+setup, make only one bounded harmless discovered read. Read-only credentials
+cannot write; a selected but unissued token type does not establish actual
+authority. Later writes require both an explicit operator request and an actual
+openhop:write grant. Do not call a write or send radio traffic to test setup.
 
-Only a read-write token also exposes set_repeater_mode, update_repeater_settings,
-update_radio_settings, set_duty_cycle, send_advert and restart_repeater. Do not
-call these to test the connection. For later user-requested changes, first read
-get_repeater_settings and use only the explicit tool/schema for that action.
-Radio saves require restart; local advert acceptance is not delivery; scheduled
-restart is not completed restart. Never automatically retry a write after a
-timeout, disconnect or unknown result. No tool manages credentials, full config,
-arbitrary REST requests or commands.
+For later requested topology changes, inspect saved desired state separately
+from the loaded radio/fabric definition and keep the opaque current revision.
+Use advertised non-mutating preview to review exact IDs/default/routing, changed
+fields, references and restart requirements before saving the same batch with
+the unchanged expected revision. Stale changes must fail, not overwrite another
+editor. Stored TCP-radio credentials may be reused only through supported
+server-side references; never retrieve their values or substitute HTTP Basic
+sensor passwords. If required inspection/preview is absent, report the gap and
+request a separately authorized alternative rather than silently using shell,
+raw YAML or owner APIs. This does not prohibit separately authorized recovery
+or simple advertised controls that do not require a topology preview.
 
-Verify the connection with an ACTUAL get_repeater_status invocation with no
-arguments. Tool discovery, a saved entry, a login, or a connected indicator is
+After any requested write, read back fresh state and distinguish saved, applied,
+restart-required and unknown. Never automatically retry after an uncertain
+write, timeout or disconnect. A scheduled restart is not a completed restart.
+Only after an authorized restart, reconnect and inspect the same radio IDs,
+default/fabric settings and RF definitions against desired state. Configuration
+snapshots and cached diagnostics are not independent hardware readback; local
+physical-send success is not remote delivery. No tool manages credentials, full
+configuration, arbitrary REST requests or shell commands.
+
+Verify the connection with an ACTUAL harmless discovered read, such as
+get_repeater_status when advertised. Tool discovery, a saved entry, a login, or a connected indicator is
 not enough. Report whether that invocation succeeded and a small nonsecret
 summary of the returned repeater identity/status/availability; if unavailable,
 say so rather than inventing observations. Do not dump household/device data.

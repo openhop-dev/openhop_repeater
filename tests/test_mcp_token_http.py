@@ -114,6 +114,9 @@ async def test_two_agents_execute_unchanged_tools_and_revocation_is_immediate(wi
                 assert {tool.name for tool in tools} == {
                     "get_repeater_status",
                     "get_repeater_settings",
+                    "get_radio_configuration",
+                    "preview_radio_changes",
+                    "get_radio_diagnostics",
                     "get_sensor_readings",
                     "get_neighbor_links",
                     "query_packets",

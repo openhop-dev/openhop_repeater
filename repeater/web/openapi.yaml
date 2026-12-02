@@ -1165,6 +1165,12 @@ paths:
                     type: boolean
                   data:
                     $ref: '#/components/schemas/RadioFrontendApplyResult'
+        '409':
+          description: Pending native radio change; success=false and error_code=pending_radio_configuration. No hardware handoff or persistence.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
 
   /update_duty_cycle_config:
     post:
@@ -1250,6 +1256,12 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/SuccessResponse'
+        '409':
+          description: Pending native radio change; success=false and error_code=pending_radio_configuration. No loaded-state mutation or persistence.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
 
   # ============================================================================
   # Sensors Endpoints
@@ -2295,6 +2307,12 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/SuccessResponse'
+        '409':
+          description: Pending native radio change; no CAD hardware handoff or configuration mutation.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
 
   /cad_calibration_stream:
     get:
@@ -5116,6 +5134,12 @@ paths:
                 $ref: '#/components/schemas/ConfigImportResult'
         '403':
           description: Authentication required for MCP import or completed setup
+        '409':
+          description: Radio-bearing import conflicts with pending native radio settings; success=false and error_code=pending_radio_configuration.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
         '500':
           description: Configuration could not be persisted; saved=false
 
@@ -6991,6 +7015,10 @@ components:
         error:
           type: string
           description: Error message
+
+        error_code:
+          type: string
+          description: Optional stable machine-readable error code
 
     NeighborScopeRecord:
       type: object

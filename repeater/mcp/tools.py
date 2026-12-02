@@ -9,6 +9,7 @@ from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, with_config
 from typing_extensions import TypedDict
 
 from .models import RuntimeReadError
+from .radio_schemas import RadioChanges
 from .controls import WRITE_TOOLS
 from .workers import WorkerError
 from .store import StoreError
@@ -32,7 +33,7 @@ class MonitoringOutput(BaseModel):
     source: Source
     generated_at: str
     observed_at: str | None
-    data_source: Literal["runtime-cache", "sqlite"]
+    data_source: Literal["runtime-cache", "sqlite", "configuration", "runtime-cache+sqlite"]
     availability: Literal["available", "unavailable"]
     truncated: bool
     data: dict[str, Any]
@@ -72,6 +73,12 @@ class ControlOutput(BaseModel):
     restart_required: bool
     scheduled: bool | None
     error_code: str | None
+
+
+class RadioChangeOutput(ControlOutput):
+    revision: str | None = None
+    configuration: dict[str, Any] | None = None
+    changes: list[str] = Field(default_factory=list)
 
 
 def register_tools(application):
@@ -124,7 +131,12 @@ def register_tools(application):
             result = await application.runtime.call(
                 name, arguments, authorize=authorize, admit=admit
             )
-            return (ControlOutput if write else MonitoringOutput).model_validate(result)
+            output = (
+                RadioChangeOutput
+                if name == "apply_radio_changes"
+                else (ControlOutput if write else MonitoringOutput)
+            )
+            return output.model_validate(result)
         except (RuntimeReadError, WorkerError) as error:
             raise ToolError(error.code) from None
         except Exception:
@@ -134,6 +146,58 @@ def register_tools(application):
     async def get_repeater_settings() -> MonitoringOutput:
         """Read allowlisted public node/settings and radio IDs before editing; no credentials or hardware polling."""
         return await invoke("get_repeater_settings", {})
+
+    @sdk.tool(annotations=annotations, structured_output=True)
+    async def get_radio_configuration() -> MonitoringOutput:
+        """Inspect saved versus loaded radios/default/fabric and the current revision; no secrets or hardware polling."""
+        return await invoke("get_radio_configuration", {})
+
+    @sdk.tool(annotations=annotations, structured_output=True)
+    async def get_radio_diagnostics(
+        radio_id: Annotated[str | None, Field(min_length=1, max_length=128)] = None,
+        start_time: str | None = None,
+        end_time: str | None = None,
+        limit: RowLimit = min(20, settings.limits.max_rows),
+    ) -> MonitoringOutput:
+        """Read bounded loaded-radio caches and local physical-send history. No hardware probes; unknown readiness/freshness stays unknown. Local success is not remote delivery."""
+        return await invoke(
+            "get_radio_diagnostics",
+            {
+                "radio_id": radio_id,
+                "start_time": start_time,
+                "end_time": end_time,
+                "limit": limit,
+            },
+        )
+
+    @sdk.tool(annotations=annotations, structured_output=True)
+    async def preview_radio_changes(operations: RadioChanges) -> MonitoringOutput:
+        """Validate a complete radio/default/fabric change without saving, hardware I/O or restart. Inspect configuration first."""
+        return await invoke(
+            "preview_radio_changes", {"operations": [dict(op) for op in operations]}
+        )
+
+    @sdk.tool(
+        annotations=ToolAnnotations(
+            read_only_hint=False,
+            destructive_hint=True,
+            idempotent_hint=False,
+            open_world_hint=False,
+        ),
+        structured_output=True,
+    )
+    async def apply_radio_changes(
+        expected_revision: Annotated[str, Field(min_length=1, max_length=128)],
+        operations: RadioChanges,
+    ) -> RadioChangeOutput:
+        """Save validated radio/default/fabric changes for restart, using the current preview revision. Does not apply live or restart; never retry an uncertain result."""
+        return await invoke(
+            "apply_radio_changes",
+            {
+                "expected_revision": expected_revision,
+                "operations": [dict(op) for op in operations],
+            },
+        )
 
     @sdk.tool(
         annotations=ToolAnnotations(

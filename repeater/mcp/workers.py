@@ -28,6 +28,16 @@ class WorkerError(Exception):
             "invalid_arguments",
             "unknown_tool",
             "response_too_large",
+            "configuration_changed",
+            "configuration_unavailable",
+            "configuration_too_large",
+            "invalid_radio_configuration",
+            "invalid_fabric_configuration",
+            "too_many_radios",
+            "duplicate_radio_endpoint",
+            "invalid_connection_reference",
+            "credential_endpoint_mismatch",
+            "pending_radio_configuration",
         }
     )
 

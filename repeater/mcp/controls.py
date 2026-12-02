@@ -20,9 +20,14 @@ WRITE_TOOLS = frozenset(
         "set_duty_cycle",
         "send_advert",
         "restart_repeater",
+        "apply_radio_changes",
     }
 )
-SETTINGS_TOOLS = WRITE_TOOLS | {"get_repeater_settings"}
+SETTINGS_TOOLS = WRITE_TOOLS | {
+    "get_repeater_settings",
+    "get_radio_configuration",
+    "preview_radio_changes",
+}
 REPEATER_FIELDS = {
     "mode",
     "node_name",
@@ -40,8 +45,19 @@ RADIO_FIELDS = {"frequency", "bandwidth", "spreading_factor", "coding_rate", "tx
 def validate(name, args):
     if type(args) is not dict:
         raise RuntimeReadError("invalid_arguments")
-    if name in ("get_repeater_settings", "restart_repeater"):
+    if name in ("get_repeater_settings", "get_radio_configuration", "restart_repeater"):
         if args:
+            raise RuntimeReadError("invalid_arguments")
+    elif name == "preview_radio_changes":
+        if set(args) != {"operations"} or type(args["operations"]) is not list:
+            raise RuntimeReadError("invalid_arguments")
+    elif name == "apply_radio_changes":
+        if (
+            set(args) != {"operations", "expected_revision"}
+            or type(args["operations"]) is not list
+            or type(args["expected_revision"]) is not str
+            or not 1 <= len(args["expected_revision"]) <= 128
+        ):
             raise RuntimeReadError("invalid_arguments")
     elif name == "set_repeater_mode":
         if (

@@ -27,6 +27,7 @@ from repeater.mcp.runtime import MCPRuntime
 from repeater.mcp.server import MCPApplication
 from repeater.mcp.tokens import MCPTokenStore
 from repeater.mcp.workers import WorkerLane
+from repeater.radio_configuration import RadioTopologyService
 
 RESOURCE = "http://192.168.1.10:8001/mcp"
 WRITE_TOOLS = {
@@ -36,6 +37,7 @@ WRITE_TOOLS = {
     "set_duty_cycle",
     "send_advert",
     "restart_repeater",
+    "apply_radio_changes",
 }
 
 
@@ -50,12 +52,23 @@ async def controls(tmp_path, monkeypatch):
     config = {
         "http": {"enabled": False},
         "radio_type": "sx1262",
+        "sx1262": {
+            "bus_id": 0,
+            "cs_id": 0,
+            "cs_pin": 8,
+            "reset_pin": 25,
+            "busy_pin": 24,
+            "irq_pin": 26,
+            "txen_pin": -1,
+            "rxen_pin": -1,
+        },
         "radio": {
             "frequency": 869618000,
             "bandwidth": 62500,
             "spreading_factor": 8,
             "coding_rate": 8,
             "tx_power": 14,
+            "preamble_length": 16,
         },
         "repeater": {
             "mode": "no_tx",
@@ -290,6 +303,7 @@ async def test_failed_config_save_keeps_memory_disk_and_runtime_unchanged(
 
 @pytest.mark.asyncio
 async def test_default_radio_patch_persists_without_claiming_unverified_live_rf(controls):
+    original_radio = copy.deepcopy(controls.config["radio"])
     patch = {
         "frequency": 915000000,
         "bandwidth": 125000,
@@ -303,14 +317,19 @@ async def test_default_radio_patch_persists_without_claiming_unverified_live_rf(
         )
     assert result["status"] == "saved" and result["restart_required"] is True
     assert result["applied"] is False
-    assert yaml.safe_load(controls.path.read_text())["radio"] == patch
+    assert yaml.safe_load(controls.path.read_text())["radio"] == {**original_radio, **patch}
     assert not controls.retunes
 
 
 def set_fabric(controls):
     controls.config["radios"] = [
         {"id": "local", "radio_type": "sx1262", "radio": {"frequency": 869618000}},
-        {"id": "backhaul", "radio_type": "sx1262", "radio": {"frequency": 915000000}},
+        {
+            "id": "backhaul",
+            "radio_type": "sx1262",
+            "radio": {"frequency": 915000000},
+            "sx1262": {"cs_id": 1, "cs_pin": 7},
+        },
     ]
     controls.config["fabric"] = {"default_radio": "backhaul"}
     controls.daemon.radio = FabricRadio(
@@ -321,6 +340,9 @@ def set_fabric(controls):
         default_radio_id="backhaul",
     )
     controls.path.write_text(yaml.safe_dump(controls.config))
+
+    # This helper constructs a new simulated boot topology after runtime setup.
+    controls.runtime.radio_configuration = RadioTopologyService(controls.daemon)
 
 
 @pytest.mark.asyncio
@@ -355,8 +377,11 @@ async def test_omitted_radio_id_uses_real_fabric_default_without_inheritance_lea
         )
         snapshot = public_result(await session.call_tool("get_repeater_settings"))["data"]
     assert result["saved"] is True
-    assert controls.config["radios"][1]["radio"]["bandwidth"] == 125000
-    assert controls.config["radio"]["bandwidth"] == 125000
+    saved = yaml.safe_load(controls.path.read_text())
+    assert saved["radios"][1]["radio"]["bandwidth"] == 125000
+    assert saved["radio"]["bandwidth"] == 125000
+    assert saved["radios"][0]["radio"]["bandwidth"] == 62500
+    assert controls.config["radio"]["bandwidth"] == 62500
     assert snapshot["radios"][0]["settings"]["bandwidth"] == 62500
     assert not controls.retunes
 
@@ -369,6 +394,8 @@ async def test_single_fabric_custom_default_id_maps_to_top_level_rf(controls):
         radio_id="uplink",
         default_radio_id="uplink",
     )
+    controls.path.write_text(yaml.safe_dump(controls.config))
+    controls.runtime.radio_configuration = RadioTopologyService(controls.daemon)
     async with controls.client() as session:
         snapshot = public_result(await session.call_tool("get_repeater_settings"))["data"]
         assert snapshot["default_radio_id"] == "uplink"
@@ -633,7 +660,7 @@ async def test_write_discovery_annotations_are_truthful(controls):
         if name in WRITE_TOOLS:
             assert tool.annotations.destructive_hint is True
             assert tool.annotations.idempotent_hint is (
-                name not in {"send_advert", "restart_repeater"}
+                name not in {"send_advert", "restart_repeater", "apply_radio_changes"}
             )
 
 

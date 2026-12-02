@@ -842,6 +842,120 @@ class SQLiteHandler:
             ).fetchall()
             return {"packets": [dict(row) for row in rows[:limit]], "truncated": len(rows) > limit}
 
+    def get_monitoring_radio_egress(
+        self,
+        *,
+        radio_ids,
+        start_timestamp: float,
+        end_timestamp: float,
+        row_limit=10000,
+        cancel_event,
+        deadline,
+    ) -> dict:
+        """Bounded physical-send observations, never inferred from packet rows.
+
+        Old writers persist zero both for an observed clear channel and for
+        missing driver LBT metadata. Only positive stored contention is evidence;
+        LBT sums are explicitly lower bounds, and zero remains unknown.
+        """
+
+        def finite(value):
+            try:
+                return type(value) in (int, float) and math.isfinite(value)
+            except OverflowError:
+                return False
+
+        if (
+            type(radio_ids) not in (list, tuple)
+            or not 1 <= len(radio_ids) <= 64
+            or any(type(rid) is not str or not 0 < len(rid) <= 128 for rid in radio_ids)
+            or len(set(radio_ids)) != len(radio_ids)
+            or type(row_limit) is not int
+            or not 1 <= row_limit <= 10000
+            or not finite(start_timestamp)
+            or not finite(end_timestamp)
+            or not finite(deadline)
+            or not 0 < end_timestamp - start_timestamp <= 604800
+        ):
+            raise ValueError("invalid monitoring query")
+        try:
+            for identifier in radio_ids:
+                identifier.encode("utf-8")
+        except UnicodeEncodeError:
+            raise ValueError("invalid monitoring query") from None
+        placeholders = ",".join("?" for _ in radio_ids)
+        with self.monitoring_read_connection(cancel_event=cancel_event, deadline=deadline) as conn:
+            conn.execute("BEGIN")
+            rows = conn.execute(
+                # Only '?' placeholder count varies; every data value stays bound.
+                "SELECT timestamp, radio_id, success, lbt_attempts, lbt_backoff_ms_total, "  # nosec B608
+                "lbt_channel_busy FROM packet_egress INDEXED BY idx_packet_egress_time_radio "
+                "WHERE timestamp >= ? AND timestamp < ? "
+                f"AND radio_id IN ({placeholders}) "
+                "ORDER BY timestamp DESC, id DESC LIMIT ?",
+                (start_timestamp, end_timestamp, *radio_ids, row_limit + 1),
+            ).fetchall()
+            conn.commit()
+        summaries = {
+            rid: {
+                "local_send_count": 0,
+                "local_success_count": 0,
+                "local_failure_count": 0,
+                "unknown_outcome_count": 0,
+                "last_outcome": None,
+                "last_timestamp": None,
+                "lbt": {
+                    "basis": "stored-nonzero-lower-bounds",
+                    "extra_attempts_total": None,
+                    "backoff_ms_total": None,
+                    "busy_count": None,
+                    "zero_or_unknown_count": 0,
+                },
+            }
+            for rid in radio_ids
+        }
+        for row in rows[:row_limit]:
+            if cancel_event.is_set():
+                raise MonitoringStorageError("cancelled")
+            if time.monotonic() >= deadline:
+                raise MonitoringStorageError("timeout")
+            summary = summaries[row["radio_id"]]
+            summary["local_send_count"] += 1
+            success = row["success"]
+            if success == 1:
+                summary["local_success_count"] += 1
+                outcome = "local_send_succeeded"
+            elif success == 0:
+                summary["local_failure_count"] += 1
+                outcome = "local_send_failed"
+            else:
+                summary["unknown_outcome_count"] += 1
+                outcome = "unknown"
+            if summary["last_timestamp"] is None:
+                summary["last_timestamp"] = row["timestamp"]
+                summary["last_outcome"] = outcome
+            lbt = summary["lbt"]
+            observed = False
+            for field, raw in (
+                ("extra_attempts_total", row["lbt_attempts"]),
+                ("backoff_ms_total", row["lbt_backoff_ms_total"]),
+                ("busy_count", 1 if row["lbt_channel_busy"] == 1 else 0),
+            ):
+                valid_type = type(raw) is int or (
+                    field == "backoff_ms_total" and type(raw) is float
+                )
+                if valid_type and math.isfinite(raw) and 0 < raw <= 2**63 - 1:
+                    lbt[field] = (lbt[field] or 0) + raw
+                    observed = True
+            if not observed:
+                lbt["zero_or_unknown_count"] += 1
+        return {
+            "radios": summaries,
+            "rows_considered": min(len(rows), row_limit),
+            "row_limit": row_limit,
+            "truncated": len(rows) > row_limit,
+        }
+
     def get_monitoring_traffic(
         self,
         *,

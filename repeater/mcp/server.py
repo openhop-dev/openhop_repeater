@@ -54,16 +54,7 @@ class MonitoringMCPServer(MCPServer):
                     isinstance(current, ToolError)
                     and len(current.args) == 1
                     and isinstance(current.args[0], str)
-                    and current.args[0]
-                    in {
-                        "invalid_arguments",
-                        "forbidden",
-                        "overloaded",
-                        "timeout",
-                        "cancelled",
-                        "unavailable",
-                        "response_too_large",
-                    }
+                    and current.args[0] in WorkerError._CODES
                 ):
                     code = current.args[0]
                     break

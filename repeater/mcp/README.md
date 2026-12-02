@@ -16,6 +16,7 @@ separate from backend source tests; earlier evidence remains historical.
 - [Operator setup and configuration](../../docs/mcp.md)
 - [Secret-free copyable agent prompt and client examples](../../docs/mcp-agent-setup.md#copyable-agent-setup-prompt)
 - [Acceptance status](../../docs/mcp-client-acceptance.md)
+- [Radio management, pending configuration and diagnostics](../../docs/mcp-radio-management.md)
 - [Canonical configuration example](../../config.yaml.example)
 
 For normal setup, upgrade through the WebUI, manually set `mcp.enabled: true`
@@ -63,6 +64,9 @@ Both access choices can use these read-only tools:
 
 - `get_repeater_status`
 - `get_repeater_settings` (allowlisted configuration and current radio IDs)
+- `get_radio_configuration` (fresh saved versus loaded definition, revision and safe connection references)
+- `preview_radio_changes` (non-mutating validation of bounded typed radio/fabric edits)
+- `get_radio_diagnostics` (loaded-radio caches and bounded local physical-egress history)
 - `get_sensor_readings`
 - `get_neighbor_links`
 - `query_packets`
@@ -71,7 +75,9 @@ Both access choices can use these read-only tools:
 Monitoring reads have hard ceilings of **200 rows** and **168 hours**. Read/write
 tokens additionally discover and can call `set_repeater_mode`,
 `update_repeater_settings`, `update_radio_settings`, `set_duty_cycle`,
-`send_advert` and `restart_repeater`. Read-only clients cannot invoke these
+`send_advert`, `restart_repeater` and `apply_radio_changes`. The latter saves a
+complete validated radio/fabric batch using the current preview revision, without
+changing live routing or restarting. Read-only clients cannot invoke these
 names directly: scope is checked server-side and persisted revocation/expiry is
 rechecked after queued admission, before domain handoff. RF saves are
 restart-required; adverts report local acceptance, not delivery, and restarts

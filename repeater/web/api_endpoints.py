@@ -30,6 +30,7 @@ from repeater.companion.utils import (
     validate_companion_config_capacity,
 )
 from repeater.config import resolve_storage_dir, validate_fabric_config
+from repeater.config_manager import _CONFIG_WRITE_LOCK
 from repeater.handler_helpers.acl import role_name as acl_role_name
 from repeater.mcp.config import ConfigError as MCPConfigError, parse_settings as parse_mcp_settings
 from repeater.modem_config import (
@@ -38,6 +39,7 @@ from repeater.modem_config import (
     redact_modem_tokens_in_place,
 )
 from repeater.policy_engine import PolicyEngine
+from repeater.radio_pending import RADIO_CONFIG_KEYS, pending_radio_configuration
 from repeater.service_utils import get_buildroot_image_info
 from repeater.utils_packet import create_scoped_advert_packet
 
@@ -329,6 +331,17 @@ class APIEndpoints:
 
     def _error(self, error):
         return {"success": False, "error": str(error)}
+
+    def _pending_radio_edit_error(self):
+        path = getattr(getattr(self, "config_manager", None), "config_path", None)
+        if path and pending_radio_configuration(path) is not None:
+            cherrypy.response.status = 409
+            return {
+                "success": False,
+                "error_code": "pending_radio_configuration",
+                "error": "Restart or restore the pending radio configuration before another radio edit.",
+            }
+        return None
 
     def _get_params(self, defaults):
         params = cherrypy.request.params
@@ -2165,6 +2178,14 @@ class APIEndpoints:
         POST applies to the modem first and persists only what it confirms; no
         restart is needed.
         """
+        with _CONFIG_WRITE_LOCK:
+            if cherrypy.request.method == "POST":
+                conflict = self._pending_radio_edit_error()
+                if conflict is not None:
+                    return conflict
+            return self._radio_frontend_locked()
+
+    def _radio_frontend_locked(self):
         self._set_cors_headers()
         if cherrypy.request.method == "OPTIONS":
             return ""
@@ -4913,7 +4934,14 @@ class APIEndpoints:
     @cherrypy.tools.json_out()
     @cherrypy.tools.json_in()
     def save_cad_settings(self):
+        with _CONFIG_WRITE_LOCK:
+            if cherrypy.request.method == "POST":
+                conflict = self._pending_radio_edit_error()
+                if conflict is not None:
+                    return conflict
+            return self._save_cad_settings_locked()
 
+    def _save_cad_settings_locked(self):
         try:
             self._require_post()
             data = cherrypy.request.json or {}
@@ -5027,6 +5055,14 @@ class APIEndpoints:
 
         Returns: {"success": true, "data": {"applied": [...], "live_update": true}}
         """
+        with _CONFIG_WRITE_LOCK:
+            if cherrypy.request.method != "OPTIONS":
+                conflict = self._pending_radio_edit_error()
+                if conflict is not None:
+                    return conflict
+            return self._update_radio_config_locked()
+
+    def _update_radio_config_locked(self):
         # Enable CORS for this endpoint only if configured
         self._set_cors_headers()
 
@@ -9016,7 +9052,7 @@ class APIEndpoints:
         Returns: {"success": true, "message": "...", "restart_required": true,
                   "sections_updated": [...]}
         """
-        with self._provisioning_lock:
+        with self._provisioning_lock, _CONFIG_WRITE_LOCK:
             return self._config_import_locked()
 
     def _config_import_locked(self):
@@ -9059,6 +9095,11 @@ class APIEndpoints:
 
             if not imported_config or not isinstance(imported_config, dict):
                 return self._error("Missing or invalid 'config' object in request body")
+
+            if set(imported_config).intersection(RADIO_CONFIG_KEYS):
+                conflict = self._pending_radio_edit_error()
+                if conflict is not None:
+                    return conflict
 
             imported_config = normalize_modem_config(imported_config)
 
