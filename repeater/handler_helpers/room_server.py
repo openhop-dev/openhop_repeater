@@ -8,6 +8,8 @@ from openhop_core.protocol import CryptoUtils, PacketBuilder
 from openhop_core.protocol.constants import PAYLOAD_TYPE_TXT_MSG
 from openhop_core.protocol.packet_utils import PathUtils
 
+from repeater.utils_packet import resolve_advert_location
+
 from .acl import ACLStoreError
 
 logger = logging.getLogger("RoomServer")
@@ -119,6 +121,8 @@ class RoomServer:
         config: dict = None,
         config_manager=None,
         send_advert_callback=None,
+        *,
+        gps_service=None,
     ):
 
         self.room_hash = room_hash
@@ -127,6 +131,10 @@ class RoomServer:
         self.db = sqlite_handler
         self.packet_injector = packet_injector
         self.acl = acl
+
+        def lookup_room_config():
+            rooms = (config or {}).get("identities", {}).get("room_servers", [])
+            return next((room for room in rooms if room.get("name") == room_name), None)
 
         # Create send_advert callback for this room server
         async def send_room_advert():
@@ -144,23 +152,16 @@ class RoomServer:
                     ADVERT_FLAG_IS_ROOM_SERVER,
                 )
 
-                # Get room config
-                room_config = config.get("identities", {}).get("room_servers", [])
-                room_settings = {}
-                for rs in room_config:
-                    if rs.get("name") == room_name:
-                        room_settings = rs.get("settings", {})
-                        break
-
-                # Use room-specific name and location. Prefer node_name to
-                # match the daemon scheduler and the HTTP endpoint — reading
-                # only room_name here meant one CLI advert renamed the room
-                # on the mesh to the identity-name fallback.
+                room_settings = (lookup_room_config() or {}).get("settings", {})
                 node_name = room_settings.get(
                     "node_name", room_settings.get("room_name", room_name)
                 )
-                latitude = room_settings.get("latitude", 0.0)
-                longitude = room_settings.get("longitude", 0.0)
+                latitude, longitude, _ = resolve_advert_location(
+                    room_settings.get("advert_loc_policy"),
+                    room_settings.get("latitude", 0.0),
+                    room_settings.get("longitude", 0.0),
+                    gps_service,
+                )
 
                 flags = ADVERT_FLAG_IS_ROOM_SERVER | ADVERT_FLAG_HAS_NAME
 
@@ -205,6 +206,7 @@ class RoomServer:
                 identity=local_identity,
                 storage_handler=sqlite_handler,
                 acl=acl,
+                room_config_lookup=lookup_room_config,
             )
             logger.info(f"Room '{room_name}': Initialized CLI handler with identity and storage")
 

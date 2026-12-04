@@ -102,12 +102,15 @@ class MeshCLI:
         identity=None,
         storage_handler=None,
         acl=None,
+        *,
+        room_config_lookup: Optional[Callable[[], Optional[Dict[str, Any]]]] = None,
     ):
 
         self.config_path = Path(config_path)
         self.config = config
         self.config_manager = config_manager
         self.identity_type = identity_type
+        self.room_config_lookup = room_config_lookup
         self.enable_regions = enable_regions
         self.send_advert_callback = send_advert_callback
         self.identity = identity
@@ -128,6 +131,9 @@ class MeshCLI:
         # Get repeater config shortcut
         self.repeater_config = config.get("repeater", {})
         self.mesh_config = config.setdefault("mesh", {})
+
+    def _get_room_config(self) -> Optional[Dict[str, Any]]:
+        return self.room_config_lookup() if self.room_config_lookup else None
 
     def _save_config_and_apply(self, sections=None) -> bool:
         """Persist the config, then live-apply the changed sections.
@@ -671,7 +677,10 @@ class MeshCLI:
             return f"> {_duty_cycle_text(_af_from_max_airtime(self.config))}"
 
         elif param == "advert.loc":
-            policy = str(self.repeater_config.get("advert_loc_policy") or "prefs").lower()
+            settings = self.repeater_config
+            if self.identity_type == "room_server":
+                settings = (self._get_room_config() or {}).get("settings", {})
+            policy = str(settings.get("advert_loc_policy") or "prefs").lower()
             if policy not in _ADVERT_LOC_POLICIES:
                 return "Error, invalid policy"
             return f"> {policy}"
@@ -861,8 +870,17 @@ class MeshCLI:
                 policy = next((p for p in _ADVERT_LOC_POLICIES if value.startswith(p)), None)
                 if policy is None:
                     return "Error, invalid policy"
-                self.repeater_config["advert_loc_policy"] = policy
-                if not self._save_config_and_apply(["repeater"]):
+                if self.identity_type == "room_server":
+                    room_config = self._get_room_config()
+                    if room_config is None:
+                        return "Error: Failed to save config"
+                    settings = room_config.setdefault("settings", {})
+                    sections = None
+                else:
+                    settings = self.repeater_config
+                    sections = ["repeater"]
+                settings["advert_loc_policy"] = policy
+                if not self._save_config_and_apply(sections):
                     return "Error: Failed to save config"
                 return "OK"
 

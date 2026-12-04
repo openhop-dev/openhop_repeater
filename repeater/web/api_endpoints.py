@@ -38,7 +38,7 @@ from repeater.modem_config import (
 )
 from repeater.policy_engine import PolicyEngine
 from repeater.service_utils import get_buildroot_image_info
-from repeater.utils_packet import create_scoped_advert_packet
+from repeater.utils_packet import create_scoped_advert_packet, resolve_advert_location
 
 from .auth.middleware import require_auth
 from .auth_endpoints import AuthAPIEndpoints
@@ -159,7 +159,7 @@ POLICY_GROUP_KINDS = {
 # POST   /api/create_identity {"name": "...", "identity_key": "...", "type": "room_server", "settings": {...}} - Create identity
 # PUT    /api/update_identity {"name": "...", "new_name": "...", "identity_key": "...", "settings": {...}} - Update identity
 # DELETE /api/delete_identity?name=<name> - Delete identity
-# POST   /api/send_room_server_advert {"name": "...", "node_name": "...", "latitude": 0.0, "longitude": 0.0} - Send room server advert
+# POST   /api/send_room_server_advert {"name": "..."} - Send room server advert using its location policy
 
 # ACL (Access Control List)
 # GET    /api/acl_info - Get ACL configuration and stats for all identities
@@ -7581,10 +7581,7 @@ class APIEndpoints:
 
             # Get settings from config
             settings = config.get("settings", {})
-            node_name = settings.get("node_name", name)
-            latitude = settings.get("latitude", 0.0)
-            longitude = settings.get("longitude", 0.0)
-            disable_fwd = settings.get("disable_fwd", False)
+            node_name = settings.get("node_name", settings.get("room_name", name))
 
             # Send the advert asynchronously
             if self.event_loop is None:
@@ -7594,11 +7591,10 @@ class APIEndpoints:
 
             future = asyncio.run_coroutine_threadsafe(
                 self._send_room_server_advert_async(
+                    room_name=name,
                     identity=identity,
                     node_name=node_name,
-                    latitude=latitude,
-                    longitude=longitude,
-                    disable_fwd=disable_fwd,
+                    identity_config=config,
                 ),
                 self.event_loop,
             )
@@ -7606,6 +7602,7 @@ class APIEndpoints:
             result = future.result(timeout=10)
 
             if result:
+                latitude, longitude = result
                 return self._success(
                     {
                         "name": name,
@@ -7624,35 +7621,24 @@ class APIEndpoints:
             logger.error(f"Error sending room server advert: {e}", exc_info=True)
             return self._error(e)
 
-    async def _send_room_server_advert_async(
-        self, identity, node_name, latitude, longitude, disable_fwd
-    ):
-        """Send advert for a room server identity"""
+    async def _send_room_server_advert_async(self, room_name, identity, node_name, identity_config):
         try:
-            if self.daemon_instance and hasattr(self.daemon_instance, "_send_room_server_advert"):
-                identity_manager = getattr(self.daemon_instance, "identity_manager", None)
-                room_name = node_name
-                room_cfg = {
-                    "settings": {
-                        "node_name": node_name,
-                        "latitude": latitude,
-                        "longitude": longitude,
-                    }
-                }
-                if identity_manager is not None:
-                    for n, room_identity, cfg in identity_manager.get_identities_by_type(
-                        "room_server"
-                    ):
-                        if room_identity is identity:
-                            room_name = n
-                            room_cfg = cfg
-                            break
-                return await self.daemon_instance._send_room_server_advert(
+            settings = identity_config.get("settings", {})
+            latitude, longitude, _ = resolve_advert_location(
+                settings.get("advert_loc_policy"),
+                settings.get("latitude", 0.0),
+                settings.get("longitude", 0.0),
+                getattr(self.daemon_instance, "gps_service", None),
+            )
+            send_advert = getattr(self.daemon_instance, "_send_room_server_advert", None)
+            if callable(send_advert):
+                sent = await send_advert(
                     room_name=room_name,
                     identity=identity,
-                    identity_config=room_cfg,
+                    identity_config=identity_config,
                     advert_kind="manual",
                 )
+                return (latitude, longitude) if sent else None
 
             from openhop_core.protocol.constants import (
                 ADVERT_FLAG_HAS_NAME,
@@ -7661,9 +7647,8 @@ class APIEndpoints:
 
             if not self.daemon_instance or not self.daemon_instance.dispatcher:
                 logger.error("Cannot send advert: dispatcher not initialized")
-                return False
+                return None
 
-            # Build flags - just use HAS_NAME for room servers
             flags = ADVERT_FLAG_IS_ROOM_SERVER | ADVERT_FLAG_HAS_NAME
 
             mesh_config = self.config.get("mesh", {}) if isinstance(self.config, dict) else {}
@@ -7686,7 +7671,7 @@ class APIEndpoints:
 
             if not sent:
                 logger.error("Failed to send room server advert: packet transmission was rejected")
-                return False
+                return None
 
             # Mark as seen only when bypassing the engine and sending directly.
             if not callable(injector) and self.daemon_instance.repeater_handler:
@@ -7698,11 +7683,11 @@ class APIEndpoints:
             )
             if scoped_region_name:
                 logger.info("Room server advert scoped to default region '%s'", scoped_region_name)
-            return True
+            return latitude, longitude
 
         except Exception as e:
             logger.error(f"Failed to send room server advert: {e}", exc_info=True)
-            return False
+            return None
 
     # ========== ACL (Access Control List) Endpoints ==========
 

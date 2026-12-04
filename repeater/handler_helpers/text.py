@@ -176,6 +176,8 @@ class TextHelper:
         config_manager=None,
         sqlite_handler=None,
         send_advert_callback=None,
+        *,
+        gps_service=None,
     ):
 
         self.identity_manager = identity_manager
@@ -184,6 +186,7 @@ class TextHelper:
         self.acl_dict = acl_dict or {}  # Per-identity ACLs keyed by hash_byte
         self.sqlite_handler = sqlite_handler  # For room server database operations
         self.send_advert_callback = send_advert_callback  # Callback to send repeater advert
+        self.gps_service = gps_service
 
         # Dictionary of handlers keyed by dest_hash
         self.handlers = {}
@@ -350,6 +353,7 @@ class TextHelper:
                     config_path=self.config_path or "",
                     config=self.config or {},
                     config_manager=self.config_manager,
+                    gps_service=self.gps_service,
                 )
 
                 self.room_servers[hash_byte] = room_server

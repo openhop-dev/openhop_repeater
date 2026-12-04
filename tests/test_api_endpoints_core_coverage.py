@@ -2145,21 +2145,20 @@ def test_room_server_advert_applies_default_region_scope():
     ):
         result = asyncio.run(
             api._send_room_server_advert_async(
+                room_name="alpha",
                 identity=SimpleNamespace(),
                 node_name="RoomAlpha",
-                latitude=1.0,
-                longitude=2.0,
-                disable_fwd=False,
+                identity_config={"settings": {"latitude": 1.0, "longitude": 2.0}},
             )
         )
 
-    assert result is True
+    assert result == (1.0, 2.0)
     assert packet.transport_codes == [0xCAFE, 0]
     assert (packet.header & 0x03) == ROUTE_TYPE_TRANSPORT_FLOOD
     dispatcher.send_packet.assert_awaited_once_with(packet, wait_for_ack=False)
 
 
-def test_room_server_advert_returns_false_when_send_rejected():
+def test_room_server_advert_returns_no_coordinates_when_send_rejected():
     from openhop_core.protocol.constants import ROUTE_TYPE_FLOOD
 
     api = _make_api({"mesh": {"default_region": "alpha"}, "repeater": {}})
@@ -2180,15 +2179,14 @@ def test_room_server_advert_returns_false_when_send_rejected():
     ):
         result = asyncio.run(
             api._send_room_server_advert_async(
+                room_name="alpha",
                 identity=SimpleNamespace(),
                 node_name="RoomAlpha",
-                latitude=1.0,
-                longitude=2.0,
-                disable_fwd=False,
+                identity_config={"settings": {"latitude": 1.0, "longitude": 2.0}},
             )
         )
 
-    assert result is False
+    assert result is None
     dispatcher.send_packet.assert_awaited_once_with(packet, wait_for_ack=False)
 
 

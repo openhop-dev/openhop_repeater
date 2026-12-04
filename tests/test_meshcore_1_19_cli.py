@@ -1,13 +1,20 @@
 """MeshCore 1.19 CLI: advert.loc, password uniqueness, ro.password, af, dutycycle."""
 
+import asyncio
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import cherrypy
 import pytest
 
 from repeater.handler_helpers.mesh_cli import MeshCLI
+from repeater.handler_helpers.room_server import RoomServer
+from repeater.handler_helpers.text import TextHelper
+from repeater.identity_manager import IdentityManager
+from repeater.main import RepeaterDaemon
+from repeater.web.api_endpoints import APIEndpoints
 
-from .test_main_py_coverage import _base_config, _FakeIdentity
+from .test_main_py_coverage import _FakeIdentity, _base_config
 
 
 def _cli(security=None):
@@ -33,6 +40,84 @@ def test_advert_loc_get_and_set():
         assert _run(cli, "get advert.loc") == f"> {policy}"
     assert _run(cli, "set advert.loc somewhere") == "Error, invalid policy"
     assert cfg["repeater"]["advert_loc_policy"] == "prefs"
+
+
+def test_advert_loc_room_and_repeater_settings_are_independent():
+    repeater_cli, cfg = _cli()
+    room = {"name": "alpha"}
+    other_room = {"name": "beta", "settings": {"advert_loc_policy": "share"}}
+    cfg["identities"] = {"room_servers": [room, other_room]}
+    mgr = repeater_cli.config_manager
+    room_cli = MeshCLI(
+        "/tmp/cfg.yaml", cfg, mgr, identity_type="room_server", room_config_lookup=lambda: room
+    )
+
+    assert _run(repeater_cli, "set advert.loc prefs") == "OK"
+    mgr.live_update_daemon.reset_mock()
+    mgr.save_to_file.reset_mock()
+    assert _run(room_cli, "get advert.loc") == "> prefs"
+    assert _run(room_cli, "set advert.loc none") == "OK"
+    assert _run(room_cli, "get advert.loc") == "> none"
+    assert room["settings"]["advert_loc_policy"] == "none"
+    assert other_room["settings"]["advert_loc_policy"] == "share"
+    assert cfg["repeater"]["advert_loc_policy"] == "prefs"
+    mgr.save_to_file.assert_called_once_with()
+    mgr.live_update_daemon.assert_not_called()
+
+    assert _run(repeater_cli, "set advert.loc share") == "OK"
+    assert _run(repeater_cli, "get advert.loc") == "> share"
+    assert _run(room_cli, "get advert.loc") == "> none"
+    mgr.live_update_daemon.assert_called_once_with(["repeater"])
+
+
+@pytest.mark.asyncio
+async def test_room_cli_advert_loc_uses_replaced_room_config():
+    repeater_cli, config = _cli()
+    manager = repeater_cli.config_manager
+    original = {
+        "name": "alpha",
+        "settings": {"advert_loc_policy": "prefs", "latitude": 1.5, "longitude": 2.5},
+    }
+    config["identities"] = {"room_servers": [original]}
+    injector = AsyncMock(return_value=True)
+    room = RoomServer(
+        room_hash=ord("R"),
+        room_name="alpha",
+        local_identity=_FakeIdentity(b"R" * 32),
+        sqlite_handler=MagicMock(),
+        packet_injector=injector,
+        acl=MagicMock(),
+        config_path="/tmp/cfg.yaml",
+        config=config,
+        config_manager=manager,
+    )
+
+    replacement = {
+        "name": "alpha",
+        "settings": {**original["settings"], "advert_loc_policy": "share"},
+    }
+    config["identities"]["room_servers"][0] = replacement
+    assert _run(room.cli, "get advert.loc") == "> share"
+    assert _run(room.cli, "set advert.loc none") == "OK"
+    assert replacement["settings"]["advert_loc_policy"] == "none"
+    assert original["settings"]["advert_loc_policy"] == "prefs"
+    manager.save_to_file.assert_called_once_with()
+
+    packet = object()
+    with patch("openhop_core.protocol.PacketBuilder.create_advert", return_value=packet) as create:
+        with patch("asyncio.run_coroutine_threadsafe") as submit:
+            assert _run(room.cli, "advert") == "OK - Advert sent"
+        with patch("asyncio.sleep", new_callable=AsyncMock):
+            await submit.call_args.args[0]
+
+    create.assert_called_once()
+    assert (create.call_args.kwargs["lat"], create.call_args.kwargs["lon"]) == (0.0, 0.0)
+    injector.assert_awaited_once_with(packet, wait_for_ack=False)
+
+    config["identities"]["room_servers"].clear()
+    manager.save_to_file.reset_mock()
+    assert _run(room.cli, "set advert.loc share") == "Error: Failed to save config"
+    manager.save_to_file.assert_not_called()
 
 
 def test_admin_password_must_differ_from_guest_and_ro():
@@ -133,8 +218,6 @@ def test_af_and_dutycycle_do_not_live_apply_a_failed_save():
 
 
 async def _advert_location(policy, gps_fix):
-    from repeater.main import RepeaterDaemon
-
     daemon = RepeaterDaemon(_base_config(), radio=object())
     daemon.dispatcher = SimpleNamespace(
         send_packet=AsyncMock(), packet_filter=SimpleNamespace(track_packet=MagicMock())
@@ -168,3 +251,123 @@ async def _advert_location(policy, gps_fix):
 )
 async def test_advert_location_follows_the_policy(policy, fix, expected):
     assert await _advert_location(policy, fix) == expected
+
+
+@pytest.fixture(
+    params=[
+        ("none", (7.0, 6.0), (0.0, 0.0)),
+        ("prefs", (7.0, 6.0), (1.5, 2.5)),
+        ("share", (7.0, 6.0), (7.0, 6.0)),
+        ("share", None, (0.0, 0.0)),
+        (None, (7.0, 6.0), (1.5, 2.5)),
+    ],
+    ids=["none", "prefs", "share-with-fix", "share-without-fix", "unset"],
+)
+def room_advert_case(request):
+    policy, fix, expected = request.param
+    config = _base_config()
+    config["repeater"].update(send_advert_interval_hours=0, advert_loc_policy="share")
+    settings = {"latitude": 1.5, "longitude": 2.5, "flood_advert_interval_hours": 1}
+    room = {"name": "alpha", "settings": settings}
+    config["identities"] = {"room_servers": [room]}
+    daemon = RepeaterDaemon(config, radio=object())
+    daemon.dispatcher = SimpleNamespace(send_packet=AsyncMock(return_value=True))
+    daemon.gps_service = SimpleNamespace(get_gps_fix=lambda: fix)
+    daemon.identity_manager = IdentityManager(config)
+    identity = _FakeIdentity(b"R" * 32)
+    assert daemon.identity_manager.register_identity("alpha", identity, room, "room_server")
+    return daemon, identity, room, policy, expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("path", ["scheduled", "cli"])
+async def test_room_advert_uses_live_policy(room_advert_case, path):
+    daemon, identity, room, policy, expected = room_advert_case
+    injector = AsyncMock(return_value=True)
+    helper = TextHelper(
+        daemon.identity_manager,
+        packet_injector=injector,
+        acl_dict={ord("R"): MagicMock()},
+        sqlite_handler=MagicMock(),
+        config_path="/tmp/cfg.yaml",
+        config=daemon.config,
+        config_manager=SimpleNamespace(save_to_file=MagicMock(return_value=True)),
+        gps_service=daemon.gps_service,
+    )
+    with patch.object(helper, "_schedule_room_swap"):
+        helper.register_identity("alpha", identity, identity_type="room_server")
+    cli = helper.room_servers[ord("R")].cli
+    if policy is not None:
+        assert _run(cli, f"set advert.loc {policy}") == "OK"
+        assert room["settings"]["advert_loc_policy"] == policy
+    assert _run(cli, "get advert.loc") == f"> {policy or 'prefs'}"
+
+    packet = object()
+    with patch("openhop_core.protocol.PacketBuilder.create_advert", return_value=packet) as create:
+        if path == "scheduled":
+            daemon._periodic_advert_last_sent["room:alpha:flood"] = 0.0
+            await daemon.run_periodic_advert_scheduler_tick()
+            daemon.dispatcher.send_packet.assert_awaited_once_with(packet, wait_for_ack=False)
+        else:
+            with patch("asyncio.run_coroutine_threadsafe") as submit:
+                assert _run(cli, "advert") == "OK - Advert sent"
+            with patch("asyncio.sleep", new_callable=AsyncMock):
+                await submit.call_args.args[0]
+            injector.assert_awaited_once_with(packet, wait_for_ack=False)
+
+    create.assert_called_once()
+    assert (create.call_args.kwargs["lat"], create.call_args.kwargs["lon"]) == expected
+
+
+@pytest.mark.parametrize("path", ["delegated", "fallback"])
+def test_api_room_advert_honours_policy_with_coordinates_in_request(
+    room_advert_case, monkeypatch, path
+):
+    daemon, identity, room, policy, expected = room_advert_case
+    if policy is not None:
+        room["settings"]["advert_loc_policy"] = policy
+    room["settings"]["room_name"] = "Room Alpha"
+    api = APIEndpoints.__new__(APIEndpoints)
+    api.config = daemon.config
+    if path == "delegated":
+        delegate = AsyncMock(wraps=daemon._send_room_server_advert)
+        monkeypatch.setattr(daemon, "_send_room_server_advert", delegate)
+        api.daemon_instance = daemon
+    else:
+        api.daemon_instance = SimpleNamespace(
+            dispatcher=daemon.dispatcher,
+            identity_manager=daemon.identity_manager,
+            gps_service=daemon.gps_service,
+            repeater_handler=None,
+        )
+    api.event_loop = object()
+    monkeypatch.setattr(cherrypy, "response", SimpleNamespace(headers={}))
+    monkeypatch.setattr(
+        cherrypy,
+        "request",
+        SimpleNamespace(method="POST", json={"name": "alpha", "latitude": 11, "longitude": 22}),
+    )
+
+    def submit(coro, loop):
+        assert loop is api.event_loop
+        return SimpleNamespace(result=lambda timeout: asyncio.run(coro))
+
+    packet = object()
+    with (
+        patch("asyncio.run_coroutine_threadsafe", side_effect=submit),
+        patch("openhop_core.protocol.PacketBuilder.create_advert", return_value=packet) as create,
+    ):
+        result = api.send_room_server_advert()
+
+    assert result["success"] is True
+    assert result["data"]["node_name"] == "Room Alpha"
+    assert (result["data"]["latitude"], result["data"]["longitude"]) == expected
+    create.assert_called_once()
+    assert create.call_args.kwargs["name"] == "Room Alpha"
+    assert (create.call_args.kwargs["lat"], create.call_args.kwargs["lon"]) == expected
+    daemon.dispatcher.send_packet.assert_awaited_once_with(packet, wait_for_ack=False)
+    if path == "delegated":
+        delegate.assert_awaited_once_with(
+            room_name="alpha", identity=identity, identity_config=room, advert_kind="manual"
+        )
+        assert delegate.await_args.kwargs["identity_config"] is room

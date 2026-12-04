@@ -60,7 +60,7 @@ from repeater.region_map_builder import (
 )
 from repeater.telemetry_subscriptions import TelemetryPusher
 from repeater.sensors import SensorManager
-from repeater.utils_packet import create_scoped_advert_packet
+from repeater.utils_packet import create_scoped_advert_packet, resolve_advert_location
 from repeater.web.http_server import HTTPStatsServer, _log_buffer
 
 logger = logging.getLogger("RepeaterDaemon")
@@ -704,6 +704,7 @@ class RepeaterDaemon:
                     else None
                 ),  # For room server database
                 send_advert_callback=self.send_advert,  # For CLI advert command
+                gps_service=self.gps_service,
             )
             self.text_helper._loop = asyncio.get_running_loop()
 
@@ -1785,8 +1786,12 @@ class RepeaterDaemon:
                 identity_config.get("settings", {}) if isinstance(identity_config, dict) else {}
             )
             node_name = settings.get("node_name", settings.get("room_name", room_name))
-            latitude = settings.get("latitude", 0.0)
-            longitude = settings.get("longitude", 0.0)
+            latitude, longitude, _ = resolve_advert_location(
+                settings.get("advert_loc_policy"),
+                settings.get("latitude", 0.0),
+                settings.get("longitude", 0.0),
+                self.gps_service,
+            )
             flags = ADVERT_FLAG_IS_ROOM_SERVER | ADVERT_FLAG_HAS_NAME
 
             mesh_config = self.config.get("mesh", {})
@@ -1972,30 +1977,15 @@ class RepeaterDaemon:
                 ADVERT_FLAG_IS_REPEATER,
             )
 
-            # Get node name and location from config
             repeater_config = self.config.get("repeater", {})
             node_name = repeater_config.get("node_name", "Repeater")
-            latitude = repeater_config.get("latitude", 0.0)
-            longitude = repeater_config.get("longitude", 0.0)
-            location_source = "config"
-
-            # MeshCore 1.19 advert.loc: none sends no location, prefs the
-            # configured one, share the GPS fix. Unset keeps the earlier
-            # behaviour: the GPS fix when there is one, else the configured one.
-            policy = str(repeater_config.get("advert_loc_policy") or "").lower()
-            if policy == "none":
-                latitude, longitude, location_source = 0.0, 0.0, "none"
-            elif policy == "share":
-                # The live fix; with none, no location (firmware's sensor
-                # position is zero until GPS has one).
-                fix = self.gps_service.get_gps_fix() if self.gps_service else None
-                latitude, longitude = fix if fix else (0.0, 0.0)
-                location_source = "gps" if fix else "none"
-            elif policy != "prefs" and self.gps_service:
-                location = self.gps_service.get_repeater_location()
-                latitude = location.get("latitude", latitude)
-                longitude = location.get("longitude", longitude)
-                location_source = str(location.get("source", location_source))
+            latitude, longitude, location_source = resolve_advert_location(
+                repeater_config.get("advert_loc_policy"),
+                repeater_config.get("latitude", 0.0),
+                repeater_config.get("longitude", 0.0),
+                self.gps_service,
+                use_gps_when_unset=True,
+            )
 
             flags = ADVERT_FLAG_IS_REPEATER | ADVERT_FLAG_HAS_NAME
 
