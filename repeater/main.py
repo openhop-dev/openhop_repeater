@@ -53,7 +53,12 @@ from repeater.identity_manager import (
 from repeater.logging_utils import normalize_log_level
 from repeater.neighbors_publisher import NeighborsPublisher
 from repeater.packet_router import PacketRouter
-from repeater.region_map_builder import build_region_map, resolve_default_scope_key
+from repeater.region_map_builder import (
+    build_region_map,
+    resolve_default_region,
+    resolve_default_scope_key,
+)
+from repeater.telemetry_subscriptions import TelemetryPusher
 from repeater.sensors import SensorManager
 from repeater.utils_packet import create_scoped_advert_packet
 from repeater.web.http_server import HTTPStatsServer, _log_buffer
@@ -116,6 +121,7 @@ class RepeaterDaemon:
         self.discovery_helper = None
         self.neighbor_scope_helper = None
         self.neighbors_publisher = None
+        self.telemetry_pusher = None
         self.login_helper = None
         self.text_helper = None
         self.path_helper = None
@@ -759,6 +765,18 @@ class RepeaterDaemon:
                 )
             self.text_helper.clear_stats_fn = self.protocol_request_helper.clear_stats
             self.text_helper.error_event_fn = self.protocol_request_helper.note_error_event
+            self.protocol_request_helper.default_region_fn = lambda: resolve_default_region(
+                self.config, self._region_map
+            )
+            # MeshCore 1.19 telemetry subscriptions: one read a minute, pushed
+            # to every subscriber whose values moved.
+            self.telemetry_pusher = TelemetryPusher(
+                targets_fn=self.protocol_request_helper.subscription_targets,
+                telemetry_fn=self.protocol_request_helper.build_telemetry,
+                region_map_fn=lambda: self._region_map,
+                injector=self.router.inject_packet,
+            )
+            self.telemetry_pusher.start()
             logger.info("Protocol request handler initialized")
 
             # Load companion identities (CompanionBridge + frame server per companion)
@@ -2138,6 +2156,10 @@ class RepeaterDaemon:
             for companion_hash, bridge in self.companion_bridges.items():
                 if hasattr(bridge, "stop"):
                     await self._shutdown_step(f"bridge 0x{companion_hash:02X}", bridge.stop())
+
+        telemetry_pusher = getattr(self, "telemetry_pusher", None)
+        if telemetry_pusher is not None:
+            await self._shutdown_step("telemetry pusher", telemetry_pusher.stop())
 
         # Stop router
         if self.router:

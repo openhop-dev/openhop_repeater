@@ -17,6 +17,8 @@ from openhop_core.node.handlers.protocol_request import (
     REQ_TYPE_GET_STATUS,
     REQ_TYPE_GET_TELEMETRY_DATA,
     REQ_TYPE_KEEP_ALIVE,
+    REQ_TYPE_SUBSCRIBE,
+    REQ_TYPE_UNSUBSCRIBE,
     SERVER_RESPONSE_DELAY_MS,
     ProtocolRequestHandler,
 )
@@ -30,6 +32,8 @@ from openhop_core.protocol.cayenne_lpp import (
     encode_voltage,
 )
 from openhop_core.protocol.constants import TELEM_PERM_ENVIRONMENT
+
+from repeater import telemetry_subscriptions
 
 logger = logging.getLogger("ProtocolRequestHelper")
 
@@ -90,6 +94,9 @@ class ProtocolRequestHelper:
         # fn(hash_byte) -> RoomServer or None, for a room's post counters,
         # KEEP_ALIVE and push-failure reset.
         self.room_server_lookup = room_server_lookup
+        # fn() -> the RegionEntry mesh.default_region names, or None: the
+        # scope a telemetry subscription takes when its request had none.
+        self.default_region_fn = None
 
         # Dictionary of core handlers keyed by dest_hash
         self.handlers = {}
@@ -160,6 +167,9 @@ class ProtocolRequestHelper:
                 REQ_TYPE_GET_ACCESS_LIST: self._make_handle_get_access_list(identity_acl),
                 REQ_TYPE_GET_NEIGHBOURS: self._handle_get_neighbours,
                 REQ_TYPE_GET_OWNER_INFO: self._handle_get_owner_info,
+                # MeshCore 1.19: telemetry pushes, on repeaters only.
+                REQ_TYPE_SUBSCRIBE: self._handle_subscribe,
+                REQ_TYPE_UNSUBSCRIBE: self._handle_unsubscribe,
             }
 
         # Create core handler
@@ -460,6 +470,23 @@ class ProtocolRequestHelper:
         room_server.handle_keep_alive(client, timestamp, req_data)
         return None
 
+    def _handle_subscribe(self, client, timestamp: int, req_data: bytes, packet=None):
+        return telemetry_subscriptions.handle_subscribe(
+            client, req_data, packet, default_region_fn=self.default_region_fn
+        )
+
+    def _handle_unsubscribe(self, client, timestamp: int, req_data: bytes):
+        return telemetry_subscriptions.handle_unsubscribe(client, req_data)
+
+    def subscription_targets(self):
+        """``(identity, acl)`` of each identity that takes telemetry subscriptions."""
+        for hash_byte, entry in list(self.handlers.items()):
+            if entry.get("type") != "repeater":
+                continue
+            acl = self.acl_dict.get(hash_byte)
+            if acl is not None:
+                yield entry["identity"], acl
+
     def _handle_get_telemetry(self, client, timestamp: int, req_data: bytes):
         """Return CayenneLPP telemetry: base voltage + configured sensors.
 
@@ -479,7 +506,14 @@ class ProtocolRequestHelper:
         # Guests get base telemetry only (firmware: PERM_ACL_GUEST -> perm_mask 0).
         if hasattr(client, "is_guest") and client.is_guest():
             perm_mask = 0x00
+        return self.build_telemetry(perm_mask)
 
+    def build_telemetry(self, perm_mask: int = 0xFF) -> bytes:
+        """CayenneLPP telemetry for ``perm_mask``: base voltage, then sensors if allowed.
+
+        The subscription push reads it with every permission, as firmware's
+        ``querySensors(0xFF, ...)``.
+        """
         readings = self._get_sensor_readings()
 
         # Base voltage entry: configured UPS/battery voltage when available,

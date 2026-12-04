@@ -182,6 +182,13 @@ class ClientInfo:
         # Logged in with a shared (guest or read-only) password: a transient
         # session, never stored, first to be evicted (MeshCore 1.19).
         self.shared_login = False
+        # Telemetry subscription (MeshCore 1.19 ClientInfo::extra.sensor). The
+        # baseline starts at zero with the slot and outlives a subscription.
+        self.telem_push_tag = b"\x00" * 4
+        self.telem_expiry = 0
+        self.telem_scope_region_id = 0
+        self.telem_min_deltas = b""
+        self.telem_prev = bytearray(14)
 
     def is_admin(self) -> bool:
         return is_admin_permissions(self.permissions)

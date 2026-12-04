@@ -162,6 +162,24 @@ def resolve_default_scope_key(config, region_map: RegionMap) -> Optional[bytes]:
     auto-creating the region. The key itself always comes from the matched entry,
     so it derives from the name the table actually holds.
     """
+    region = resolve_default_region(config, region_map)
+    if region is None:
+        return None
+    key = region_map.first_key_for(region)
+    if key is None:
+        logger.warning(
+            "mesh.default_region '%s' resolves to no usable transport key; "
+            "replies with an unknowable request scope will flood un-scoped",
+            region.name,
+        )
+    return key
+
+
+def resolve_default_region(config, region_map: RegionMap):
+    """The served region ``mesh.default_region`` names, or ``None``: firmware's
+    ``region_map.getDefaultRegion()``. See ``resolve_default_scope_key``."""
+    if region_map is None:
+        return None
     mesh_cfg = config.get("mesh", {}) if isinstance(config, dict) else {}
     if not isinstance(mesh_cfg, dict):
         return None
@@ -179,14 +197,7 @@ def resolve_default_scope_key(config, region_map: RegionMap) -> Optional[bytes]:
         if display.startswith("#"):
             display = display[1:]
         if display.lower() == needle:
-            key = region_map.first_key_for(region)
-            if key is None:
-                logger.warning(
-                    "mesh.default_region '%s' resolves to no usable transport key; "
-                    "replies with an unknowable request scope will flood un-scoped",
-                    name,
-                )
-            return key
+            return region
 
     logger.warning(
         "mesh.default_region '%s' is not a served region; replies with an "
