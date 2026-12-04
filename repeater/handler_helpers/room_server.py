@@ -65,6 +65,11 @@ def _truncate_utf8(text: str, max_bytes: int) -> str:
     return encoded[:max_bytes].decode("utf-8", errors="ignore")
 
 
+def _log_keep_alive_failure(task) -> None:
+    if not task.cancelled() and task.exception() is not None:
+        logger.warning("KEEP_ALIVE ACK send failed: %s", task.exception())
+
+
 class GlobalRateLimiter:
     def __init__(self, min_gap_seconds: float = 0.1):
         self.min_gap = min_gap_seconds  # Minimum gap between consecutive messages
@@ -216,6 +221,11 @@ class RoomServer:
         self.next_client_idx = 0
         self.next_push_time = 0
 
+        # Status counters (firmware _num_posted / _num_post_pushes): uint16 on
+        # the wire, kept across `clear stats` as firmware keeps them.
+        self.num_posted = 0
+        self.num_post_pushes = 0
+
         # Cleanup tracking
         self.last_cleanup_time = time.time()
         self.cleanup_interval = 600  # Cleanup every 10 minutes
@@ -343,6 +353,7 @@ class RoomServer:
 
                 # Trigger push notification
                 self.next_push_time = time.time() + (PUSH_NOTIFY_DELAY_MS / 1000.0)
+                self.num_posted += 1
 
                 return True
             else:
@@ -494,6 +505,7 @@ class RoomServer:
                 # be told the crypto ACK CRC we computed above — its default
                 # (packet.get_crc()) is a packet-hash CRC no client ever sends.
                 # This blocks for the entire transmission duration (0.5-9 seconds)
+                self.num_post_pushes += 1
                 success = await self.packet_injector(
                     packet,
                     wait_for_ack=True,
@@ -527,6 +539,103 @@ class RoomServer:
         except Exception as e:
             logger.error(f"Error pushing post to client: {e}", exc_info=True)
             return False
+
+    def reset_push_failures(self, client_pubkey: bytes) -> None:
+        """An accepted request from the client lets pushes resume (firmware
+        onPeerDataRecv REQ: ``push_failures = 0``)."""
+        try:
+            self.db.upsert_client_sync(
+                room_hash=f"0x{self.room_hash:02X}",
+                client_pubkey=client_pubkey.hex(),
+                push_failures=0,
+                last_activity=time.time(),
+            )
+        except Exception as e:
+            logger.error(f"Error resetting push failures: {e}")
+
+    def _stored_post_timestamp(self, wire_timestamp: int) -> float:
+        """The stored post time a client means by a whole-second timestamp.
+
+        Posts are stored with a fractional time but pushed as its whole
+        seconds, so a client's "last post received" must map back to the
+        latest stored post in that second, or the post would be pushed again.
+        """
+        try:
+            posts = self.db.get_room_messages(
+                room_hash=f"0x{self.room_hash:02X}", limit=MAX_UNSYNCED_POSTS
+            )
+        except Exception:
+            posts = []
+        same_second = [
+            float(p["post_timestamp"])
+            for p in posts or []
+            if int(float(p.get("post_timestamp", 0))) == wire_timestamp
+        ]
+        return max(same_second) if same_second else float(wire_timestamp)
+
+    def handle_keep_alive(self, client_info, timestamp: int, req_data: bytes) -> None:
+        """Direct KEEP_ALIVE from a logged-in client (simple_room_server).
+
+        Body: optional LE32 timestamp of the last post the client received. A
+        non-zero value forces ``sync_since``; any pending ACK is dropped. With a
+        known path, answer with an ACK of sha256(timestamp, type, since,
+        client key) plus the client's unsynced count, sent direct.
+        """
+        from openhop_core.node.handlers.protocol_request import REQ_TYPE_KEEP_ALIVE
+
+        client_pubkey = client_info.id.get_public_key()
+        since_bytes = bytes(req_data[:4]) if len(req_data) >= 4 else bytes(4)
+        force_since = int.from_bytes(since_bytes, "little")
+        updates = {"pending_ack_crc": 0}
+        if force_since > 0:
+            updates["sync_since"] = self._stored_post_timestamp(force_since)
+        try:
+            self.db.upsert_client_sync(
+                room_hash=f"0x{self.room_hash:02X}",
+                client_pubkey=client_pubkey.hex(),
+                **updates,
+            )
+        except Exception as e:
+            logger.error(f"Error applying KEEP_ALIVE: {e}")
+
+        out_path_len = getattr(client_info, "out_path_len", -1)
+        if out_path_len is None or out_path_len < 0:
+            return  # firmware answers a KEEP_ALIVE only along a known path
+
+        hashed = (
+            int(timestamp & 0xFFFFFFFF).to_bytes(4, "little")
+            + bytes([REQ_TYPE_KEEP_ALIVE])
+            + since_bytes
+        )
+        ack_hash = CryptoUtils.sha256(hashed + client_pubkey)[:4]
+        unsynced = min(self.get_unsynced_count(client_pubkey), 0xFF)
+        out_path = bytes(getattr(client_info, "out_path", b"") or b"")
+        if PathUtils.is_valid_path_len(out_path_len):
+            path = out_path[: PathUtils.get_path_byte_len(out_path_len)]
+            encoded = out_path_len
+        else:
+            path = out_path[: min(len(out_path), 63)]
+            encoded = len(path)
+        packet = PacketBuilder.create_ack_from_bytes(
+            ack_hash + bytes([unsynced]), path=path or None, path_len_encoded=encoded
+        )
+        if not path:
+            packet.path_len = encoded
+
+        async def _send():
+            from openhop_core.node.handlers.protocol_request import (
+                SERVER_RESPONSE_DELAY_MS,
+            )
+
+            await asyncio.sleep(SERVER_RESPONSE_DELAY_MS / 1000.0)
+            await self.packet_injector(packet, wait_for_ack=False)
+
+        try:
+            task = asyncio.get_running_loop().create_task(_send())
+        except RuntimeError:
+            logger.debug("KEEP_ALIVE ACK not sent: no running loop")
+            return
+        task.add_done_callback(_log_keep_alive_failure)
 
     async def _handle_ack_received(self, client_pubkey: bytes, post_timestamp: float):
 

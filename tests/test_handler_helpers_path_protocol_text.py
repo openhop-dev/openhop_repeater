@@ -1563,7 +1563,9 @@ async def test_telemetry_req_end_to_end_produces_response_and_advances_watermark
 
     assert genuine.is_marked_do_not_retransmit()
     injector.assert_awaited()  # a RESPONSE frame was transmitted
-    assert client.last_timestamp == ts  # replay watermark advanced
+    # MeshCore 1.19: the REQ watermark advanced; the login/text one did not.
+    assert client.last_req_timestamp == ts
+    assert client.last_timestamp == 0
 
 
 def test_acl_contact_proxy_exposes_live_out_path():

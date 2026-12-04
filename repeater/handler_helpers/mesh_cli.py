@@ -36,6 +36,8 @@ class MeshCLI:
         self.storage_handler = storage_handler
         # This identity's ACL, for setperm and get acl.
         self.acl = acl
+        # fn() -> bool restarting this identity's status counters; set by TextHelper.
+        self.clear_stats_callback: Optional[Callable] = None
 
         # Store event loop reference for thread-safe scheduling
         import asyncio
@@ -523,9 +525,16 @@ class MeshCLI:
             return "Error: Failed to save password"
 
     def _cmd_clear_stats(self) -> str:
-        """Clear statistics."""
-        # TODO: Implement stats clearing
-        return "Error: Not yet implemented"
+        """Restart the status counters and error flags (firmware CommonCLI)."""
+        callback = self.clear_stats_callback
+        if callback is None:
+            return "Error: stats unavailable"
+        try:
+            callback()
+        except Exception as e:
+            logger.error(f"Failed to clear stats: {e}")
+            return "Error: Failed to clear stats"
+        return "(OK - stats reset)"
 
     def _cmd_version(self) -> str:
         """Report the installed openHop repeater and core versions.

@@ -7,6 +7,7 @@ Also handles CLI commands for admin users on the repeater identity.
 """
 
 import asyncio
+import functools
 import inspect
 import logging
 import time
@@ -172,6 +173,10 @@ class TextHelper:
         # Track repeater identity for CLI commands
         self.repeater_hash = None
 
+        # fn(hash_byte) restarting an identity's status counters (`clear stats`);
+        # set once the protocol request helper exists.
+        self.clear_stats_fn = None
+
         # Store config for later use
         self.config_path = config_path
         self.config = config
@@ -199,6 +204,12 @@ class TextHelper:
                 logger.error(f"Background text task failed: {e}", exc_info=True)
 
         task.add_done_callback(_on_done)
+
+    def _clear_stats(self, hash_byte: int) -> bool:
+        fn = self.clear_stats_fn
+        if fn is None:
+            raise RuntimeError("status counters are not available yet")
+        return bool(fn(hash_byte))
 
     def register_identity(
         self,
@@ -267,6 +278,7 @@ class TextHelper:
                     storage_handler=self.sqlite_handler,
                     acl=identity_acl,
                 )
+                self.cli.clear_stats_callback = functools.partial(self._clear_stats, hash_byte)
                 logger.info(
                     "Initialized CLI handler for repeater commands with identity and storage"
                 )
@@ -308,6 +320,10 @@ class TextHelper:
                 )
 
                 self.room_servers[hash_byte] = room_server
+                if room_server.cli is not None:
+                    room_server.cli.clear_stats_callback = functools.partial(
+                        self._clear_stats, hash_byte
+                    )
 
                 logger.info(
                     f"Registered room server '{name}': hash=0x{hash_byte:02X}, "
@@ -580,7 +596,10 @@ class TextHelper:
                     # Older core: no type to dispatch on, keep the text test.
                     room_is_command = self._is_cli_command(message_text)
                 else:
-                    room_is_command = txt_type in (TXT_TYPE_CLI_DATA, TXT_TYPE_CLI_COMMAND)
+                    room_is_command = txt_type in (
+                        TXT_TYPE_CLI_DATA,
+                        TXT_TYPE_CLI_COMMAND,
+                    )
 
                 if room_is_command:
                     # Handle CLI command - do NOT store as post
@@ -636,7 +655,8 @@ class TextHelper:
 
                         except Exception as e:
                             logger.error(
-                                f"Error processing room server CLI command: {e}", exc_info=True
+                                f"Error processing room server CLI command: {e}",
+                                exc_info=True,
                             )
 
                     # CLI command handled, don't store as post

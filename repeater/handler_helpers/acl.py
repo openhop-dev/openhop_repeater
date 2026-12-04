@@ -171,6 +171,9 @@ class ClientInfo:
         self.permissions = permissions
         self.shared_secret = b""
         self.last_timestamp = 0
+        # REQ replay watermark, apart from the login/text one (MeshCore 1.19
+        # ClientInfo::last_req_timestamp): zero for a new or reloaded entry.
+        self.last_req_timestamp = 0
         self.last_activity = 0
         self.last_login_success = 0
         self.out_path_len = -1

@@ -156,6 +156,10 @@ class FanoutTxResult:
 
 
 class RepeaterHandler(BaseHandler):
+    # Packets scheduled but not yet sent (firmware getOutboundTotal()); a class
+    # default so a handler built without __init__ still counts from zero.
+    pending_tx_count = 0
+
     @staticmethod
     def payload_type() -> int:
 
@@ -249,6 +253,7 @@ class RepeaterHandler(BaseHandler):
         self.sent_direct_count = 0
         self.flood_dup_count = 0
         self.direct_dup_count = 0
+        self.pending_tx_count = 0
 
         # Storage collector for persistent packet logging
         try:
@@ -300,7 +305,10 @@ class RepeaterHandler(BaseHandler):
         self._start_background_tasks()
 
     async def __call__(
-        self, packet: Packet, metadata: Optional[dict] = None, local_transmission: bool = False
+        self,
+        packet: Packet,
+        metadata: Optional[dict] = None,
+        local_transmission: bool = False,
     ) -> bool:
 
         if metadata is None:
@@ -335,16 +343,16 @@ class RepeaterHandler(BaseHandler):
 
         policy_context = {
             "route_type": route_type,
-            "payload_type": packet.get_payload_type()
-            if hasattr(packet, "get_payload_type")
-            else None,
+            "payload_type": (
+                packet.get_payload_type() if hasattr(packet, "get_payload_type") else None
+            ),
             "payload_length": len(packet.payload or b""),
-            "path_hash_size": packet.get_path_hash_size()
-            if hasattr(packet, "get_path_hash_size")
-            else None,
-            "hop_count": packet.get_path_hash_count()
-            if hasattr(packet, "get_path_hash_count")
-            else None,
+            "path_hash_size": (
+                packet.get_path_hash_size() if hasattr(packet, "get_path_hash_size") else None
+            ),
+            "hop_count": (
+                packet.get_path_hash_count() if hasattr(packet, "get_path_hash_count") else None
+            ),
             "rssi": metadata.get("rssi", 0),
             "snr": metadata.get("snr", 0.0),
             "rx_radio_id": metadata.get("rx_radio_id")
@@ -1086,7 +1094,7 @@ class RepeaterHandler(BaseHandler):
             "path_hash_size": path_hash_size,
             "upstream_hash": upstream_hash,
             "upstream_hash_size": upstream_hash_size,
-            "raw_packet": packet.write_to().hex() if hasattr(packet, "write_to") else None,
+            "raw_packet": (packet.write_to().hex() if hasattr(packet, "write_to") else None),
             "lbt_attempts": lbt_attempts,
             "lbt_backoff_delays_ms": lbt_backoff_delays_ms,
             "lbt_channel_busy": lbt_channel_busy,
@@ -1121,7 +1129,8 @@ class RepeaterHandler(BaseHandler):
         if route_type == ROUTE_TYPE_FLOOD:
             # Check if unscoped flood policy blocked it
             unscoped_flood_allow = self.config.get("mesh", {}).get(
-                "unscoped_flood_allow", self.config.get("mesh", {}).get("global_flood_allow", True)
+                "unscoped_flood_allow",
+                self.config.get("mesh", {}).get("global_flood_allow", True),
             )
             if not unscoped_flood_allow:
                 return DropReason.UNSCOPED_FLOOD_DISABLED
@@ -1295,7 +1304,10 @@ class RepeaterHandler(BaseHandler):
                         if flood_policy == "allow":
                             return True, ""
                         else:
-                            return False, f"Transport key '{key_name}' flood policy denied"
+                            return (
+                                False,
+                                f"Transport key '{key_name}' flood policy denied",
+                            )
 
                 except Exception as e:
                     logger.warning(f"Error checking transport key '{key_name}': {e}")
@@ -1334,7 +1346,8 @@ class RepeaterHandler(BaseHandler):
 
         # Check unscoped flood policy
         unscoped_flood_allow = self.config.get("mesh", {}).get(
-            "unscoped_flood_allow", self.config.get("mesh", {}).get("global_flood_allow", True)
+            "unscoped_flood_allow",
+            self.config.get("mesh", {}).get("global_flood_allow", True),
         )
         route_type = packet.header & PH_ROUTE_MASK
         if route_type == ROUTE_TYPE_FLOOD:
@@ -1955,7 +1968,14 @@ class RepeaterHandler(BaseHandler):
                             raise
             return False
 
-        return asyncio.create_task(delayed_send())
+        task = asyncio.create_task(delayed_send())
+        # A done callback runs even for a task cancelled before it started.
+        self.pending_tx_count += 1
+        task.add_done_callback(self._tx_task_done)
+        return task
+
+    def _tx_task_done(self, _task) -> None:
+        self.pending_tx_count = max(0, self.pending_tx_count - 1)
 
     async def schedule_retransmit_fanout(
         self,
@@ -2682,7 +2702,10 @@ class RepeaterHandler(BaseHandler):
                                 days=retention_days,
                                 companion_events_days=companion_events_days,
                             )
-                            logger.info("Cleaned up SQLite data older than %d days", retention_days)
+                            logger.info(
+                                "Cleaned up SQLite data older than %d days",
+                                retention_days,
+                            )
                         except Exception as e:
                             logger.warning(f"SQLite cleanup failed: {e}")
                     self.last_db_cleanup = current_time
@@ -2724,7 +2747,10 @@ class RepeaterHandler(BaseHandler):
                     None, self._read_noise_floor_for, radio_id, radio
                 )
                 if noise_floor is None:
-                    logger.debug("Unable to read noise floor from radio %s", radio_id or "default")
+                    logger.debug(
+                        "Unable to read noise floor from radio %s",
+                        radio_id or "default",
+                    )
                     continue
                 if is_default:
                     self._cached_noise_floor = noise_floor
