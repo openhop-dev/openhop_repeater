@@ -1126,14 +1126,8 @@ class RepeaterHandler(BaseHandler):
 
         route_type = packet.header & PH_ROUTE_MASK
 
-        if route_type == ROUTE_TYPE_FLOOD:
-            # Check if unscoped flood policy blocked it
-            unscoped_flood_allow = self.config.get("mesh", {}).get(
-                "unscoped_flood_allow",
-                self.config.get("mesh", {}).get("global_flood_allow", True),
-            )
-            if not unscoped_flood_allow:
-                return DropReason.UNSCOPED_FLOOD_DISABLED
+        if self._is_unscoped_flood(packet) and not self._unscoped_flood_allowed():
+            return DropReason.UNSCOPED_FLOOD_DISABLED
 
         if route_type == ROUTE_TYPE_DIRECT:
             hash_size = packet.get_path_hash_size()
@@ -1233,6 +1227,21 @@ class RepeaterHandler(BaseHandler):
             if bytes(path[i * hash_size : (i + 1) * hash_size]) == local_hash
         )
         return local_count >= max_counter
+
+    def _unscoped_flood_allowed(self) -> bool:
+        mesh = self.config.get("mesh", {})
+        return bool(mesh.get("unscoped_flood_allow", mesh.get("global_flood_allow", True)))
+
+    @staticmethod
+    def _is_unscoped_flood(packet: Packet) -> bool:
+        """A plain FLOOD, or a TRANSPORT_FLOOD scoped to the wildcard (code 0)."""
+        route_type = packet.header & PH_ROUTE_MASK
+        if route_type == ROUTE_TYPE_FLOOD:
+            return True
+        if route_type == ROUTE_TYPE_TRANSPORT_FLOOD:
+            codes = getattr(packet, "transport_codes", None) or (None,)
+            return codes[0] == 0
+        return False
 
     def _check_transport_codes(self, packet: Packet) -> Tuple[bool, str]:
 
@@ -1344,19 +1353,18 @@ class RepeaterHandler(BaseHandler):
                 packet.drop_reason = DropReason.MARKED_DO_NOT_RETRANSMIT
             return None
 
-        # Check unscoped flood policy
-        unscoped_flood_allow = self.config.get("mesh", {}).get(
-            "unscoped_flood_allow",
-            self.config.get("mesh", {}).get("global_flood_allow", True),
-        )
+        # Check unscoped flood policy. MeshCore 1.19 treats a TRANSPORT_FLOOD
+        # whose first code is zero as the wildcard scope: unscoped, governed by
+        # the same policy as a plain flood, and relayed with its transport
+        # header intact.
         route_type = packet.header & PH_ROUTE_MASK
-        if route_type == ROUTE_TYPE_FLOOD:
-            if not unscoped_flood_allow:
-                packet.drop_reason = DropReason.UNSCOPED_FLOOD_DISABLED
-                return None
+        unscoped = self._is_unscoped_flood(packet)
+        if unscoped and not self._unscoped_flood_allowed():
+            packet.drop_reason = DropReason.UNSCOPED_FLOOD_DISABLED
+            return None
 
         # Check transport scopes flood policy
-        if route_type == ROUTE_TYPE_TRANSPORT_FLOOD:
+        if route_type == ROUTE_TYPE_TRANSPORT_FLOOD and not unscoped:
             allowed, check_reason = self._check_transport_codes(packet)
             if not allowed:
                 packet.drop_reason = DropReason.TRANSPORT_CODE_NOT_ALLOWED

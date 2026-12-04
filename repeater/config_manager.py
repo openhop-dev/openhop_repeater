@@ -746,8 +746,14 @@ class ConfigManager:
                 # leaving it to the transport_keys hook: setting the default region
                 # over the web API writes the config *after* it creates the region,
                 # so that hook has already run against the previous value.
+                # mesh.unscoped_flood_allow sets the receive map's wildcard
+                # deny-flood flag; rebuilding the map also re-resolves the
+                # default scope.
+                refresh_region_map = getattr(self.daemon, "refresh_region_map", None)
                 refresh_default_scope = getattr(self.daemon, "refresh_default_flood_scope", None)
-                if callable(refresh_default_scope):
+                if callable(refresh_region_map):
+                    refresh_region_map()
+                elif callable(refresh_default_scope):
                     refresh_default_scope()
 
             if "radio_type" in sections:

@@ -11,8 +11,10 @@ Firmware-parity notes:
 
 - The ``*`` wildcard (unscoped flood) is deliberately **not** a region entry. A
   plain FLOOD request replies plain, so ``find_match`` must return ``None`` for
-  it. Wildcard handling lives in ``capture_recv_region`` (route-type based), not
-  here, and ``mesh.unscoped_flood_allow`` never changes the map contents.
+  it. Wildcard handling lives in ``capture_recv_region`` (route-type based).
+  ``mesh.unscoped_flood_allow`` sets only the map's wildcard deny-flood flag
+  (MeshCore 1.19): a denied wildcard leaves a scope-0 or plain flood request's
+  scope unknowable, so its reply takes the default scope.
 - A deny-flood region carries ``REGION_DENY_FLOOD`` so
   ``find_match(mask=REGION_DENY_FLOOD)`` skips it => its request replies plain.
 - The transport key is derived from the region name via ``get_auto_key_for`` —
@@ -59,11 +61,13 @@ def _decode_stored_key(raw) -> Optional[bytes]:
 def build_region_map(config, sqlite_handler) -> RegionMap:
     """Return a :class:`RegionMap` of the named regions this repeater serves.
 
-    ``config`` is currently unused (the ``*`` wildcard is not a map entry) but is
-    kept in the signature so a future config-driven region source stays a
-    drop-in change for every caller.
+    ``config`` supplies ``mesh.unscoped_flood_allow`` (legacy
+    ``global_flood_allow``) for the wildcard's deny-flood flag.
     """
     region_map = RegionMap()
+    mesh = (config or {}).get("mesh", {}) or {}
+    if not mesh.get("unscoped_flood_allow", mesh.get("global_flood_allow", True)):
+        region_map.wildcard.flags |= REGION_DENY_FLOOD
     if sqlite_handler is None:
         return region_map
 

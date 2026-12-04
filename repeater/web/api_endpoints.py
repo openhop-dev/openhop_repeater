@@ -5776,6 +5776,14 @@ class APIEndpoints:
                     logger.error(f"Failed to save unscoped flood policy to file: {e}")
                     return self._error(f"Failed to save configuration to file: {e}")
 
+                # The receive map's wildcard flag follows this policy.
+                refresh_region_map = getattr(self.daemon_instance, "refresh_region_map", None)
+                if callable(refresh_region_map):
+                    try:
+                        refresh_region_map()
+                    except Exception as e:
+                        logger.warning(f"Failed to refresh the region map: {e}")
+
                 return self._success(
                     {"unscoped_flood_allow": unscoped_flood_allow},
                     message=f"Unscoped flood policy updated to {'allow' if unscoped_flood_allow else 'deny'} (live and saved)",
