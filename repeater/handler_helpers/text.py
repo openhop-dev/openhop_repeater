@@ -157,6 +157,13 @@ def _is_guest_client(client) -> bool:
     return (getattr(client, "permissions", 0) & PERM_ACL_ROLE_MASK) == PERM_ACL_GUEST
 
 
+def _redact_password(command: str, text: str = None) -> str:
+    """``text`` (default ``command``) with credentials hidden when ``command``
+    sets or reads a password, so CLI logs never carry one in clear."""
+    shown = command if text is None else text
+    return "<redacted>" if "password" in (command or "").lower() else shown
+
+
 class TextHelper:
     def __init__(
         self,
@@ -639,7 +646,9 @@ class TextHelper:
             # Clean message text - remove null bytes and trailing whitespace
             message_text = message_text.rstrip("\x00").rstrip()
 
-            logger.info(f"[{identity_type}:{identity_name}] Message: {message_text}")
+            logger.info(
+                f"[{identity_type}:{identity_name}] Message: {_redact_password(message_text)}"
+            )
 
             # Handle room server messages
             if identity_type == "room_server" and dest_hash in self.room_servers:
@@ -816,7 +825,9 @@ class TextHelper:
                     )
 
                     logger.info(
-                        f"CLI command from 0x{src_hash:02X}: {message_text[:50]} -> {reply[:100]}"
+                        f"CLI command from 0x{src_hash:02X}: "
+                        f"{_redact_password(message_text)[:50]} -> "
+                        f"{_redact_password(message_text, reply)[:100]}"
                     )
 
                     # Send reply back to sender

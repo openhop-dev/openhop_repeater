@@ -330,7 +330,7 @@ class TelemetryPusher:
         out = []
         for identity, acl in self._targets_fn() or ():
             for client in acl.get_all_clients():
-                out.append((identity, client))
+                out.append((identity, client, acl))
         return out
 
     async def tick(self) -> int:
@@ -342,7 +342,10 @@ class TelemetryPusher:
         region_map = self._region_map_fn()
         now = int(self._clock())
         sent = 0
-        for identity, client in subscribers:
+        for identity, client, acl in subscribers:
+            # An earlier send was awaited: skip an entry removed meanwhile.
+            if acl.get_client(client.id.get_public_key()) is not client:
+                continue
             if (
                 not client.permissions
                 or not client.telem_scope_region_id
