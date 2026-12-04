@@ -12,6 +12,8 @@ from .test_main_py_coverage import _base_config, _FakeIdentity
 
 def _cli(security=None):
     cfg = {
+        # A stale key from older configs: the commands must neither read nor
+        # write it, and must leave it alone.
         "repeater": {"security": dict(security or {}), "airtime_factor": 1.0},
         "mesh": {},
     }
@@ -76,23 +78,58 @@ def test_af_out_of_range(value):
         "Error: Missing value",
     )
     assert cfg["repeater"]["airtime_factor"] == 1.0
+    assert "duty_cycle" not in cfg
 
 
-@pytest.mark.parametrize("value, stored", [("0", 0.0), ("9", 9.0), ("2.5x", 2.5), (" .5", 0.5)])
-def test_af_in_range(value, stored):
+@pytest.mark.parametrize(
+    "value, max_airtime",
+    [("0", 60000), ("1", 30000), ("9", 6000), ("2.5x", 17143), (" .5", 40000)],
+)
+def test_af_in_range(value, max_airtime):
     cli, cfg = _cli()
     assert _run(cli, f"set af {value}") == "OK"
-    assert cfg["repeater"]["airtime_factor"] == stored
+    assert cfg["duty_cycle"]["max_airtime_per_minute"] == max_airtime
+    assert cfg["repeater"]["airtime_factor"] == 1.0
+    cli.config_manager.live_update_daemon.assert_called_once_with(["duty_cycle"])
 
 
 def test_dutycycle_get_and_set():
     cli, cfg = _cli()
-    assert _run(cli, "get dutycycle") == "> 50.0%"
+    assert _run(cli, "get dutycycle") == "> 6.0%"
+    assert _run(cli, "set dutycycle 10") == "OK - 10.0%"
+    assert cfg["duty_cycle"]["max_airtime_per_minute"] == 6000
+    cli.config_manager.live_update_daemon.assert_called_once_with(["duty_cycle"])
+    assert _run(cli, "get dutycycle") == "> 10.0%"
     assert _run(cli, "set dutycycle 25") == "OK - 25.0%"
-    assert cfg["repeater"]["airtime_factor"] == pytest.approx(3.0)
+    assert cfg["duty_cycle"]["max_airtime_per_minute"] == 15000
     assert _run(cli, "set dutycycle 30") == "OK - 30.0%"
     for bad in ("0", "101", "abc"):
         assert _run(cli, f"set dutycycle {bad}") == "ERROR: dutycycle must be 1-100"
+
+
+def test_af_getters_use_the_default_budget():
+    cli, _ = _cli()
+    assert _run(cli, "get af") == "> 15.67"
+    assert _run(cli, "get dutycycle") == "> 6.0%"
+
+
+@pytest.mark.parametrize("duty_cycle", [None, "6000", 0, -1, False, float("nan")])
+def test_af_getters_fall_back_on_an_invalid_budget(duty_cycle):
+    cli, cfg = _cli()
+    cfg["duty_cycle"] = (
+        duty_cycle if duty_cycle is None else {"max_airtime_per_minute": duty_cycle}
+    )
+    assert _run(cli, "get af") == "> 15.67"
+    assert _run(cli, "get dutycycle") == "> 6.0%"
+
+
+def test_af_and_dutycycle_do_not_live_apply_a_failed_save():
+    cli, cfg = _cli()
+    cli.config_manager.save_to_file.return_value = False
+    assert _run(cli, "set af 1") == "Error: Failed to save config"
+    assert _run(cli, "set dutycycle 10") == "Error: Failed to save config"
+    cli.config_manager.live_update_daemon.assert_not_called()
+    assert cfg["repeater"]["airtime_factor"] == 1.0
 
 
 async def _advert_location(policy, gps_fix):

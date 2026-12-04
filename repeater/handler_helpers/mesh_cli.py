@@ -61,6 +61,35 @@ def _duty_cycle_text(af: float) -> str:
     return f"{whole}.{frac}%"
 
 
+# The limiter's fallback when no duty_cycle section is configured.
+_DEFAULT_MAX_AIRTIME_PER_MINUTE = 3600
+
+
+def _max_airtime_from_af(af: float) -> int:
+    """The TX budget the limiter reads: MeshCore's fraction is 1 / (1 + af)."""
+    return int(round(60000.0 / (1.0 + af)))
+
+
+def _af_from_max_airtime(config: Dict[str, Any]) -> float:
+    """The operator-facing airtime factor for the effective TX budget."""
+    duty_cycle = config.get("duty_cycle")
+    max_airtime = (
+        duty_cycle.get("max_airtime_per_minute") if isinstance(duty_cycle, dict) else None
+    )
+    if (
+        not isinstance(max_airtime, (int, float))
+        or isinstance(max_airtime, bool)
+        or not math.isfinite(max_airtime)
+        or max_airtime <= 0
+    ):
+        max_airtime = _DEFAULT_MAX_AIRTIME_PER_MINUTE
+    return 60000.0 / max_airtime - 1.0
+
+
+def _format_af(af: float) -> str:
+    return f"{af:.2f}".rstrip("0").rstrip(".")
+
+
 class MeshCLI:
     def __init__(
         self,
@@ -378,7 +407,7 @@ class MeshCLI:
             "  get guest.password  Guest password",
             "  get ro.password     Read-only password",
             "  get advert.loc      Advert location policy",
-            "  get dutycycle       Duty cycle from the airtime factor",
+            "  get dutycycle       Duty cycle from the airtime budget",
             "  get allow.read.only Read-only access setting",
             "  get advert.interval Advert interval (minutes)",
             "  get flood.advert.interval  Flood advert interval (hours)",
@@ -424,7 +453,7 @@ class MeshCLI:
                 "  set freq <mhz>         Set frequency (restart required)\n"
                 "  set tx <power>         Set TX power\n"
                 "  set af <factor>        Airtime factor (0-9)\n"
-                "  set dutycycle <pct>    Duty cycle 1-100 (sets af)\n"
+                "  set dutycycle <pct>    Duty cycle 1-100 (sets TX budget)\n"
                 "  set repeat on|off      Enable/disable repeating\n"
                 "  set lat <deg>          Latitude\n"
                 "  set lon <deg>          Longitude\n"
@@ -636,15 +665,10 @@ class MeshCLI:
         logger.debug(f"_cmd_get called with param: '{param}' (len={len(param)})")
 
         if param == "af":
-            af = self.repeater_config.get("airtime_factor", 1.0)
-            return f"> {af}"
+            return f"> {_format_af(_af_from_max_airtime(self.config))}"
 
         elif param == "dutycycle":
-            try:
-                af = float(self.repeater_config.get("airtime_factor", 1.0))
-            except (TypeError, ValueError):
-                af = 1.0
-            return f"> {_duty_cycle_text(af)}"
+            return f"> {_duty_cycle_text(_af_from_max_airtime(self.config))}"
 
         elif param == "advert.loc":
             policy = str(self.repeater_config.get("advert_loc_policy") or "prefs").lower()
@@ -814,8 +838,10 @@ class MeshCLI:
                 af = _leading_float(value)
                 if af is None or not math.isfinite(af) or af < 0 or af > 9:
                     return "ERROR: af must be 0-9"
-                self.repeater_config["airtime_factor"] = af
-                if not self._save_config_and_apply(["repeater"]):
+                self.config.setdefault("duty_cycle", {})["max_airtime_per_minute"] = (
+                    _max_airtime_from_af(af)
+                )
+                if not self._save_config_and_apply(["duty_cycle"]):
                     return "Error: Failed to save config"
                 return "OK"
 
@@ -824,8 +850,10 @@ class MeshCLI:
                 if dc is None or not math.isfinite(dc) or dc < 1 or dc > 100:
                     return "ERROR: dutycycle must be 1-100"
                 af = _f32(_f32(100.0 / dc) - 1.0)
-                self.repeater_config["airtime_factor"] = af
-                if not self._save_config_and_apply(["repeater"]):
+                self.config.setdefault("duty_cycle", {})["max_airtime_per_minute"] = (
+                    _max_airtime_from_af(af)
+                )
+                if not self._save_config_and_apply(["duty_cycle"]):
                     return "Error: Failed to save config"
                 return f"OK - {_duty_cycle_text(af)}"
 

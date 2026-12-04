@@ -250,7 +250,7 @@ def test_cmd_set_updates_and_validation_errors():
     cli = MeshCLI("/tmp/cfg.yaml", cfg, mgr)
 
     assert cli._cmd_set("af 2.5") == "OK"
-    assert cfg["repeater"]["airtime_factor"] == 2.5
+    assert cfg["duty_cycle"]["max_airtime_per_minute"] == 17143
 
     assert cli._cmd_set("name node-z") == "OK"
     assert cfg["repeater"]["node_name"] == "node-z"
@@ -759,7 +759,8 @@ def test_cli_set_commands_persist_with_real_config_manager(tmp_path):
     assert cli._cmd_password("password newadminpw") == "password now: newadminpw"
 
     saved = yaml.safe_load(config_path.read_text())
-    assert saved["repeater"]["airtime_factor"] == 1.5
+    assert saved["duty_cycle"]["max_airtime_per_minute"] == 24000
+    assert saved["repeater"]["airtime_factor"] == 1.1
     assert saved["repeater"]["node_name"] == "node-b"
     assert saved["repeater"]["mode"] == "monitor"
     assert saved["radio"]["frequency"] == 915125000
