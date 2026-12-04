@@ -1605,3 +1605,47 @@ def test_direct_dm_ack_uses_the_clients_known_path_not_flood():
     ack_packet, _delay = scheduled[0]
     assert not ack_packet.is_route_flood()
     assert bytes(ack_packet.path) == b""
+
+
+def test_protocol_request_get_status_saturates_duplicate_counters():
+    """Firmware clamps n_direct_dups/n_flood_dups at 0xFFFF; packing an
+    unclamped count into the uint16 field raised and dropped the reply."""
+    engine = _status_engine(direct_dup_count=70000, flood_dup_count=0x10000)
+    helper = ProtocolRequestHelper(
+        identity_manager=MagicMock(),
+        packet_injector=AsyncMock(),
+        radio=_status_radio(),
+        engine=engine,
+    )
+
+    data = helper._handle_get_status(client=None, timestamp=0, req_data=b"")
+
+    assert len(data) == 56
+    direct_dups, flood_dups = struct.unpack_from("<HH", bytes(data), 44)
+    assert (direct_dups, flood_dups) == (0xFFFF, 0xFFFF)
+
+
+def test_protocol_request_get_status_fits_other_fields_to_c_types():
+    """uint32 counters wrap like firmware's; int16 radio readings saturate."""
+    engine = _status_engine(rx_count=(1 << 32) + 5, sent_flood_count=-1)
+    radio = SimpleNamespace(
+        get_noise_floor=lambda: -40000,
+        get_last_rssi=lambda: 40000,
+        get_last_snr=lambda: 9000.0,
+        crc_error_count=(1 << 32) + 2,
+    )
+    helper = ProtocolRequestHelper(
+        identity_manager=MagicMock(),
+        packet_injector=AsyncMock(),
+        radio=radio,
+        engine=engine,
+    )
+
+    data = bytes(helper._handle_get_status(client=None, timestamp=0, req_data=b""))
+
+    noise, rssi = struct.unpack_from("<hh", data, 4)
+    assert (noise, rssi) == (-0x8000, 0x7FFF)
+    assert struct.unpack_from("<I", data, 8)[0] == 5
+    assert struct.unpack_from("<I", data, 24)[0] == 0xFFFFFFFF
+    assert struct.unpack_from("<h", data, 42)[0] == 0x7FFF
+    assert struct.unpack_from("<I", data, 52)[0] == 2
