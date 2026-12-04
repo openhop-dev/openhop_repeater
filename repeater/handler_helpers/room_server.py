@@ -218,6 +218,7 @@ class RoomServer:
             )
             max_posts = MAX_UNSYNCED_POSTS
         self.max_posts = max_posts
+        self._last_post_timestamp = None
 
         # Round-robin state
         self.next_client_idx = 0
@@ -315,12 +316,17 @@ class RoomServer:
             # Record this post time
             self.client_post_times[client_key].append(now)
 
-            # Use our RTC time for post_timestamp
-            post_timestamp = time.time()
+            room_hash = f"0x{self.room_hash:02X}"
+            if self._last_post_timestamp is None:
+                latest = self.db.get_latest_room_post_timestamp(room_hash)
+                self._last_post_timestamp = int(latest) if latest is not None else -1
+
+            post_timestamp = max(int(now), self._last_post_timestamp + 1)
+            self._last_post_timestamp = post_timestamp
 
             # Store to database
             msg_id = self.db.insert_room_message(
-                room_hash=f"0x{self.room_hash:02X}",
+                room_hash=room_hash,
                 author_pubkey=client_pubkey.hex(),
                 message_text=message_text,
                 post_timestamp=post_timestamp,
@@ -348,7 +354,7 @@ class RoomServer:
                 # unsynced-message query. Advancing it on post would skip other
                 # authors' older, still-unsynced messages for this client.
                 self.db.upsert_client_sync(
-                    room_hash=f"0x{self.room_hash:02X}",
+                    room_hash=room_hash,
                     client_pubkey=client_pubkey.hex(),
                     last_activity=time.time(),
                 )
@@ -556,24 +562,14 @@ class RoomServer:
             logger.error(f"Error resetting push failures: {e}")
 
     def _stored_post_timestamp(self, wire_timestamp: int) -> float:
-        """The stored post time a client means by a whole-second timestamp.
-
-        Posts are stored with a fractional time but pushed as its whole
-        seconds, so a client's "last post received" must map back to the
-        latest stored post in that second, or the post would be pushed again.
-        """
+        """Keep later legacy posts in the same second eligible for delivery."""
         try:
-            posts = self.db.get_room_messages(
-                room_hash=f"0x{self.room_hash:02X}", limit=MAX_UNSYNCED_POSTS
+            stored = self.db.get_first_room_post_timestamp_in_second(
+                f"0x{self.room_hash:02X}", wire_timestamp
             )
         except Exception:
-            posts = []
-        same_second = [
-            float(p["post_timestamp"])
-            for p in posts or []
-            if int(float(p.get("post_timestamp", 0))) == wire_timestamp
-        ]
-        return max(same_second) if same_second else float(wire_timestamp)
+            stored = None
+        return float(wire_timestamp) if stored is None else stored
 
     def handle_keep_alive(self, client_info, timestamp: int, req_data: bytes) -> None:
         """Direct KEEP_ALIVE from a logged-in client (simple_room_server).
@@ -890,9 +886,10 @@ class RoomServer:
                             f"Room '{self.room_name}': Client 0x{client.id.get_public_key()[0]:02X} "
                             f"has unsynced message #{post['id']}, post_timestamp={post['post_timestamp']:.1f}"
                         )
-                        # Check if enough time has passed since post creation
+                        # Burst timestamps can run ahead of the actual creation time.
+                        created_at = post.get("created_at", post["post_timestamp"])
                         now = time.time()
-                        if now >= post["post_timestamp"] + POST_SYNC_DELAY_SECS:
+                        if now >= created_at + POST_SYNC_DELAY_SECS:
                             # Push this post
                             await self.push_post_to_client(client, post)
                             self.next_push_time = time.time() + (SYNC_PUSH_INTERVAL_MS / 1000.0)

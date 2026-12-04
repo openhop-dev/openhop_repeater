@@ -130,7 +130,7 @@ def _room(db=None):
 @pytest.mark.asyncio
 async def test_direct_keep_alive_acks_with_the_unsynced_count():
     db = MagicMock()
-    db.get_room_messages.return_value = [{"post_timestamp": 1000.4}]
+    db.get_first_room_post_timestamp_in_second.return_value = 1000.4
     db.get_client_sync.return_value = {"sync_since": 0}
     db.get_unsynced_count.return_value = 3
     room = _room(db)
