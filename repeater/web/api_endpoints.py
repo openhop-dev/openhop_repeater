@@ -7844,6 +7844,7 @@ class APIEndpoints:
                         **self._acl_counts(acl),
                         "has_admin_password": bool(acl.admin_password),
                         "has_guest_password": bool(acl.guest_password),
+                        "has_ro_password": bool(getattr(acl, "ro_password", "")),
                         "allow_read_only": acl.allow_read_only,
                     }
                 )
@@ -7978,6 +7979,9 @@ class APIEndpoints:
                                 "permissions": acl_role_name(permissions),
                                 "permissions_value": permissions & 0xFF,
                                 "persisted": acl.is_persisted(pub_key),
+                                # Logged in with a shared guest or read-only
+                                # password: a session, never saved.
+                                "shared_login": bool(getattr(client, "shared_login", False)),
                                 "last_activity": client.last_activity,
                                 "last_login_success": client.last_login_success,
                                 "last_timestamp": client.last_timestamp,
@@ -8949,7 +8953,7 @@ class APIEndpoints:
             else:
                 # Redact sensitive fields
                 sec = exported.get("repeater", {}).get("security", {})
-                for field in ("admin_password", "guest_password", "jwt_secret"):
+                for field in ("admin_password", "guest_password", "ro_password", "jwt_secret"):
                     if field in sec:
                         sec[field] = "*** REDACTED ***"
 
@@ -9203,7 +9207,12 @@ class APIEndpoints:
                     sec = value.get("security", {})
                     if isinstance(sec, dict):
                         cur_sec = self.config.get("repeater", {}).get("security", {})
-                        for field in ("admin_password", "guest_password", "jwt_secret"):
+                        for field in (
+                            "admin_password",
+                            "guest_password",
+                            "ro_password",
+                            "jwt_secret",
+                        ):
                             if sec.get(field) == "*** REDACTED ***":
                                 sec[field] = cur_sec.get(field, "")
                     # Restore identity_key only if a real (non-redacted) hex value is provided
