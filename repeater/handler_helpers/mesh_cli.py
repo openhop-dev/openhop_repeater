@@ -12,6 +12,18 @@ from repeater.config import AGC_RESET_INTERVAL_MAX_SEC, agc_reset_interval_error
 logger = logging.getLogger(__name__)
 
 
+# Reply text after the optional "XX|" prefix (firmware: 160 bytes + NUL).
+CLI_REPLY_TEXT_MAX = 160
+
+
+def _cut_utf8_text(text: str, max_bytes: int) -> str:
+    """``text`` cut to ``max_bytes`` of UTF-8 without splitting a character."""
+    encoded = text.encode("utf-8")
+    if len(encoded) <= max_bytes:
+        return text
+    return encoded[:max_bytes].decode("utf-8", errors="ignore")
+
+
 class MeshCLI:
     def __init__(
         self,
@@ -200,6 +212,9 @@ class MeshCLI:
 
         # Route to appropriate handler
         reply = self._route_command(command, local=local)
+        if not local:
+            # Firmware's reply buffer holds 160 bytes of text after the prefix.
+            reply = _cut_utf8_text(reply, CLI_REPLY_TEXT_MAX)
 
         # Add prefix back to reply if present
         if prefix:

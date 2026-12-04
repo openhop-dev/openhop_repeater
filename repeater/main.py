@@ -758,6 +758,7 @@ class RepeaterDaemon:
                     name=name, identity=identity, identity_type="room_server"
                 )
             self.text_helper.clear_stats_fn = self.protocol_request_helper.clear_stats
+            self.text_helper.error_event_fn = self.protocol_request_helper.note_error_event
             logger.info("Protocol request handler initialized")
 
             # Load companion identities (CompanionBridge + frame server per companion)

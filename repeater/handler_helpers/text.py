@@ -14,6 +14,8 @@ import time
 
 from openhop_core.node.handlers.text import TextMessageHandler
 from openhop_core.protocol import CryptoUtils, Identity
+from openhop_core.protocol.constants import ERR_EVENT_DIAG1
+from openhop_core.protocol.text_guard import ReplyEchoGuard
 
 from .acl import PERM_ACL_GUEST, PERM_ACL_ROLE_MASK, is_admin_permissions
 from .mesh_cli import MeshCLI
@@ -37,6 +39,18 @@ def _core_accepts_ack_policy() -> bool:
 
 
 CORE_ACCEPTS_ACK_POLICY = _core_accepts_ack_policy()
+
+
+def _core_accepts_text_gates() -> bool:
+    """Does the installed core take the MeshCore 1.19 text hooks?"""
+    try:
+        params = inspect.signature(TextMessageHandler.__init__).parameters
+    except (TypeError, ValueError):  # pragma: no cover
+        return False
+    return {"plaintext_gate_fn", "plaintext_veto_fn", "on_invalid_text_fn"} <= set(params)
+
+
+CORE_ACCEPTS_TEXT_GATES = _core_accepts_text_gates()
 
 
 # Text message type flags (firmware TxtDataHelpers.h)
@@ -176,6 +190,10 @@ class TextHelper:
         # fn(hash_byte) restarting an identity's status counters (`clear stats`);
         # set once the protocol request helper exists.
         self.clear_stats_fn = None
+        # fn(hash_byte, flag) raising a sticky GET_STATUS err_events flag.
+        self.error_event_fn = None
+        # One ReplyEchoGuard per server identity (MeshCore 1.19 _reply_echo).
+        self._echo_guards = {}
 
         # Store config for later use
         self.config_path = config_path
@@ -239,6 +257,14 @@ class TextHelper:
             "send_packet_fn": self._send_packet,
             "radio_config": radio_config,
         }
+        if CORE_ACCEPTS_TEXT_GATES:
+            guard = ReplyEchoGuard()
+            self._echo_guards[hash_byte] = guard
+            handler_kwargs["plaintext_gate_fn"] = self._make_text_gate(hash_byte, identity_type)
+            handler_kwargs["on_invalid_text_fn"] = functools.partial(
+                self._note_invalid_text, hash_byte
+            )
+            handler_kwargs["plaintext_veto_fn"] = functools.partial(self._is_own_reply, guard)
         if CORE_ACCEPTS_ACK_POLICY:
             # The handler's own rule is BaseChatMesh's, which over-answers for a
             # server: without this, a signed post, a non-admin command or a
@@ -427,6 +453,39 @@ class TextHelper:
             if client_info.id.get_public_key() == pubkey:
                 return client_info
         return None
+
+    def _make_text_gate(self, identity_hash: int, identity_type: str):
+        """Firmware's gates ahead of the UTF-8 check (onPeerDataRecv).
+
+        simple_repeater takes text only from an admin and only of a supported
+        type; simple_room_server takes any authenticated client's supported
+        type. Text refused here is dropped before it can raise DIAG1.
+        """
+
+        def _gate(sender_pubkey: bytes, txt_type: int, _plaintext: bytes) -> bool:
+            if txt_type not in SERVER_TXT_TYPES:
+                return False
+            if identity_type == "room_server":
+                return True
+            client = self._client_by_pubkey(identity_hash, sender_pubkey)
+            return client is not None and client.is_admin()
+
+        return _gate
+
+    def _note_invalid_text(self, identity_hash: int, sender_pubkey: bytes, txt_type: int):
+        logger.debug(
+            f"Invalid text payload from {sender_pubkey[:2].hex()} to 0x{identity_hash:02X}"
+        )
+        fn = self.error_event_fn
+        if fn is not None:
+            fn(identity_hash, ERR_EVENT_DIAG1)
+
+    @staticmethod
+    def _is_own_reply(guard, _sender_pubkey: bytes, _txt_type: int, plaintext: bytes) -> bool:
+        if guard.matches(plaintext):
+            logger.debug("Text is our own CLI reply; ignoring")
+            return True
+        return False
 
     def _make_ack_policy(self, identity_hash: int, identity_type: str):
         """Bind :func:`_may_ack` to one registered identity for the core handler."""
@@ -1014,11 +1073,18 @@ class TextHelper:
             # Build reply packet payload
             # Format: timestamp(4) + flags(1) + reply_text
             timestamp = int(time.time())
+            if timestamp == int(getattr(client, "last_timestamp", 0) or 0):
+                # Firmware workaround: the reply's timestamp must differ from
+                # the command's, or a client's CLI view merges the two.
+                timestamp += 1
             TXT_TYPE_CLI_DATA = 0x01
             flags = TXT_TYPE_CLI_DATA << 2  # Upper 6 bits are txt_type
 
             reply_bytes = reply_text.encode("utf-8")
             plaintext = timestamp.to_bytes(4, "little") + bytes([flags]) + reply_bytes
+            guard = self._echo_guards.get(dest_hash)
+            if guard is not None:
+                guard.note(plaintext)  # so the reply sent back is never run
 
             # Decide routing based on client->out_path_len (C++ pattern)
             # out_path is populated by PATH packets, NOT from incoming text message route

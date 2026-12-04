@@ -1089,7 +1089,9 @@ def test_neighbor_remove_rejects_a_malformed_key(key):
 
 def test_neighbor_remove_help_lists_remove_all():
     cli, _ = _neighbor_cli()
-    assert "neighbor.remove all" in cli.handle_command(b"\x00" * 32, "help", True)
+    # The full listing is for the operator's console: over the mesh a reply
+    # is cut to firmware's 160-byte budget.
+    assert "neighbor.remove all" in cli.handle_command(b"\x00" * 32, "help", True, local=True)
 
 
 def test_neighbor_remove_all_reports_an_unreachable_store_instead_of_ok(tmp_path):
