@@ -1979,7 +1979,19 @@ class RepeaterDaemon:
             longitude = repeater_config.get("longitude", 0.0)
             location_source = "config"
 
-            if self.gps_service:
+            # MeshCore 1.19 advert.loc: none sends no location, prefs the
+            # configured one, share the GPS fix. Unset keeps the earlier
+            # behaviour: the GPS fix when there is one, else the configured one.
+            policy = str(repeater_config.get("advert_loc_policy") or "").lower()
+            if policy == "none":
+                latitude, longitude, location_source = 0.0, 0.0, "none"
+            elif policy == "share":
+                # The live fix; with none, no location (firmware's sensor
+                # position is zero until GPS has one).
+                fix = self.gps_service.get_gps_fix() if self.gps_service else None
+                latitude, longitude = fix if fix else (0.0, 0.0)
+                location_source = "gps" if fix else "none"
+            elif policy != "prefs" and self.gps_service:
                 location = self.gps_service.get_repeater_location()
                 latitude = location.get("latitude", latitude)
                 longitude = location.get("longitude", longitude)

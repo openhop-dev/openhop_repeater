@@ -1,6 +1,8 @@
 import concurrent.futures
 import logging
+import math
 import re
+import struct
 from pathlib import Path
 from typing import Any, Callable, Dict, Optional
 
@@ -22,6 +24,41 @@ def _cut_utf8_text(text: str, max_bytes: int) -> str:
     if len(encoded) <= max_bytes:
         return text
     return encoded[:max_bytes].decode("utf-8", errors="ignore")
+
+
+# Firmware keeps passwords in 16-byte NUL-terminated buffers, so it compares
+# the first 15 bytes of each.
+_PASSWORD_BYTES = 15
+_ADVERT_LOC_POLICIES = ("none", "share", "prefs")
+# firmware strtof/atof: the longest leading number; the rest is ignored.
+_LEADING_NUMBER = re.compile(r"\s*[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?")
+
+
+def _pw15(value) -> bytes:
+    return str(value or "").encode("utf-8")[:_PASSWORD_BYTES]
+
+
+def _leading_float(text: str) -> Optional[float]:
+    """Firmware ``looksLikeANumber`` + ``strtof``: None unless a number leads."""
+    match = _LEADING_NUMBER.match(text or "")
+    if match is None:
+        return None
+    try:
+        return float(match.group(0))
+    except ValueError:
+        return None
+
+
+def _f32(value: float) -> float:
+    return struct.unpack("<f", struct.pack("<f", value))[0]
+
+
+def _duty_cycle_text(af: float) -> str:
+    """firmware ``%d.%d%%`` of ``100 / (af + 1)``, in single precision."""
+    dc = _f32(100.0 / _f32(af + 1.0))
+    whole = int(dc)
+    frac = int(_f32((dc - whole) * 10.0) + 0.5)
+    return f"{whole}.{frac}%"
 
 
 class MeshCLI:
@@ -339,6 +376,9 @@ class MeshCLI:
             "  get role            Identity role",
             "  get owner.info      Owner info text",
             "  get guest.password  Guest password",
+            "  get ro.password     Read-only password",
+            "  get advert.loc      Advert location policy",
+            "  get dutycycle       Duty cycle from the airtime factor",
             "  get allow.read.only Read-only access setting",
             "  get advert.interval Advert interval (minutes)",
             "  get flood.advert.interval  Flood advert interval (hours)",
@@ -383,11 +423,14 @@ class MeshCLI:
                 "  set radio <f> <bw> <sf> <cr>  Set radio (restart required)\n"
                 "  set freq <mhz>         Set frequency (restart required)\n"
                 "  set tx <power>         Set TX power\n"
-                "  set af <factor>        Airtime factor\n"
+                "  set af <factor>        Airtime factor (0-9)\n"
+                "  set dutycycle <pct>    Duty cycle 1-100 (sets af)\n"
                 "  set repeat on|off      Enable/disable repeating\n"
                 "  set lat <deg>          Latitude\n"
                 "  set lon <deg>          Longitude\n"
                 "  set guest.password <pw> Guest password\n"
+                "  set ro.password [pw]   Read-only password (blank clears)\n"
+                "  set advert.loc none|share|prefs  Advert location policy\n"
                 "  set owner.info <text>  Owner info text\n"
                 "  set allow.read.only on|off  Read-only access\n"
                 "  set advert.interval <min>   60-240 minutes\n"
@@ -525,6 +568,12 @@ class MeshCLI:
 
         if not new_password:
             return "Error: Password cannot be empty"
+        security = self._get_security_config()
+        ro = security.get("ro_password") or ""
+        if _pw15(new_password) == _pw15(security.get("guest_password")) or (
+            ro and _pw15(new_password) == _pw15(ro)
+        ):
+            return "Error, must differ from guest and ro passwords"
 
         # LoginHelper authenticates from repeater.security.admin_password.
         self.repeater_config.setdefault("security", {})["admin_password"] = new_password
@@ -538,6 +587,23 @@ class MeshCLI:
         except Exception as e:
             logger.error(f"Failed to save password: {e}")
             return "Error: Failed to save password"
+
+    def _set_ro_password(self, value: str) -> str:
+        """``set ro.password [pw]``: the repeater's read-only password; blank clears it.
+
+        On a room server the setting is stored too, but rooms have no
+        read-only login (MeshCore 1.19), so it has no effect there.
+        """
+        security = self._get_security_config()
+        if value and (
+            _pw15(value) == _pw15(security.get("admin_password"))
+            or _pw15(value) == _pw15(security.get("guest_password"))
+        ):
+            return "Error, must differ from admin and guest passwords"
+        self.repeater_config.setdefault("security", {})["ro_password"] = value
+        if not self._save_config_and_apply(["repeater"]):
+            return "Error: Failed to save config"
+        return "OK"
 
     def _cmd_clear_stats(self) -> str:
         """Restart the status counters and error flags (firmware CommonCLI)."""
@@ -572,6 +638,22 @@ class MeshCLI:
         if param == "af":
             af = self.repeater_config.get("airtime_factor", 1.0)
             return f"> {af}"
+
+        elif param == "dutycycle":
+            try:
+                af = float(self.repeater_config.get("airtime_factor", 1.0))
+            except (TypeError, ValueError):
+                af = 1.0
+            return f"> {_duty_cycle_text(af)}"
+
+        elif param == "advert.loc":
+            policy = str(self.repeater_config.get("advert_loc_policy") or "prefs").lower()
+            if policy not in _ADVERT_LOC_POLICIES:
+                return "Error, invalid policy"
+            return f"> {policy}"
+
+        elif param == "ro.password":
+            return f"> {self._get_security_config().get('ro_password') or ''}"
 
         elif param == "name":
             return f"> {self._get_node_name()}"
@@ -719,6 +801,8 @@ class MeshCLI:
 
     def _cmd_set(self, param: str) -> str:
         """Handle set commands."""
+        if param.strip() == "ro.password":
+            return self._set_ro_password("")  # no value clears it
         parts = param.split(None, 1)
         if len(parts) < 2:
             return "Error: Missing value"
@@ -727,10 +811,35 @@ class MeshCLI:
 
         try:
             if key == "af":
-                self.repeater_config["airtime_factor"] = float(value)
+                af = _leading_float(value)
+                if af is None or not math.isfinite(af) or af < 0 or af > 9:
+                    return "ERROR: af must be 0-9"
+                self.repeater_config["airtime_factor"] = af
                 if not self._save_config_and_apply(["repeater"]):
                     return "Error: Failed to save config"
                 return "OK"
+
+            elif key == "dutycycle":
+                dc = _leading_float(value)
+                if dc is None or not math.isfinite(dc) or dc < 1 or dc > 100:
+                    return "ERROR: dutycycle must be 1-100"
+                af = _f32(_f32(100.0 / dc) - 1.0)
+                self.repeater_config["airtime_factor"] = af
+                if not self._save_config_and_apply(["repeater"]):
+                    return "Error: Failed to save config"
+                return f"OK - {_duty_cycle_text(af)}"
+
+            elif key == "advert.loc":
+                policy = next((p for p in _ADVERT_LOC_POLICIES if value.startswith(p)), None)
+                if policy is None:
+                    return "Error, invalid policy"
+                self.repeater_config["advert_loc_policy"] = policy
+                if not self._save_config_and_apply(["repeater"]):
+                    return "Error: Failed to save config"
+                return "OK"
+
+            elif key == "ro.password":
+                return self._set_ro_password(value)
 
             elif key == "name":
                 self._set_node_name(value)
@@ -798,6 +907,12 @@ class MeshCLI:
                 return "OK - restart repeater to apply"
 
             elif key == "guest.password":
+                security = self._get_security_config()
+                if value and (
+                    _pw15(value) == _pw15(security.get("admin_password"))
+                    or _pw15(value) == _pw15(security.get("ro_password"))
+                ):
+                    return "Error, must differ from admin and ro passwords"
                 # LoginHelper authenticates from repeater.security.guest_password.
                 self.repeater_config.setdefault("security", {})["guest_password"] = value
                 if not self._save_config_and_apply(["repeater"]):
