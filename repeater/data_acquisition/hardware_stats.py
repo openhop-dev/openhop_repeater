@@ -22,6 +22,34 @@ class HardwareStatsCollector:
     def __init__(self):
 
         self.start_time = time.time()
+        # CPU usage is averaged between two calls (see _cpu_usage_percent).
+        self._cpu_last_time = 0.0
+        self._cpu_last_value = 0.0
+        if PSUTIL_AVAILABLE:
+            try:
+                psutil.cpu_percent(interval=None)  # prime the counters
+                self._cpu_last_time = time.monotonic()
+            except Exception:
+                pass
+
+    # Minimum span, in seconds, for a CPU usage average to be meaningful.
+    CPU_MIN_SPAN = 1.0
+
+    def _cpu_usage_percent(self):
+        """System CPU usage averaged since the previous call.
+
+        A short blocking window (``cpu_percent(interval=0.1)``) measures mostly the
+        work of the request itself: the dashboard asks for the stats and the process
+        list at the same time, and on a small 4-core board that work alone fills the
+        window (about 25 %, one core, on an idle Pi Zero 2 W). Averaging between two
+        calls gives the real load. Calls closer than CPU_MIN_SPAN reuse the last value.
+        """
+        now = time.monotonic()
+        if now - self._cpu_last_time < self.CPU_MIN_SPAN:
+            return self._cpu_last_value
+        self._cpu_last_value = psutil.cpu_percent(interval=None)
+        self._cpu_last_time = now
+        return self._cpu_last_value
 
     def get_stats(self):
 
@@ -34,7 +62,7 @@ class HardwareStatsCollector:
             now = time.time()
 
             # CPU stats
-            cpu_percent = psutil.cpu_percent(interval=0.1)
+            cpu_percent = self._cpu_usage_percent()
             cpu_count = psutil.cpu_count()
             cpu_freq = psutil.cpu_freq()
 
