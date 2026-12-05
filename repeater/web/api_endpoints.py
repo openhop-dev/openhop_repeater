@@ -9212,6 +9212,10 @@ class APIEndpoints:
                     if ik and isinstance(ik, str) and ik != "*** REDACTED ***":
                         try:
                             value["identity_key"] = bytes.fromhex(ik)
+                            if value["identity_key"] != self.config.get("repeater", {}).get(
+                                "identity_key"
+                            ):
+                                restart_required = True
                         except ValueError:
                             logger.warning("Config import: invalid identity_key hex, skipping")
                             value.pop("identity_key", None)
@@ -9265,6 +9269,7 @@ class APIEndpoints:
                     "radio_type",
                     "mqtt_brokers",
                     "letsmesh",
+                    "identities",
                 }:
                     restart_required = True
 
