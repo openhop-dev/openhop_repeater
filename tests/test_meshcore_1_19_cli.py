@@ -386,3 +386,14 @@ def test_advert_loc_failed_save_keeps_the_previous_policy():
     cli.config_manager.save_to_file.return_value = False
     assert _run(cli, "set advert.loc share") == "Error: Failed to save config"
     assert cfg["repeater"]["advert_loc_policy"] == "none"
+
+
+def test_dutycycle_reply_names_radios_with_their_own_budget():
+    cli, cfg = _cli()
+    cfg["radios"] = [
+        {"id": "r868", "duty_cycle": {"max_airtime_per_minute": 6000}},
+        {"id": "r915"},
+    ]
+    assert _run(cli, "set dutycycle 50") == "OK - 50.0% (own budget kept: r868)"
+    assert _run(cli, "set af 1") == "OK (own budget kept: r868)"
+    assert cfg["radios"][0]["duty_cycle"]["max_airtime_per_minute"] == 6000

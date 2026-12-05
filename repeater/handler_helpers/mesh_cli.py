@@ -70,6 +70,21 @@ def _max_airtime_from_af(af: float) -> int:
     return int(round(60000.0 / (1.0 + af)))
 
 
+def _radio_budget_note(config: Dict[str, Any]) -> str:
+    """A ``set af``/``set dutycycle`` reply suffix naming the radios that keep
+    their own budget: the CLI sets the node-wide limit, and a per-radio limit
+    (a band's legal maximum) is left for the operator to change."""
+    radios = config.get("radios")
+    overridden = [
+        str(entry.get("id") or entry.get("radio_id") or "?")
+        for entry in (radios if isinstance(radios, list) else [])
+        if isinstance(entry, dict)
+        and isinstance(entry.get("duty_cycle"), dict)
+        and "max_airtime_per_minute" in entry["duty_cycle"]
+    ]
+    return f" (own budget kept: {', '.join(overridden)})" if overridden else ""
+
+
 def _af_from_max_airtime(config: Dict[str, Any]) -> float:
     """The operator-facing airtime factor for the effective TX budget."""
     duty_cycle = config.get("duty_cycle")
@@ -859,7 +874,7 @@ class MeshCLI:
                 )
                 if not self._save_config_and_apply(["duty_cycle"]):
                     return "Error: Failed to save config"
-                return "OK"
+                return "OK" + _radio_budget_note(self.config)
 
             elif key == "dutycycle":
                 dc = _leading_float(value)
@@ -871,7 +886,7 @@ class MeshCLI:
                 )
                 if not self._save_config_and_apply(["duty_cycle"]):
                     return "Error: Failed to save config"
-                return f"OK - {_duty_cycle_text(af)}"
+                return f"OK - {_duty_cycle_text(af)}" + _radio_budget_note(self.config)
 
             elif key == "advert.loc":
                 policy = next((p for p in _ADVERT_LOC_POLICIES if value.startswith(p)), None)
