@@ -10,7 +10,7 @@ from openhop_core.hardware.tcp_radio import TCPLoRaRadio
 from openhop_core.hardware.usb_radio import USBLoRaRadio
 from openhop_core.node.handlers.result import HandlerResult
 from openhop_core.node.handlers.text import TXT_ACK_DELAY_MS
-from openhop_core.protocol import Identity, LocalIdentity
+from openhop_core.protocol import CryptoUtils, Identity, LocalIdentity
 from openhop_core.protocol.constants import PAYLOAD_TYPE_ACK
 from openhop_core.protocol.packet_builder import PacketBuilder
 
@@ -1011,6 +1011,70 @@ async def test_guest_plain_post_earns_no_ack_on_the_wire(permissions, expect_ack
     )
     assert acked is expect_ack
     assert room.add_post.await_count == (1 if expect_ack else 0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("out_path", [None, b"\xaa\xbb"])
+async def test_flooded_room_post_gets_a_four_byte_server_ack(out_path):
+    """simple_room_server: createAck(sha256(data[:5+strlen], client)[:4]),
+    flooded with no saved path and direct along it otherwise; never the
+    six-byte ACK in a PATH return that a chat node sends."""
+    from repeater.handler_helpers.text import CORE_ACCEPTS_SERVER_ACKS
+
+    if not CORE_ACCEPTS_SERVER_ACKS:
+        pytest.skip("installed openhop_core has no server_acks option")
+
+    server, sender = _distinct_identities(2)
+    acl = ACL()
+    client = ClientInfo(Identity(sender.get_public_key()), permissions=PERM_ACL_READ_WRITE)
+    client.shared_secret = Identity(sender.get_public_key()).calc_shared_secret(
+        server.get_private_key()
+    )
+    if out_path is not None:
+        client.out_path = out_path
+        client.out_path_len = len(out_path)
+    acl.clients[sender.get_public_key()] = client
+
+    injector = AsyncMock(return_value=True)
+    helper = TextHelper(
+        identity_manager=MagicMock(),
+        packet_injector=injector,
+        acl_dict={server.get_public_key()[0]: acl},
+    )
+    room = MagicMock()
+    room.add_post = AsyncMock(return_value=True)
+    room.cli = None
+    helper.register_identity("room", server, identity_type="room_server", radio_config={})
+    helper.room_servers[server.get_public_key()[0]] = room
+
+    packet, _crc = PacketBuilder.create_text_message(
+        _SendDest(server.get_public_key()),
+        sender,
+        "hello room",
+        0,
+        "flood",
+        None,
+        0,
+        timestamp=1234,
+    )
+    assert await helper.process_text_packet(packet) is True
+    await asyncio.sleep(TXT_ACK_DELAY_MS / 1000.0 + 0.2)
+
+    acks = [
+        call.args[0]
+        for call in injector.await_args_list
+        if call.args[0].get_payload_type() == PAYLOAD_TYPE_ACK
+    ]
+    assert len(acks) == 1
+    expected = CryptoUtils.sha256(
+        (1234).to_bytes(4, "little") + b"\x00" + b"hello room" + sender.get_public_key()
+    )[:4]
+    assert bytes(acks[0].payload) == expected
+    if out_path is None:
+        assert acks[0].is_route_flood()
+    else:
+        assert acks[0].is_route_direct()
+        assert bytes(acks[0].path) == out_path
 
 
 def test_register_identity_survives_a_core_without_the_ack_hook():

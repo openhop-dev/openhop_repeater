@@ -53,6 +53,17 @@ def _core_accepts_text_gates() -> bool:
 CORE_ACCEPTS_TEXT_GATES = _core_accepts_text_gates()
 
 
+def _core_accepts_server_acks() -> bool:
+    """Does the installed core build firmware's 4-byte server ACK?"""
+    try:
+        return "server_acks" in inspect.signature(TextMessageHandler.__init__).parameters
+    except (TypeError, ValueError):  # pragma: no cover
+        return False
+
+
+CORE_ACCEPTS_SERVER_ACKS = _core_accepts_server_acks()
+
+
 # Text message type flags (firmware TxtDataHelpers.h)
 TXT_TYPE_PLAIN = 0x00
 TXT_TYPE_CLI_DATA = 0x01
@@ -285,6 +296,10 @@ class TextHelper:
                 "openhop_core's text handler takes no should_ack_fn: it will "
                 "acknowledge messages this server then refuses. Upgrade openhop_core."
             )
+        if CORE_ACCEPTS_SERVER_ACKS:
+            # Firmware servers ACK a post or legacy command with 4 bytes along
+            # the saved return path, not a chat node's PATH return.
+            handler_kwargs["server_acks"] = True
         handler = TextMessageHandler(**handler_kwargs)
 
         # Register by dest hash
