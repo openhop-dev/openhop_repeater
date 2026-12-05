@@ -275,6 +275,7 @@ else
     irq_pin=$(echo "$hw_config" | jq -r '.irq_pin // empty')
     txen_pin=$(echo "$hw_config" | jq -r '.txen_pin // empty')
     rxen_pin=$(echo "$hw_config" | jq -r '.rxen_pin // empty')
+    en_pin=$(echo "$hw_config" | jq -r '.en_pin // empty')
     txled_pin=$(echo "$hw_config" | jq -r '.txled_pin // empty')
     rxled_pin=$(echo "$hw_config" | jq -r '.rxled_pin // empty')
     tx_power=$(echo "$hw_config" | jq -r '.tx_power // empty')
@@ -314,6 +315,15 @@ else
     [ -n "$irq_pin" ] && sed "${SED_OPTS[@]}" "s/^  irq_pin:.*/  irq_pin: $irq_pin/" "$CONFIG_FILE"
     [ -n "$txen_pin" ] && sed "${SED_OPTS[@]}" "s/^  txen_pin:.*/  txen_pin: $txen_pin/" "$CONFIG_FILE"
     [ -n "$rxen_pin" ] && sed "${SED_OPTS[@]}" "s/^  rxen_pin:.*/  rxen_pin: $rxen_pin/" "$CONFIG_FILE"
+
+    if [ -n "$en_pin" ]; then
+        if sed -n '/^sx1262:/,/^[^[:space:]#]/p' "$CONFIG_FILE" | grep -q '^  en_pin:'; then
+            sed "${SED_OPTS[@]}" "/^sx1262:/,/^[^[:space:]#]/s/^  en_pin:.*/  en_pin: $en_pin/" "$CONFIG_FILE"
+        else
+            sed "${SED_OPTS[@]}" "/^sx1262:/a\\
+  en_pin: $en_pin" "$CONFIG_FILE"
+        fi
+    fi
 
     # Handle LED pins - add if missing, update if present
     if [ -n "$txled_pin" ]; then
