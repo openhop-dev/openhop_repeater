@@ -85,3 +85,22 @@ def test_bundle_checker_rejects_incomplete_or_stale_installation(tmp_path, mutat
     )
     assert result.returncode != 0
     assert "Frontend bundle verification failed" in result.stderr
+
+
+def test_bundle_checker_rejects_uncommitted_ui_source(tmp_path):
+    import json
+
+    bundle = tmp_path / "html"
+    shutil.copytree(BUNDLE, bundle)
+    manifest_path = bundle / "frontend-build.json"
+    manifest = json.loads(manifest_path.read_text())
+    manifest["source"]["dirty"] = True
+    manifest_path.write_text(json.dumps(manifest))
+    result = subprocess.run(
+        [sys.executable, str(ROOT / "scripts/check_frontend_bundle.py"), "--root", str(bundle)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode != 0
+    assert "uncommitted UI source" in result.stderr

@@ -69,6 +69,8 @@ def check_bundle(root):
         raise ValueError("Missing full RepeaterUI source commit")
     if not re.fullmatch(r"[0-9a-f]{64}", source["package_lock_sha256"]):
         raise ValueError("Missing UI lockfile digest")
+    if source.get("dirty", False) is not False:
+        raise ValueError("Frontend was built from uncommitted UI source; commit and rebuild")
     actual = file_digests(root)
     if not actual or actual != manifest["files"]:
         raise ValueError(

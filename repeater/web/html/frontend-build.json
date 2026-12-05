@@ -70,7 +70,7 @@
   },
   "schema_version": 1,
   "source": {
-    "commit": "c4e5a81346c5d020e233307b6bc4ed911d485fa7",
+    "commit": "a0521bb4d64c0a8e43cfb7d7bdc08c6bdcaeed25",
     "package_lock_sha256": "a9da6458ed87c05a00b40fb8284afab1e749c6e777210a9401f1848e979c33cd",
     "repository": "https://github.com/openhop-dev/openHop_RepeaterUI"
   }
