@@ -192,6 +192,36 @@ async def test_keep_alive_for_first_post_leaves_second_eligible_for_push(
     assert room.get_unsynced_count(client.id.get_public_key()) == 0
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("acked", [True, False])
+async def test_keep_alive_during_push_wait_supersedes_its_outcome(tmp_path, monkeypatch, acked):
+    """firmware drops pending_ack on KEEP_ALIVE, so a late ACK or timeout of
+    that push changes nothing."""
+    monkeypatch.setattr(time, "time", lambda: 1000.25)
+    db = SQLiteHandler(tmp_path)
+    client = _FakeClient(b"C" * 32)
+    room = _make_room_server(db=db, acl=_FakeACL([client]))
+    room.global_limiter = SimpleNamespace(acquire=AsyncMock(), release=MagicMock())
+    pubkey_hex = client.id.get_public_key().hex()
+    assert db.insert_room_message("0x34", (b"A" * 32).hex(), "older", 990)
+    assert db.insert_room_message("0x34", (b"A" * 32).hex(), "pushed", 995)
+    assert db.upsert_client_sync("0x34", pubkey_hex, last_activity=1000)
+    pushed = next(p for p in db.get_room_messages("0x34") if p["post_timestamp"] == 995)
+
+    async def keep_alive_mid_wait(*args, **kwargs):
+        room.handle_keep_alive(client, 42, (990).to_bytes(4, "little"))
+        return acked
+
+    room.packet_injector.side_effect = keep_alive_mid_wait
+    with patch("repeater.handler_helpers.room_server.PacketBuilder.create_datagram"):
+        assert await room.push_post_to_client(client, pushed) is acked
+
+    state = db.get_client_sync("0x34", pubkey_hex)
+    assert state["sync_since"] == 990
+    assert state["pending_ack_crc"] == 0
+    assert state["push_failures"] == 0
+
+
 def test_legacy_timestamp_lookup_includes_posts_outside_sync_window(tmp_path):
     db = SQLiteHandler(tmp_path)
     for timestamp in [999.9, 1000.1, 1000.9, *range(1001, 1001 + MAX_UNSYNCED_POSTS)]:
@@ -403,7 +433,8 @@ def test_room_server_init_caps_max_posts_to_hard_limit():
 @pytest.mark.asyncio
 async def test_room_server_push_post_to_client_success_direct_route_sets_path_and_ack():
     db = _FakeDB()
-    db.get_client_sync.return_value = {"push_failures": 0}
+    # The real row carries the CRC the push just stored as pending.
+    db.get_client_sync.return_value = {"push_failures": 0, "pending_ack_crc": 67305985}
     injector = AsyncMock(return_value=True)
     rs = _make_room_server(db=db, injector=injector)
     rs.global_limiter = SimpleNamespace(acquire=AsyncMock(), release=MagicMock())
@@ -748,7 +779,11 @@ async def test_room_server_push_post_to_client_backoff_skip_and_timeout_path():
     injector.assert_not_awaited()
 
     # Out of backoff and send fails -> timeout handler called.
-    db.get_client_sync.return_value = {"push_failures": 1, "updated_at": time.time() - 9999}
+    db.get_client_sync.return_value = {
+        "push_failures": 1,
+        "updated_at": time.time() - 9999,
+        "pending_ack_crc": 67305985,
+    }
     with (
         patch(
             "repeater.handler_helpers.room_server.PacketBuilder._pack_timestamp_data",

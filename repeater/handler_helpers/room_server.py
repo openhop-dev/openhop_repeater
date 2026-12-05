@@ -525,6 +525,16 @@ class RoomServer:
                 # timeout, or exception during the send).
                 self.global_limiter.release()
 
+            # A KEEP_ALIVE during the wait clears the pending ACK; firmware
+            # then ignores this push's ACK or timeout, so only apply the
+            # outcome while the same push is still pending.
+            if not self._push_still_pending(client_info.id.get_public_key(), expected_ack_crc):
+                logger.debug(
+                    f"Room '{self.room_name}': Push to "
+                    f"0x{client_info.id.get_public_key()[0]:02X} superseded by KEEP_ALIVE"
+                )
+                return success
+
             if success:
                 # ACK received! Update sync state
                 await self._handle_ack_received(
@@ -547,6 +557,16 @@ class RoomServer:
         except Exception as e:
             logger.error(f"Error pushing post to client: {e}", exc_info=True)
             return False
+
+    def _push_still_pending(self, client_pubkey: bytes, expected_ack_crc: int) -> bool:
+        try:
+            state = self.db.get_client_sync(
+                room_hash=f"0x{self.room_hash:02X}", client_pubkey=client_pubkey.hex()
+            )
+        except Exception as e:
+            logger.error(f"Error reading sync state: {e}")
+            return True
+        return not state or state.get("pending_ack_crc", 0) == expected_ack_crc
 
     def reset_push_failures(self, client_pubkey: bytes) -> None:
         """An accepted request from the client lets pushes resume (firmware
