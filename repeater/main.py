@@ -862,6 +862,11 @@ class RepeaterDaemon:
             else self.config.get("radio", {})
         )
         settings = dict(config) if isinstance(config, dict) else {}
+        # The handler's live snapshot omits deployment-specific power limits.
+        limit_keys = ("max_tx_power_dbm", "max_tx_power")
+        configured = self.config.get("radio", {})
+        if isinstance(configured, dict) and not any(key in settings for key in limit_keys):
+            settings.update({key: configured[key] for key in limit_keys if key in configured})
         radio = self.radio
         if radio is None:
             return settings

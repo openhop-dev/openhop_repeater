@@ -101,19 +101,38 @@ class TestCompanionRadioCapabilities:
 
     def test_prefers_backend_declared_maximum(self):
         daemon = RepeaterDaemon.__new__(RepeaterDaemon)
-        daemon.config = {"radio_type": "sx1262"}
+        daemon.config = {"radio_type": "sx1262", "radio": {"max_tx_power_dbm": 27}}
         daemon.repeater_handler = SimpleNamespace(radio_config={})
         daemon.radio = SimpleNamespace(max_tx_power_dbm=19)
 
         assert RepeaterDaemon._get_companion_max_tx_power_dbm(daemon) == 19
 
-    def test_uses_configured_limit_when_backend_cannot_declare_one(self):
+    @pytest.mark.parametrize("limit_key", ["max_tx_power_dbm", "max_tx_power"])
+    def test_uses_configured_limit_when_backend_cannot_declare_one(self, limit_key):
         daemon = RepeaterDaemon.__new__(RepeaterDaemon)
-        daemon.config = {"radio_type": "kiss"}
-        daemon.repeater_handler = SimpleNamespace(radio_config={"max_tx_power_dbm": 15})
+        daemon.config = {"radio_type": "kiss", "radio": {"max_tx_power_dbm": 27}}
+        daemon.repeater_handler = SimpleNamespace(radio_config={limit_key: 15})
         daemon.radio = SimpleNamespace()
 
         assert RepeaterDaemon._get_companion_max_tx_power_dbm(daemon) == 15
+
+    @pytest.mark.parametrize("limit_key", ["max_tx_power_dbm", "max_tx_power"])
+    def test_configured_maximum_reaches_companion_with_reduced_handler_settings(self, limit_key):
+        daemon = RepeaterDaemon.__new__(RepeaterDaemon)
+        daemon.config = {"radio": {limit_key: 27, "tx_power": 22}}
+        daemon.repeater_handler = SimpleNamespace(radio_config={"tx_power": 14})
+        daemon.radio = SimpleNamespace(tx_power=14)
+        bridge = CompanionBridge(
+            LocalIdentity(),
+            AsyncMock(return_value=True),
+            radio_settings_getter=daemon._get_companion_radio_settings,
+            max_tx_power_getter=daemon._get_companion_max_tx_power_dbm,
+        )
+
+        assert bridge.get_max_tx_power_dbm() == 27
+        assert bridge.get_radio_params()["tx_power_dbm"] == 14
+        assert daemon._get_companion_radio_settings()[limit_key] == 27
+        assert daemon.repeater_handler.radio_config == {"tx_power": 14}
 
     def test_backend_class_attribute_reaches_self_info_max_tx_power(self):
         # A driver declares its limit as a class attribute (as SX1262Radio
