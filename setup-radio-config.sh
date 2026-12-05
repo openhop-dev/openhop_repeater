@@ -138,16 +138,12 @@ if [ -z "$API_RESPONSE" ]; then
     fi
 fi
 
-# Parse JSON entries - one per line, extracting each field
-SETTINGS=$(echo "$API_RESPONSE" | grep -o '{[^{}]*"title"[^{}]*"coding_rate"[^{}]*}' | sed 's/.*"title":"\([^"]*\)".*/\1/' | while read title; do
-    entry=$(echo "$API_RESPONSE" | grep -o "{[^{}]*\"title\":\"$title\"[^{}]*\"coding_rate\"[^{}]*}")
-    desc=$(echo "$entry" | sed 's/.*"description":"\([^"]*\)".*/\1/')
-    freq=$(echo "$entry" | sed 's/.*"frequency":"\([^"]*\)".*/\1/')
-    sf=$(echo "$entry" | sed 's/.*"spreading_factor":"\([^"]*\)".*/\1/')
-    bw=$(echo "$entry" | sed 's/.*"bandwidth":"\([^"]*\)".*/\1/')
-    cr=$(echo "$entry" | sed 's/.*"coding_rate":"\([^"]*\)".*/\1/')
-    echo "$title|$desc|$freq|$sf|$bw|$cr"
-done)
+# Parse API and local JSON independently of whitespace and field order.
+SETTINGS=$(printf '%s\n' "$API_RESPONSE" | jq -r '
+    .config.suggested_radio_settings.entries[]
+    | [.title, .description, .frequency, .spreading_factor, .bandwidth, .coding_rate]
+    | join("|")
+')
 
 if [ -z "$SETTINGS" ]; then
     echo "Error: Could not parse radio settings from API response"
