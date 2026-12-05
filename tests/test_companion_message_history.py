@@ -18,8 +18,11 @@ from openhop_core.companion.constants import (
     CMD_SYNC_NEXT_MESSAGE,
     RESP_CODE_NO_MORE_MESSAGES,
     RESP_CODE_SENT,
+    ADV_TYPE_REPEATER,
+    ADV_TYPE_SENSOR,
     TXT_TYPE_CLI_COMMAND,
     TXT_TYPE_CLI_DATA,
+    TXT_TYPE_PLAIN,
 )
 from openhop_core.companion.models import (
     Channel,
@@ -386,6 +389,25 @@ async def test_cli_traffic_stays_out_of_the_history(db):
     cli = {"pub_key": _PEER_KEY.hex(), "text": "password secret", "txt_type": TXT_TYPE_CLI_DATA}
     await _post(ep, "send_text", cli)
     await _frame_server(db, bridge)._handle_cmd(_frame_dm(TXT_TYPE_CLI_DATA))
+
+    await bridge.stop()
+    assert _messages(ep) == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("adv_type", [ADV_TYPE_REPEATER, ADV_TYPE_SENSOR])
+async def test_legacy_plain_text_cli_to_a_repeater_stays_out_of_the_history(db, adv_type):
+    # MeshCore repeaters and sensors still accept the CLI as TXT_TYPE_PLAIN
+    # (simple_repeater onPeerDataRecv). Such a node holds no conversation, so
+    # every direct text with it is administration and may carry a credential.
+    bridge = _bridge(db)
+    bridge.contacts.add(Contact(public_key=_PEER_KEY, name="Rpt", adv_type=adv_type))
+    ep = _endpoints(db, bridge)
+    reply = MessageEvent(_PEER_KEY, "password now: secret", 1, TXT_TYPE_PLAIN)
+    await bridge._fire_callbacks("message_event", reply)
+    cli = {"pub_key": _PEER_KEY.hex(), "text": "01|set ro.password secret", "txt_type": 0}
+    await _post(ep, "send_text", cli)
+    await _frame_server(db, bridge)._handle_cmd(_frame_dm(TXT_TYPE_PLAIN))
 
     await bridge.stop()
     assert _messages(ep) == []
