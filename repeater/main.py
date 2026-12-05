@@ -1,7 +1,6 @@
 import asyncio
 import functools
 import logging
-import math
 import os
 import signal
 import socket
@@ -51,6 +50,7 @@ from repeater.neighbors_publisher import NeighborsPublisher
 from repeater.packet_router import PacketRouter
 from repeater.region_map_builder import build_region_map, resolve_default_scope_key
 from repeater.sensors import SensorManager
+from repeater.sensors.voltage import battery_voltage_mv
 from repeater.utils_packet import create_scoped_advert_packet
 from repeater.web.http_server import HTTPStatsServer, _log_buffer
 
@@ -344,22 +344,6 @@ class RepeaterDaemon:
     async def initialize(self):
 
         logger.info(f"Initializing repeater: {self.config['repeater']['node_name']}")
-
-        # Embedders/isolated instances may explicitly prohibit service bootstrap.
-        # Only a literal true permits host service operations; default preserves
-        # packaged-install behavior without making a test depend on host layout.
-        bootstrap = (self.config.get("services") or {}).get("plugin_manager", {})
-        if isinstance(bootstrap, dict) and bootstrap.get("enabled", True) is True:
-            try:
-                from repeater.service_utils import ensure_plugin_manager_service
-
-                ok, msg = ensure_plugin_manager_service()
-                if ok:
-                    logger.info("Plugin-manager bootstrap: %s", msg)
-                else:
-                    logger.warning("Plugin-manager bootstrap: %s", msg)
-            except Exception as exc:  # pragma: no cover - defensive safeguard
-                logger.warning("Plugin-manager bootstrap check raised an exception: %s", exc)
 
         # -----------------------------------------------
         # Get the actual Network IP Address
@@ -871,6 +855,11 @@ class RepeaterDaemon:
             else self.config.get("radio", {})
         )
         settings = dict(config) if isinstance(config, dict) else {}
+        # The handler's live snapshot omits deployment-specific power limits.
+        limit_keys = ("max_tx_power_dbm", "max_tx_power")
+        configured = self.config.get("radio", {})
+        if isinstance(configured, dict) and not any(key in settings for key in limit_keys):
+            settings.update({key: configured[key] for key in limit_keys if key in configured})
         radio = self.radio
         if radio is None:
             return settings
@@ -885,6 +874,10 @@ class RepeaterDaemon:
             value = getattr(radio, attr, None)
             if value is not None:
                 settings[config_key] = value
+        actual_power = getattr(radio, "tx_power_actual", None)
+        if isinstance(actual_power, int):
+            settings["tx_power_requested"] = settings.get("tx_power")
+            settings["tx_power"] = actual_power
         return settings
 
     def _get_companion_max_tx_power_dbm(self):
@@ -1600,8 +1593,8 @@ class RepeaterDaemon:
         MeshCore companion clients show the battery of the device they are
         connected to. A Python repeater has no battery of its own, but a sensor
         plug-in often reports one -- an attached UPS HAT, or the battery of an
-        openHop modem the repeater is driving -- so surface the first sensor
-        publishing a usable voltage instead of always reporting 0.
+        openHop modem the repeater is driving. Prefer a usable battery reading,
+        then fall back to a sensor's bus voltage, as remote status does.
 
         Returns 0 when nothing is available, which is what clients already
         expect for a mains-powered node.
@@ -1614,34 +1607,7 @@ class RepeaterDaemon:
             logger.debug("companion battery lookup failed", exc_info=True)
             return 0
 
-        for reading in readings:
-            if not isinstance(reading, dict) or not reading.get("ok"):
-                continue
-            data = reading.get("data")
-            if not isinstance(data, dict):
-                continue
-
-            millivolts = data.get("battery_voltage_mv")
-            if millivolts is None:
-                volts = data.get("battery_voltage_v")
-                if volts is None:
-                    continue
-                try:
-                    millivolts = float(volts) * 1000.0
-                except (TypeError, ValueError):
-                    continue
-            try:
-                millivolts = float(millivolts)
-            except (TypeError, ValueError, OverflowError):
-                continue
-            if not math.isfinite(millivolts):
-                continue
-            millivolts = round(millivolts)
-
-            # The core-stats frame packs battery_mv as an unsigned 16-bit int.
-            if 0 < millivolts <= 0xFFFF:
-                return millivolts
-        return 0
+        return battery_voltage_mv(readings)
 
     async def _get_companion_stats(self, stats_type: int) -> dict:
         """Return stats dict for companion CMD_GET_STATS (format expected by frame_server + meshcore_py)."""
@@ -1658,7 +1624,7 @@ class RepeaterDaemon:
         # the time it spent on air, however many radios it spent it on.
         airtime_stats = getattr(engine, "airtime_stats", None)
         airtime = airtime_stats() if callable(airtime_stats) else engine.airtime_mgr.get_stats()
-        uptime_secs = int(time.time() - engine.start_time)
+        uptime_secs = int(engine.uptime_seconds)
         queue_len = 0
         for bridge in getattr(self, "companion_bridges", {}).values():
             queue_len += getattr(getattr(bridge, "message_queue", None), "count", 0) or 0

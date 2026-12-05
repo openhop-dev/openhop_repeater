@@ -99,7 +99,7 @@ async def controls(tmp_path, monkeypatch):
         config_path=str(path),
         _stop_requested=False,
         repeater_handler=SimpleNamespace(reload_runtime_config=reload_runtime_config),
-        radio=SimpleNamespace(configure_radio=configure_radio),
+        radio=SimpleNamespace(configure_radio=configure_radio, preamble_length=16),
         send_advert=send_advert,
     )
     manager = ConfigManager(str(path), config, daemon)

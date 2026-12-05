@@ -5039,6 +5039,7 @@ class APIEndpoints:
             "bandwidth": 62500,          # Bandwidth in Hz (valid: 7.8, 10.4, 15.6, 20.8, 31.25, 41.7, 62.5, 125, 250, 500 kHz)
             "spreading_factor": 8,       # Spreading factor (5-12)
             "coding_rate": 8,            # Coding rate (5-8 for 4/5 to 4/8)
+            "preamble_length": 32,       # Preamble length (1-255 whole symbols)
             "tx_delay_factor": 1.0,      # Flood TX delay airtime multiplier (0.0-5.0)
             "direct_tx_delay_factor": 0.5,  # Direct TX delay airtime multiplier (0.0-5.0)
             "rx_delay_base": 0.0,        # RX delay base (>= 0)
@@ -5139,6 +5140,13 @@ class APIEndpoints:
                         self.config["radio"] = {}
                     self.config["radio"][key] = value
 
+            if "preamble_length" in data:
+                preamble = float(data["preamble_length"])
+                if not 1 <= preamble <= 255 or not preamble.is_integer():
+                    return self._error("Preamble length must be 1-255 whole symbols")
+                _set_radio_param("preamble_length", int(preamble))
+                applied.append(f"preamble={int(preamble)}")
+
             # Update TX power (up to 30 dBm for high-power radios)
             if "tx_power" in data:
                 power = int(data["tx_power"])
@@ -5150,9 +5158,9 @@ class APIEndpoints:
             # Update frequency (in Hz)
             if "frequency" in data:
                 freq = float(data["frequency"])
-                if freq < 100_000_000 or freq > 1_000_000_000:
+                if not 100_000_000 <= freq <= 1_000_000_000:
                     return self._error("Frequency must be 100-1000 MHz")
-                _set_radio_param("frequency", freq)
+                _set_radio_param("frequency", round(freq))
                 applied.append(f"freq={freq / 1_000_000:.3f}MHz")
 
             # Update bandwidth (in Hz)
@@ -5313,6 +5321,7 @@ class APIEndpoints:
                 "bandwidth",
                 "spreading_factor",
                 "coding_rate",
+                "preamble_length",
             }
             radio_changed = any(field in data for field in radio_fields)
             if radio_changed and (target_entry is None or target_is_default):
@@ -9273,6 +9282,10 @@ class APIEndpoints:
                     if ik and isinstance(ik, str) and ik != "*** REDACTED ***":
                         try:
                             value["identity_key"] = bytes.fromhex(ik)
+                            if value["identity_key"] != self.config.get("repeater", {}).get(
+                                "identity_key"
+                            ):
+                                restart_required = True
                         except ValueError:
                             logger.warning("Config import: invalid identity_key hex, skipping")
                             value.pop("identity_key", None)
@@ -9327,6 +9340,7 @@ class APIEndpoints:
                     "mqtt_brokers",
                     "letsmesh",
                     "mcp",
+                    "identities",
                 }:
                     restart_required = True
 

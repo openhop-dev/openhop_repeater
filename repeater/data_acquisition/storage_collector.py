@@ -198,7 +198,7 @@ class StorageCollector:
                 "queue_len": 0,
             }
 
-        uptime_secs = int(time.time() - self.repeater_handler.start_time)
+        uptime_secs = int(self.repeater_handler.uptime_seconds)
 
         # Get airtime stats -- the node's, not the default radio's channel, so
         # a bridge's stored history covers every radio it transmits on.
@@ -423,7 +423,7 @@ class StorageCollector:
         """
         system_stats: Dict[str, Any] = {
             "uptime_seconds": (
-                time.time() - self.repeater_handler.start_time if self.repeater_handler else 0
+                self.repeater_handler.uptime_seconds if self.repeater_handler else 0
             ),
             "mode": self.config.get("repeater", {}).get("mode", "forward"),
         }

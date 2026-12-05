@@ -14,7 +14,6 @@ def config():
         "repeater": {"node_name": "synthetic-lifecycle"},
         "logging": {"level": "CRITICAL"},
         "http": {"enabled": False},
-        "services": {"plugin_manager": {"enabled": False}},
     }
 
 
@@ -33,18 +32,18 @@ async def test_disabled_web_never_constructs_auth_or_generates_keys():
 
 
 @pytest.mark.asyncio
-async def test_explicit_plugin_service_opt_out_before_any_side_effect():
+async def test_initialization_never_bootstraps_host_services():
     class StopBeforeDevices(BaseException):
         pass
 
     daemon = RepeaterDaemon(config(), radio=object())
     with (
-        patch("repeater.service_utils.ensure_plugin_manager_service") as ensure,
+        patch("repeater.service_utils.subprocess.run") as host_command,
         patch("repeater.main.socket.gethostname", side_effect=StopBeforeDevices),
     ):
         with pytest.raises(StopBeforeDevices):
             await daemon.initialize()
-    ensure.assert_not_called()
+    host_command.assert_not_called()
 
 
 def test_safe_mcp_health_does_not_echo_inactive_invalid_config():

@@ -214,6 +214,15 @@ migrate_legacy_paths() {
     migrate_one_path "$LEGACY_PYMC_INSTALL_DIR" "$INSTALL_DIR" "install"
 }
 
+ensure_service_account() {
+    if ! getent group "$SERVICE_USER" >/dev/null 2>&1; then
+        groupadd --system "$SERVICE_USER" || return 1
+    fi
+    if ! id "$SERVICE_USER" &>/dev/null; then
+        useradd --system --gid "$SERVICE_USER" --home "$DATA_DIR" --shell /sbin/nologin "$SERVICE_USER" || return 1
+    fi
+}
+
 ensure_service_user_home() {
     local current_home
 
@@ -636,9 +645,7 @@ install_repeater() {
     echo ""
     
     echo ">>> Creating service user..."
-    if ! id "$SERVICE_USER" &>/dev/null; then
-        useradd --system --home "$DATA_DIR" --shell /sbin/nologin "$SERVICE_USER"
-    fi
+    ensure_service_account || return 1
     ensure_service_user_home
 
     disable_legacy_services
@@ -1198,6 +1205,7 @@ upgrade_repeater() {
 
     echo "[2/9] Ensuring required directories..."
     mkdir -p "$INSTALL_DIR" "$CONFIG_DIR" "$LOG_DIR" "$DATA_DIR"
+    ensure_service_account || return 1
     ensure_service_user_home
 
     echo "[3/9] Backing up configuration..."

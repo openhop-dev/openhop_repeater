@@ -62,6 +62,7 @@ def test_status_owner_only_reads_fixed_cached_scalars():
     handler = RepeaterHandler.__new__(RepeaterHandler)
     handler.config = {"repeater": {"mode": "invalid", "identity_key": "private", "latitude": 99}}
     handler.start_time = time.time() - 10
+    handler._start_monotonic = time.monotonic() - 10
     handler.rx_count, handler.forwarded_count, handler.dropped_count = 7, 3, 4
     handler.airtime_budgets = AirtimeBudgets({})
     handler.airtime_budgets.default.record_tx(12.5)
@@ -117,6 +118,7 @@ def synthetic_daemon():
         }
     }
     handler.start_time = time.time() - 60
+    handler._start_monotonic = time.monotonic() - 60
     handler.rx_count, handler.forwarded_count, handler.dropped_count = 7, 3, 4
     handler.airtime_budgets = AirtimeBudgets({})
     handler.storage = None
