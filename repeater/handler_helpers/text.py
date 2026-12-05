@@ -720,7 +720,9 @@ class TextHelper:
                             )
 
                             logger.info(
-                                f"Room '{identity_name}': CLI command from 0x{src_hash:02X}: {message_text[:50]} -> {reply[:100]}"
+                                f"Room '{identity_name}': CLI command from 0x{src_hash:02X}: "
+                                f"{_redact_password(message_text)[:50]} -> "
+                                f"{_redact_password(message_text, reply)[:100]}"
                             )
 
                             # Send reply back to sender

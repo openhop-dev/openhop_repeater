@@ -1,4 +1,5 @@
 import asyncio
+import logging
 import struct
 import time
 from types import SimpleNamespace
@@ -772,6 +773,23 @@ async def test_room_dispatches_on_type_not_text(txt_type, is_command):
 
     assert room.cli.handle_command.called is is_command
     assert room.add_post.await_count == (0 if is_command else 1)
+
+
+@pytest.mark.asyncio
+async def test_room_password_command_is_redacted_in_the_log(caplog):
+    helper, room = _room_helper()
+    room.cli.handle_command = MagicMock(return_value="OK - hunter2")
+
+    with caplog.at_level(logging.INFO):
+        await _deliver(
+            helper,
+            _TxtPacket("set ro.password hunter2", 1, sender_timestamp=100),
+            identity_type="room_server",
+            name="room",
+        )
+
+    assert room.cli.handle_command.called
+    assert "hunter2" not in caplog.text
 
 
 @pytest.mark.asyncio
