@@ -14,6 +14,7 @@ from openhop_core.protocol.constants import (
     ROUTE_TYPE_TRANSPORT_FLOOD,
 )
 
+from repeater import service_utils
 from repeater.companion.constants import STATS_TYPE_CORE, STATS_TYPE_PACKETS, STATS_TYPE_RADIO
 from repeater.exceptions import ConfigurationError
 from repeater.identity_manager import IdentityConfigurationError
@@ -39,6 +40,32 @@ def _base_config():
         },
         "logging": {"level": "INFO"},
     }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("uid", [0, 1000], ids=["root", "service-account"])
+async def test_initialize_does_not_provision_system_services(monkeypatch, uid):
+    daemon = RepeaterDaemon(_base_config())
+
+    class StopBeforeRadio(BaseException):
+        """Stop at the hardware boundary without running radios or other services."""
+
+    monkeypatch.setattr("repeater.main.socket.gethostname", lambda: "test-node")
+    monkeypatch.setattr("repeater.main.socket.gethostbyname", lambda _: "192.0.2.1")
+    monkeypatch.setattr("repeater.main.build_radio_stack", MagicMock(side_effect=StopBeforeRadio))
+    monkeypatch.setattr(service_utils, "is_container", lambda: False)
+    monkeypatch.setattr(service_utils, "is_buildroot", lambda: False)
+    monkeypatch.setattr(service_utils.os, "geteuid", lambda: uid)
+    monkeypatch.setattr(service_utils.os.path, "isfile", lambda _: True)
+    monkeypatch.setattr(service_utils.os.path, "exists", lambda _: False)
+    monkeypatch.setattr(service_utils.shutil, "which", lambda name: f"/usr/bin/{name}")
+    run = MagicMock(return_value=SimpleNamespace(returncode=0, stdout="/packaged/service"))
+    monkeypatch.setattr(service_utils.subprocess, "run", run)
+
+    with pytest.raises(StopBeforeRadio):
+        await daemon.initialize()
+
+    run.assert_not_called()
 
 
 @pytest.mark.asyncio
