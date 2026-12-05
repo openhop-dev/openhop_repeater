@@ -498,15 +498,14 @@ class RoomServer:
             await self.global_limiter.acquire()
             try:
                 # A KEEP_ALIVE may have moved the cursor while this push waited
-                # for the limiter: write the current one, and drop a post the
-                # client now reports it has.
+                # for the limiter, so the selection is stale.
                 fresh = self.db.get_client_sync(
                     room_hash=f"0x{self.room_hash:02X}",
                     client_pubkey=client_info.id.get_public_key().hex(),
                 )
-                if fresh:
-                    current_sync_since = fresh.get("sync_since", current_sync_since)
-                if post["post_timestamp"] <= (current_sync_since or 0):
+                if fresh and fresh.get("sync_since", current_sync_since) != current_sync_since:
+                    # Moved either way: this post may no longer be the next
+                    # one, so leave it for the next sync pass to reselect.
                     return False
                 # Update client sync state with pending ACK. Done under the lock
                 # so the ACK-timeout clock starts when the send actually begins,

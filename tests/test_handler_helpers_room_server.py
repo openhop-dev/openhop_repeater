@@ -247,6 +247,30 @@ async def test_keep_alive_while_push_waits_for_the_limiter_wins(tmp_path, monkey
     assert state["push_failures"] == 0
 
 
+@pytest.mark.asyncio
+async def test_keep_alive_rewind_while_push_waits_drops_the_stale_post(tmp_path, monkeypatch):
+    monkeypatch.setattr(time, "time", lambda: 1020.25)
+    db = SQLiteHandler(tmp_path)
+    client = _FakeClient(b"C" * 32)
+    room = _make_room_server(db=db, acl=_FakeACL([client]))
+    pubkey_hex = client.id.get_public_key().hex()
+    for ts in (990, 995, 1000, 1010):
+        assert db.insert_room_message("0x34", (b"A" * 32).hex(), f"p{ts}", ts)
+    assert db.upsert_client_sync("0x34", pubkey_hex, sync_since=1000, last_activity=1020)
+    queued = next(p for p in db.get_room_messages("0x34") if p["post_timestamp"] == 1010)
+
+    async def rewind_then_acquire():
+        room.handle_keep_alive(client, 42, (990).to_bytes(4, "little"))
+
+    room.global_limiter = SimpleNamespace(
+        acquire=AsyncMock(side_effect=rewind_then_acquire), release=MagicMock()
+    )
+    assert await room.push_post_to_client(client, queued) is False
+
+    room.packet_injector.assert_not_awaited()
+    assert db.get_client_sync("0x34", pubkey_hex)["sync_since"] == 990
+
+
 def test_keep_alive_keeps_an_acknowledged_legacy_cursor(tmp_path):
     db = SQLiteHandler(tmp_path)
     client = _FakeClient(b"C" * 32)
