@@ -378,3 +378,11 @@ def test_password_commands_are_redacted_in_debug_logs(caplog):
         _run(cli, "01|set ro.password hunter2")
     assert caplog.records
     assert "hunter2" not in caplog.text
+
+
+def test_advert_loc_failed_save_keeps_the_previous_policy():
+    cli, cfg = _cli()
+    assert _run(cli, "set advert.loc none") == "OK"
+    cli.config_manager.save_to_file.return_value = False
+    assert _run(cli, "set advert.loc share") == "Error: Failed to save config"
+    assert cfg["repeater"]["advert_loc_policy"] == "none"

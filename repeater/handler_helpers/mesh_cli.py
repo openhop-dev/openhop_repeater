@@ -886,8 +886,17 @@ class MeshCLI:
                 else:
                     settings = self.repeater_config
                     sections = ["repeater"]
+                # The config is saved from the live dict, so it changes
+                # first; a failed save puts it back, or the next advert
+                # could share a position the error said was not set.
+                had_previous = "advert_loc_policy" in settings
+                previous = settings.get("advert_loc_policy")
                 settings["advert_loc_policy"] = policy
                 if not self._save_config_and_apply(sections):
+                    if had_previous:
+                        settings["advert_loc_policy"] = previous
+                    else:
+                        settings.pop("advert_loc_policy", None)
                     return "Error: Failed to save config"
                 return "OK"
 
