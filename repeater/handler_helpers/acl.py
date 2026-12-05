@@ -163,8 +163,6 @@ def _sweep_leftovers(store, label: str, current_key: Optional[str]) -> None:
         logger.info(f"Swept {swept} leftover ACL entr{'y' if swept == 1 else 'ies'} of '{label}'")
 
 
-
-
 def _wire_password(value: Optional[str]) -> str:
     """The read-only password as a client can send it.
 
@@ -173,6 +171,8 @@ def _wire_password(value: Optional[str]) -> str:
     bytes. Cut at a codepoint boundary.
     """
     return str(value or "").encode("utf-8")[:15].decode("utf-8", errors="ignore")
+
+
 class ClientInfo:
     """Represents an authenticated client in the access control list."""
 
