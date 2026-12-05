@@ -7,7 +7,12 @@ from unittest.mock import AsyncMock
 import pytest
 from openhop_core import LocalIdentity
 from openhop_core.protocol import Identity
-from openhop_core.protocol.cayenne_lpp import encode_temperature, encode_voltage
+from openhop_core.protocol.cayenne_lpp import (
+    encode_barometric_pressure,
+    encode_relative_humidity,
+    encode_temperature,
+    encode_voltage,
+)
 from openhop_core.protocol.constants import (
     PH_ROUTE_MASK,
     ROUTE_TYPE_DIRECT,
@@ -151,6 +156,26 @@ def test_delta_is_strict_and_snapshots_every_monitored_value():
     # Both baselines moved (to 0.4 V and 1.5 C), not just the temperature.
     assert telem_has_changed(c, encode_voltage(1, 0.8) + encode_temperature(2, 1.5)) is False
     assert telem_has_changed(c, encode_voltage(1, 1.0) + encode_temperature(2, 1.5)) is True
+
+
+def test_pressure_after_one_byte_humidity_is_found():
+    """A BME sensor emits 1-byte humidity, then pressure. Walking at the
+    table's 2-byte humidity width (firmware) misses the pressure."""
+    c = _client()
+    c.telem_min_deltas = bytes([1, 115]) + (5).to_bytes(2, "big")  # 0.5 hPa
+    bme = encode_relative_humidity(1, 40.0) + encode_barometric_pressure(1, 1000.0)
+    assert telem_has_changed(c, bme) is True
+    assert telem_has_changed(c, bme) is False
+    bme = encode_relative_humidity(1, 40.0) + encode_barometric_pressure(1, 1001.0)
+    assert telem_has_changed(c, bme) is True
+
+
+def test_humidity_delta_reads_the_one_byte_wire_value():
+    c = _client()
+    c.telem_min_deltas = bytes([1, 104]) + (20).to_bytes(2, "big")  # 2.0 % (table units)
+    assert telem_has_changed(c, encode_relative_humidity(1, 50.0)) is True
+    assert telem_has_changed(c, encode_relative_humidity(1, 51.5)) is False
+    assert telem_has_changed(c, encode_relative_humidity(1, 52.5)) is True
 
 
 def test_missing_value_counts_as_zero():

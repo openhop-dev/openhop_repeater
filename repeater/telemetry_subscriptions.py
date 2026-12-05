@@ -61,7 +61,8 @@ _LPP_GPS = 136
 _LPP_POLYLINE = 240
 
 # LPPData::getDataSize. Firmware lists relative humidity as 2 bytes here,
-# though its encoder writes 1; the walk follows these tables, so it does too.
+# though its encoder writes 1. A subscription's min_deltas are encoded with
+# this table, so they are read with it too.
 _SIZE = {
     _LPP_GPS: 9,
     _LPP_POLYLINE: 8,
@@ -115,6 +116,13 @@ _SIGNED = {
 }
 
 
+# What the LPP encoders actually write, where it differs from the table:
+# relative humidity is 1 byte of 0.5 %. Firmware's findTelemValue walks the
+# emitted telemetry with the table, so a BME sensor's pressure after its
+# humidity is never found there; here the telemetry is walked as written.
+_WIRE_SPEC = {_LPP_RELATIVE_HUMIDITY: (1, 2, False)}
+
+
 def _f32(value: float) -> float:
     return struct.unpack("<f", struct.pack("<f", value))[0]
 
@@ -123,9 +131,13 @@ def _spec(lpp_type: int) -> Tuple[int, int, bool]:
     return _SIZE.get(lpp_type, 1), _MULT.get(lpp_type, 1), lpp_type in _SIGNED
 
 
-def _get_float(buf: bytes, offset: int, lpp_type: int) -> float:
+def _wire_spec(lpp_type: int) -> Tuple[int, int, bool]:
+    return _WIRE_SPEC.get(lpp_type) or _spec(lpp_type)
+
+
+def _get_float(buf: bytes, offset: int, lpp_type: int, spec=None) -> float:
     """LPPData::getFloat; bytes past the end read as zero (bounded parse)."""
-    size, mult, signed = _spec(lpp_type)
+    size, mult, signed = spec or _spec(lpp_type)
     raw = bytes(buf[offset : offset + size]).ljust(size, b"\x00")
     value = int.from_bytes(raw, "big")
     sign = 1
@@ -153,15 +165,18 @@ def _put_float(dest: bytearray, offset: int, value: float, lpp_type: int) -> Non
 
 
 def find_telem_value(buf: bytes, channel: int, lpp_type: int, default: float = 0.0) -> float:
-    """firmware ``findTelemValue``: the first ``(channel, type)`` entry, else ``default``."""
+    """firmware ``findTelemValue``: the first ``(channel, type)`` entry, else ``default``.
+
+    Walks ``buf`` at the widths the encoders write (see ``_WIRE_SPEC``).
+    """
     i = 0
     while i + 2 < len(buf):
         ch, t = buf[i], buf[i + 1]
         i += 2
-        size = _spec(t)[0]
+        spec = _wire_spec(t)
         if ch == channel and t == lpp_type:
-            return _get_float(buf, i, t)
-        i += size
+            return _get_float(buf, i, t, spec)
+        i += spec[0]
     return default
 
 
