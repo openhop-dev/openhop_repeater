@@ -9,6 +9,7 @@ airtime duty-cycle, TX mode (forward/monitor/no_tx), and config reloading.
 import asyncio
 import base64
 import logging
+import struct
 import time
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -135,6 +136,47 @@ def _make_handler_with_hash(local_hash_bytes: bytes):
 def handler():
     """Create a RepeaterHandler with mocked external dependencies."""
     return _make_handler_with_hash(bytes([LOCAL_HASH]))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("wall_start,wall_now", [(1000, 1_700_000_000), (1_700_000_000, 1000)])
+async def test_uptime_reports_elapsed_time_after_wall_clock_correction(
+    monkeypatch, wall_start, wall_now
+):
+    from repeater.companion.constants import STATS_TYPE_CORE
+    from repeater.data_acquisition.storage_collector import StorageCollector
+    from repeater.handler_helpers.protocol_request import ProtocolRequestHelper
+    from repeater.main import RepeaterDaemon
+
+    clock = {"wall": wall_start, "monotonic": 500.0}
+    monkeypatch.setattr(time, "time", lambda: clock["wall"])
+    monkeypatch.setattr(time, "monotonic", lambda: clock["monotonic"])
+    engine = _make_handler_with_hash(bytes([LOCAL_HASH]))
+    engine.storage = None
+    clock.update(wall=wall_now, monotonic=620.25)
+
+    assert engine.start_time == wall_start
+    assert engine.get_stats()["uptime_seconds"] == 120.25
+    daemon = RepeaterDaemon(engine.config, radio=engine.dispatcher.radio)
+    daemon.repeater_handler = engine
+    assert (await daemon._get_companion_stats(STATS_TYPE_CORE))["uptime_secs"] == 120
+
+    remote = ProtocolRequestHelper(identity_manager=None, engine=engine)
+    assert struct.unpack_from("<I", remote._handle_get_status(None, 0, b""), 20)[0] == 120
+
+    # Exercise the MQTT and WebSocket producers without constructing storage or threads.
+    collector = StorageCollector.__new__(StorageCollector)
+    collector.repeater_handler = engine
+    collector.config = engine.config
+    collector.modem_status_getter = None
+    collector._last_noise_floor_dbm = None
+    collector.advert_stats_getter = None
+    collector._stats_broadcast_seq = 1  # This beat does not run SQL aggregates.
+    collector.websocket_broadcast_stats = MagicMock()
+    assert collector._get_live_stats()["uptime_secs"] == 120
+    collector._broadcast_stats_once()
+    payload = collector.websocket_broadcast_stats.call_args.args[0]
+    assert payload["system_stats"]["uptime_seconds"] == 120.25
 
 
 def _make_flood_packet(

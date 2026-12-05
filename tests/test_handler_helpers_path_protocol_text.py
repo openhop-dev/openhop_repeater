@@ -336,7 +336,7 @@ async def test_protocol_request_process_exception_returns_false():
 
 def test_protocol_request_handle_get_status_builds_56_byte_payload():
     engine = SimpleNamespace(
-        start_time=time.time() - 120,
+        uptime_seconds=120,
         rx_count=7,
         forwarded_count=5,
         sent_flood_count=2,
@@ -380,7 +380,7 @@ def _status_recv_errors(engine, radio) -> int:
 
 def _status_engine(**overrides) -> SimpleNamespace:
     engine = SimpleNamespace(
-        start_time=time.time() - 120,
+        uptime_seconds=120,
         rx_count=7,
         forwarded_count=5,
         sent_flood_count=2,

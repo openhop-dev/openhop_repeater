@@ -242,6 +242,7 @@ class RepeaterHandler(BaseHandler):
         self.recent_packets = deque(maxlen=self.max_recent_packets)
         self._recent_hash_index = {}
         self.start_time = time.time()
+        self._start_monotonic = time.monotonic()
         # Flood/direct and duplicate counters (for GET_STATUS / firmware RepeaterStats)
         self.recv_flood_count = 0
         self.recv_direct_count = 0
@@ -2509,11 +2510,16 @@ class RepeaterHandler(BaseHandler):
             counts[radio_id] = int(getattr(radio, "crc_error_count", 0) or 0)
         return counts
 
+    @property
+    def uptime_seconds(self) -> float:
+        """Elapsed runtime unaffected by wall-clock corrections."""
+        return time.monotonic() - self._start_monotonic
+
     def get_stats(self) -> dict:
         runtime_config = normalize_modem_config(self.config, warn=False)
         redact_modem_tokens_in_place(runtime_config)
 
-        uptime_seconds = time.time() - self.start_time
+        uptime_seconds = self.uptime_seconds
 
         # Get config sections
         repeater_config = self.config.get("repeater", {})

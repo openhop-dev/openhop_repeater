@@ -50,7 +50,7 @@ def _make_collector() -> StorageCollector:
     collector.websocket_broadcast_packet = MagicMock()
     collector.websocket_broadcast_stats = MagicMock()
     collector.websocket_has_connected_clients = MagicMock(return_value=True)
-    collector.repeater_handler = SimpleNamespace(start_time=100.0)
+    collector.repeater_handler = SimpleNamespace(uptime_seconds=60.0)
     return collector
 
 
@@ -120,7 +120,7 @@ def test_broadcast_decimates_the_packet_stats_aggregate():
 def test_broadcast_carries_the_sidebar_vitals():
     collector = _make_collector()
     collector.repeater_handler = SimpleNamespace(
-        start_time=0.0,
+        uptime_seconds=60.0,
         airtime_mgr=SimpleNamespace(get_stats=lambda: {"utilization_percent": 20.0}),
     )
     collector._last_noise_floor_dbm = -107.1

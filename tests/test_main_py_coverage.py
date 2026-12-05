@@ -154,7 +154,7 @@ async def test_get_companion_stats_core_radio_packets_and_unknown():
     daemon = RepeaterDaemon(_base_config(), radio=object())
     engine = SimpleNamespace(
         airtime_mgr=SimpleNamespace(get_stats=lambda: {"total_airtime_ms": 5000}),
-        start_time=0,
+        uptime_seconds=100,
         get_cached_noise_floor=lambda: -110,
         rx_count=7,
         forwarded_count=4,
@@ -169,8 +169,7 @@ async def test_get_companion_stats_core_radio_packets_and_unknown():
         radio=SimpleNamespace(get_last_rssi=lambda: -70, get_last_snr=lambda: 4.5)
     )
 
-    with patch("time.time", return_value=100):
-        core = await daemon._get_companion_stats(STATS_TYPE_CORE)
+    core = await daemon._get_companion_stats(STATS_TYPE_CORE)
     assert core["queue_len"] == 5
     assert core["uptime_secs"] == 100
 

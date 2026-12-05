@@ -1619,7 +1619,7 @@ class RepeaterDaemon:
         # the time it spent on air, however many radios it spent it on.
         airtime_stats = getattr(engine, "airtime_stats", None)
         airtime = airtime_stats() if callable(airtime_stats) else engine.airtime_mgr.get_stats()
-        uptime_secs = int(time.time() - engine.start_time)
+        uptime_secs = int(engine.uptime_seconds)
         queue_len = 0
         for bridge in getattr(self, "companion_bridges", {}).values():
             queue_len += getattr(getattr(bridge, "message_queue", None), "count", 0) or 0

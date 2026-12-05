@@ -185,11 +185,7 @@ class ProtocolRequestHelper:
         readings = self._get_sensor_readings()
         batt = battery_voltage_mv(readings)
 
-        # Uptime: use engine start_time when available (fixes wrong "20521 days" from time.time())
-        if self.engine and hasattr(self.engine, "start_time"):
-            total_up_time_secs = int(time.time() - self.engine.start_time)
-        else:
-            total_up_time_secs = 0
+        total_up_time_secs = int(getattr(self.engine, "uptime_seconds", 0))
 
         # Radio: noise floor, last RSSI, last SNR (firmware stores SNR × 4)
         if self.radio:
