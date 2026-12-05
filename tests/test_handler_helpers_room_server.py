@@ -221,6 +221,47 @@ async def test_keep_alive_during_push_wait_supersedes_its_outcome(tmp_path, monk
     assert state["push_failures"] == 0
 
 
+@pytest.mark.asyncio
+async def test_keep_alive_while_push_waits_for_the_limiter_wins(tmp_path, monkeypatch):
+    monkeypatch.setattr(time, "time", lambda: 1000.25)
+    db = SQLiteHandler(tmp_path)
+    client = _FakeClient(b"C" * 32)
+    room = _make_room_server(db=db, acl=_FakeACL([client]))
+    pubkey_hex = client.id.get_public_key().hex()
+    assert db.insert_room_message("0x34", (b"A" * 32).hex(), "pushed", 995)
+    assert db.upsert_client_sync("0x34", pubkey_hex, sync_since=990, last_activity=1000)
+    pushed = db.get_room_messages("0x34")[0]
+
+    async def keep_alive_then_acquire():
+        room.handle_keep_alive(client, 42, (995).to_bytes(4, "little"))
+
+    room.global_limiter = SimpleNamespace(
+        acquire=AsyncMock(side_effect=keep_alive_then_acquire), release=MagicMock()
+    )
+    assert await room.push_post_to_client(client, pushed) is False
+
+    room.packet_injector.assert_not_awaited()
+    room.global_limiter.release.assert_called_once()
+    state = db.get_client_sync("0x34", pubkey_hex)
+    assert state["sync_since"] == 995
+    assert state["push_failures"] == 0
+
+
+def test_keep_alive_keeps_an_acknowledged_legacy_cursor(tmp_path):
+    db = SQLiteHandler(tmp_path)
+    client = _FakeClient(b"C" * 32)
+    room = _make_room_server(db=db, acl=_FakeACL([client]))
+    pubkey_hex = client.id.get_public_key().hex()
+    assert db.insert_room_message("0x34", (b"A" * 32).hex(), "first", 1000.25)
+    assert db.insert_room_message("0x34", (b"A" * 32).hex(), "second", 1000.75)
+    assert db.upsert_client_sync("0x34", pubkey_hex, sync_since=1000.75, last_activity=1000)
+
+    room.handle_keep_alive(client, 42, (1000).to_bytes(4, "little"))
+
+    assert db.get_client_sync("0x34", pubkey_hex)["sync_since"] == 1000.75
+    assert room.get_unsynced_count(client.id.get_public_key()) == 0
+
+
 def test_legacy_timestamp_lookup_includes_posts_outside_sync_window(tmp_path):
     db = SQLiteHandler(tmp_path)
     for timestamp in [999.9, 1000.1, 1000.9, *range(1001, 1001 + MAX_UNSYNCED_POSTS)]:

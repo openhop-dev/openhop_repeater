@@ -497,6 +497,17 @@ class RoomServer:
             # not, and the send path always does, free it exactly once.
             await self.global_limiter.acquire()
             try:
+                # A KEEP_ALIVE may have moved the cursor while this push waited
+                # for the limiter: write the current one, and drop a post the
+                # client now reports it has.
+                fresh = self.db.get_client_sync(
+                    room_hash=f"0x{self.room_hash:02X}",
+                    client_pubkey=client_info.id.get_public_key().hex(),
+                )
+                if fresh:
+                    current_sync_since = fresh.get("sync_since", current_sync_since)
+                if post["post_timestamp"] <= (current_sync_since or 0):
+                    return False
                 # Update client sync state with pending ACK. Done under the lock
                 # so the ACK-timeout clock starts when the send actually begins,
                 # not before the inter-message gap has elapsed.
@@ -606,7 +617,19 @@ class RoomServer:
         force_since = int.from_bytes(since_bytes, "little")
         updates = {"pending_ack_crc": 0}
         if force_since > 0:
-            updates["sync_since"] = self._stored_post_timestamp(force_since)
+            since = self._stored_post_timestamp(force_since)
+            # A legacy fractional cursor already past the first post in the
+            # reported second stays: those posts were acknowledged.
+            try:
+                state = self.db.get_client_sync(
+                    room_hash=f"0x{self.room_hash:02X}", client_pubkey=client_pubkey.hex()
+                )
+            except Exception:
+                state = None
+            current = (state or {}).get("sync_since") or 0
+            if int(current) == force_since and current > since:
+                since = current
+            updates["sync_since"] = since
         try:
             self.db.upsert_client_sync(
                 room_hash=f"0x{self.room_hash:02X}",
