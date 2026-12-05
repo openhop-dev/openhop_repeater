@@ -313,3 +313,48 @@ def test_only_repeaters_take_subscriptions():
     assert {REQ_TYPE_SUBSCRIBE, REQ_TYPE_UNSUBSCRIBE} <= set(handlers(repeater))
     assert REQ_TYPE_SUBSCRIBE not in handlers(room)
     assert [ident for ident, _ in helper.subscription_targets()] == [repeater]
+
+
+@pytest.mark.asyncio
+async def test_no_live_subscription_reads_no_telemetry():
+    """With clients but no live subscription, the tick does no sensor work."""
+    f = _Fixture()
+    f.acl.clients[b"\x01" * 32] = _client()  # logged in, not subscribed
+    lapsed = f.subscriber()
+    lapsed.telem_expiry = 999
+    reads = []
+    f.pusher._telemetry_fn = lambda: reads.append(1) or f.telemetry
+
+    assert await f.pusher.tick() == 0
+    assert reads == []
+
+
+@pytest.mark.asyncio
+async def test_region_removed_while_an_earlier_push_waits_is_not_used():
+    """[fails pre-fix] A send can wait for airtime; the next subscriber must
+    see the region map as it is then, not as the tick began."""
+    f = _Fixture()
+    f.subscriber()
+    f.subscriber()
+
+    async def _slow_inject(packet, wait_for_ack=False):
+        f.region_map = RegionMap([])  # the operator removes the region meanwhile
+
+    f.injector.side_effect = _slow_inject
+    assert await f.pusher.tick() == 1
+
+
+@pytest.mark.asyncio
+async def test_subscription_lapsing_while_an_earlier_push_waits_is_skipped():
+    """[fails pre-fix] The clock is read per subscriber."""
+    clock = {"t": 1000}
+    f = _Fixture(clock=lambda: clock["t"])
+    f.subscriber()
+    second = f.subscriber()
+    second.telem_expiry = 1005
+
+    async def _slow_inject(packet, wait_for_ack=False):
+        clock["t"] = 1010
+
+    f.injector.side_effect = _slow_inject
+    assert await f.pusher.tick() == 1

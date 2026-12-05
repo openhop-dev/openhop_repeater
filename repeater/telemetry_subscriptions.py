@@ -348,29 +348,35 @@ class TelemetryPusher:
                 out.append((identity, client, acl))
         return out
 
+    @staticmethod
+    def _is_subscribed(client, now: int) -> bool:
+        return bool(
+            client.permissions
+            and client.telem_scope_region_id
+            and client.telem_min_deltas
+            and now <= client.telem_expiry
+        )
+
     async def tick(self) -> int:
         """Read telemetry once and push to every subscriber it moved. Returns pushes sent."""
-        subscribers = self._subscribers()
+        now = int(self._clock())
+        subscribers = [entry for entry in self._subscribers() if self._is_subscribed(entry[1], now)]
         if not subscribers:
             return 0
         telemetry = bytes(self._telemetry_fn() or b"")
-        region_map = self._region_map_fn()
-        now = int(self._clock())
         sent = 0
         for identity, client, acl in subscribers:
-            # An earlier send was awaited: skip an entry removed meanwhile.
+            # An earlier send was awaited, and a send can wait for airtime:
+            # skip an entry removed meanwhile, and read the subscription, the
+            # clock and the region map afresh, so a lapsed subscription or a
+            # removed or rekeyed region is not pushed under its old terms.
             if acl.get_client(client.id.get_public_key()) is not client:
                 continue
-            if (
-                not client.permissions
-                or not client.telem_scope_region_id
-                or not client.telem_min_deltas
-            ):
+            if not self._is_subscribed(client, int(self._clock())):
                 continue
+            region_map = self._region_map_fn()
             region = self._find_region(region_map, client.telem_scope_region_id)
             if region is None:
-                continue
-            if now > client.telem_expiry:
                 continue
             if not telem_has_changed(client, telemetry):
                 continue
