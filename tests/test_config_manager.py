@@ -583,3 +583,23 @@ def test_security_refresh_reports_whether_the_live_acl_took_the_passwords():
     daemon.login_helper.refresh_repeater_security = lambda cfg: True
     assert manager.refresh_repeater_security() is True
     assert ConfigManager("/tmp/config.yaml", config).refresh_repeater_security() is None
+
+
+def test_live_update_refreshes_the_acl_from_the_saved_config_under_the_lock():
+    """A late, unlocked refresh could restore a password a newer save replaced."""
+    from types import SimpleNamespace
+
+    from repeater.config_manager import _CONFIG_WRITE_LOCK
+
+    config = {"repeater": {"security": {"guest_password": "newest"}}}
+    seen = []
+    daemon = SimpleNamespace(
+        config={"repeater": {}},
+        login_helper=SimpleNamespace(
+            refresh_repeater_security=lambda cfg: seen.append(
+                (_CONFIG_WRITE_LOCK._is_owned(), cfg["repeater"]["security"]["guest_password"])
+            )
+        ),
+    )
+    ConfigManager("/tmp/config.yaml", config, daemon).live_update_daemon(["repeater"])
+    assert seen == [(True, "newest")]

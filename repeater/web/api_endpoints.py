@@ -9192,130 +9192,140 @@ class APIEndpoints:
                 except ValueError as exc:
                     return self._error(str(exc))
 
-            updated_sections = []
-            restart_required = False
+            # Merge and save in one hold of the config write lock: another
+            # writer (the CLI) saving or refreshing the login ACL in between
+            # would act on a half-imported config.
+            from repeater.config_manager import _CONFIG_WRITE_LOCK
 
-            for section, value in imported_config.items():
-                if section not in ALLOWED_SECTIONS:
-                    logger.info(f"Config import: skipping unknown section '{section}'")
-                    continue
+            with _CONFIG_WRITE_LOCK:
+                updated_sections = []
+                restart_required = False
 
-                if section == "repeater" and isinstance(value, dict):
-                    # Preserve security secrets that are redacted
-                    sec = value.get("security", {})
-                    if isinstance(sec, dict):
-                        cur_sec = self.config.get("repeater", {}).get("security", {})
-                        for field in (
-                            "admin_password",
-                            "guest_password",
-                            "ro_password",
-                            "jwt_secret",
-                        ):
-                            if sec.get(field) == "*** REDACTED ***":
-                                sec[field] = cur_sec.get(field, "")
-                    # Restore identity_key only if a real (non-redacted) hex value is provided
-                    ik = value.get("identity_key")
-                    if ik and isinstance(ik, str) and ik != "*** REDACTED ***":
-                        try:
-                            value["identity_key"] = bytes.fromhex(ik)
-                        except ValueError:
-                            logger.warning("Config import: invalid identity_key hex, skipping")
+                for section, value in imported_config.items():
+                    if section not in ALLOWED_SECTIONS:
+                        logger.info(f"Config import: skipping unknown section '{section}'")
+                        continue
+
+                    if section == "repeater" and isinstance(value, dict):
+                        # Preserve security secrets that are redacted
+                        sec = value.get("security", {})
+                        if isinstance(sec, dict):
+                            cur_sec = self.config.get("repeater", {}).get("security", {})
+                            for field in (
+                                "admin_password",
+                                "guest_password",
+                                "ro_password",
+                                "jwt_secret",
+                            ):
+                                if sec.get(field) == "*** REDACTED ***":
+                                    sec[field] = cur_sec.get(field, "")
+                        # Restore identity_key only if a real (non-redacted) hex value is provided
+                        ik = value.get("identity_key")
+                        if ik and isinstance(ik, str) and ik != "*** REDACTED ***":
+                            try:
+                                value["identity_key"] = bytes.fromhex(ik)
+                            except ValueError:
+                                logger.warning("Config import: invalid identity_key hex, skipping")
+                                value.pop("identity_key", None)
+                        else:
                             value.pop("identity_key", None)
-                    else:
-                        value.pop("identity_key", None)
-                    value.pop("identity_file", None)
+                        value.pop("identity_file", None)
 
-                if section == "identities" and isinstance(value, dict):
-                    # Preserve identity keys that are redacted
-                    for id_section in ("room_servers", "companions"):
-                        entries = value.get(id_section, []) or []
-                        cur_entries = self.config.get("identities", {}).get(id_section, []) or []
-                        cur_by_name = {e.get("name"): e for e in cur_entries}
-                        for entry in entries:
-                            if entry.get("identity_key") == "*** REDACTED ***":
-                                existing = cur_by_name.get(entry.get("name"), {})
-                                entry["identity_key"] = existing.get("identity_key", "")
+                    if section == "identities" and isinstance(value, dict):
+                        # Preserve identity keys that are redacted
+                        for id_section in ("room_servers", "companions"):
+                            entries = value.get(id_section, []) or []
+                            cur_entries = (
+                                self.config.get("identities", {}).get(id_section, []) or []
+                            )
+                            cur_by_name = {e.get("name"): e for e in cur_entries}
+                            for entry in entries:
+                                if entry.get("identity_key") == "*** REDACTED ***":
+                                    existing = cur_by_name.get(entry.get("name"), {})
+                                    entry["identity_key"] = existing.get("identity_key", "")
 
-                if section == "mqtt_brokers" and isinstance(value, dict):
-                    # Preserve broker passwords that are redacted
-                    cur_brokers = (self.config.get("mqtt_brokers") or {}).get("brokers") or []
-                    cur_by_name = {}
-                    for b in cur_brokers:
-                        if isinstance(b, dict):
-                            # A name two brokers share restores neither password.
-                            cur_by_name[b.get("name")] = {} if b.get("name") in cur_by_name else b
-                    for broker in value.get("brokers") or []:
-                        if (
-                            isinstance(broker, dict)
-                            and broker.get("password") == REDACTED_CONFIG_VALUE
-                        ):
-                            existing = cur_by_name.get(broker.get("name"), {})
-                            broker["password"] = existing.get("password", "")
+                    if section == "mqtt_brokers" and isinstance(value, dict):
+                        # Preserve broker passwords that are redacted
+                        cur_brokers = (self.config.get("mqtt_brokers") or {}).get("brokers") or []
+                        cur_by_name = {}
+                        for b in cur_brokers:
+                            if isinstance(b, dict):
+                                # A name two brokers share restores neither password.
+                                cur_by_name[b.get("name")] = (
+                                    {} if b.get("name") in cur_by_name else b
+                                )
+                        for broker in value.get("brokers") or []:
+                            if (
+                                isinstance(broker, dict)
+                                and broker.get("password") == REDACTED_CONFIG_VALUE
+                            ):
+                                existing = cur_by_name.get(broker.get("name"), {})
+                                broker["password"] = existing.get("password", "")
 
-                if section == "mqtt" and isinstance(value, dict):
-                    # Backward compatibility: treat legacy "mqtt" section as
-                    # current "mqtt_brokers" during restore.
-                    section = "mqtt_brokers"
+                    if section == "mqtt" and isinstance(value, dict):
+                        # Backward compatibility: treat legacy "mqtt" section as
+                        # current "mqtt_brokers" during restore.
+                        section = "mqtt_brokers"
 
-                if section in {
-                    "radio",
-                    "radios",
-                    "fabric",
-                    "sx1262",
-                    "ch341",
-                    "kiss",
-                    "modem_usb",
-                    "modem_tcp",
-                    "sensors",
-                    "gps",
-                    "radio_type",
-                    "mqtt_brokers",
-                    "letsmesh",
-                }:
-                    restart_required = True
+                    if section in {
+                        "radio",
+                        "radios",
+                        "fabric",
+                        "sx1262",
+                        "ch341",
+                        "kiss",
+                        "modem_usb",
+                        "modem_tcp",
+                        "sensors",
+                        "gps",
+                        "radio_type",
+                        "mqtt_brokers",
+                        "letsmesh",
+                    }:
+                        restart_required = True
 
-                if section == "radio_type":
-                    # radio_type is a top-level scalar, not a dict
-                    self.config[section] = value
-                elif section == "radios":
-                    # Multi-radio list must replace wholesale (never dict-merge).
-                    # Allow null/[] to clear multi-radio mode and fall back to
-                    # legacy top-level radio_type/radio/sx1262/....
-                    if value is None:
-                        self.config.pop("radios", None)
-                    elif isinstance(value, list):
-                        self.config["radios"] = value
-                    else:
-                        return self._error("radios must be a list or null")
-                else:
-                    if section not in self.config:
-                        self.config[section] = {}
-                    if isinstance(value, dict) and isinstance(self.config[section], dict):
-                        self.config[section].update(value)
-                    else:
+                    if section == "radio_type":
+                        # radio_type is a top-level scalar, not a dict
                         self.config[section] = value
+                    elif section == "radios":
+                        # Multi-radio list must replace wholesale (never dict-merge).
+                        # Allow null/[] to clear multi-radio mode and fall back to
+                        # legacy top-level radio_type/radio/sx1262/....
+                        if value is None:
+                            self.config.pop("radios", None)
+                        elif isinstance(value, list):
+                            self.config["radios"] = value
+                        else:
+                            return self._error("radios must be a list or null")
+                    else:
+                        if section not in self.config:
+                            self.config[section] = {}
+                        if isinstance(value, dict) and isinstance(self.config[section], dict):
+                            self.config[section].update(value)
+                        else:
+                            self.config[section] = value
 
-                updated_sections.append(section)
+                    updated_sections.append(section)
 
-            if not updated_sections:
-                return self._error("No valid configuration sections found in import")
+                if not updated_sections:
+                    return self._error("No valid configuration sections found in import")
 
-            # Keep authenticated restores closed even when restoring defaults.
-            # Partial first-run restores must still allow the existing wizard;
-            # finish provisioning once credentials have actually been supplied.
-            # setup_completed is deliberately not an importable section.
-            if request_user or not self._setup_status_from_config(self.config)[0]:
-                self.config["setup_completed"] = True
+                # Keep authenticated restores closed even when restoring defaults.
+                # Partial first-run restores must still allow the existing wizard;
+                # finish provisioning once credentials have actually been supplied.
+                # setup_completed is deliberately not an importable section.
+                if request_user or not self._setup_status_from_config(self.config)[0]:
+                    self.config["setup_completed"] = True
 
-            # Persist and live-reload
-            self.config_manager.update_and_save(
-                updates={},  # Already applied above
-                live_update=True,
-                live_update_sections=updated_sections,
-            )
+                # Persist and live-reload
+                self.config_manager.update_and_save(
+                    updates={},  # Already applied above
+                    live_update=True,
+                    live_update_sections=updated_sections,
+                )
 
-            # Save to file (update_and_save with empty updates may not save)
-            saved = self.config_manager.save_to_file()
+                # Save to file (update_and_save with empty updates may not save)
+                saved = self.config_manager.save_to_file()
 
             return {
                 "success": True,
