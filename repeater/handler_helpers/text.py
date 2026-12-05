@@ -1141,7 +1141,8 @@ class TextHelper:
 
             await self._send_packet(reply_packet, wait_for_ack=False)
             logger.info(
-                f"CLI reply sent to 0x{src_hash:02X} via {route_type.upper()}: {reply_text[:50]}"
+                f"CLI reply sent to 0x{src_hash:02X} via {route_type.upper()} "
+                f"({len(reply_text)} chars)"
             )
 
         except Exception as e:

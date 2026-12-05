@@ -1298,6 +1298,35 @@ async def test_text_helper_send_cli_reply_uses_direct_path_from_client():
     helper._send_packet.assert_awaited_once_with(reply_packet, wait_for_ack=False)
 
 
+@pytest.mark.asyncio
+async def test_send_cli_reply_does_not_log_the_reply_body(caplog):
+    """`get ro.password` answers with the password; it must not reach the log."""
+    helper = TextHelper(identity_manager=MagicMock(), packet_injector=AsyncMock())
+    sender = _FakeClient(
+        pubkey=bytes([0x99]) + b"x" * 31, shared_secret=b"s" * 32, permissions=0x03
+    )
+    helper.acl_dict = {0x10: _FakeACL([sender])}
+    helper._send_packet = AsyncMock(return_value=True)
+    original_packet = SimpleNamespace(payload=bytearray([0x10, 0x99]), get_route_type=lambda: 1)
+
+    with (
+        caplog.at_level(logging.DEBUG),
+        patch(
+            "openhop_core.protocol.PacketBuilder.create_datagram",
+            return_value=SimpleNamespace(path=bytearray(), path_len=0),
+        ),
+        patch("repeater.handler_helpers.text.asyncio.sleep", new_callable=AsyncMock),
+    ):
+        await helper._send_cli_reply(
+            original_packet=original_packet,
+            reply_text="> hunter2",
+            handler_info={"identity": _FakeId(bytes([0x10]) + b"i" * 31)},
+        )
+
+    helper._send_packet.assert_awaited_once()
+    assert "hunter2" not in caplog.text
+
+
 # ---------------------------------------------------------------------------
 # Real-crypto collision integration tests (BUG-053).
 # ---------------------------------------------------------------------------
