@@ -682,7 +682,7 @@ _BME680_HEAT = {0x00: 0x2D, 0x02: 0x16, 0x04: 0xF3}
 _BME680_FIELD0 = list(bytes.fromhex("00005659C077870054878000007A79"))
 
 
-def _make_fake_bme680_bus(chip_id=0x61, measuring_reads=0, field0=None, writes=None):
+def _make_fake_bme680_bus(chip_id=0x61, measuring_reads=0, field0=None, writes=None, variant_id=0):
     data = list(field0 or _BME680_FIELD0)
 
     class _Bus:
@@ -693,6 +693,8 @@ def _make_fake_bme680_bus(chip_id=0x61, measuring_reads=0, field0=None, writes=N
         def read_byte_data(self, addr, register):
             if register == bme680_module._REG_ID:
                 return chip_id
+            if register == 0xF0:
+                return variant_id
             if register in _BME680_HEAT:
                 return _BME680_HEAT[register]
             if register == bme680_module._REG_FIELD0:
@@ -764,6 +766,43 @@ def test_bme680_sensor_without_gas_turns_heater_off(monkeypatch):
     assert reading["ok"] is True
     assert "gas_resistance_ohm" not in reading["data"]
     assert (bme680_module._REG_CTRL_GAS_0, 0x08) in writes
+
+
+@pytest.mark.parametrize("target,expected_code", [(320, 108), (400, 128), (1000, 128)])
+def test_bme680_caps_heater_target_before_calibration(monkeypatch, target, expected_code):
+    writes = []
+    _install_fake_smbus2(monkeypatch, _make_fake_bme680_bus(writes=writes))
+    monkeypatch.setattr(bme680_module.time, "sleep", lambda *_args, **_kwargs: None)
+
+    reading = BME680Sensor("env", {"settings": {"heater_temp_c": target}}).read()
+
+    assert reading["ok"] is True
+    # Bosch calc_res_heat for this calibration at 25C ambient gives 108/128.
+    assert (bme680_module._REG_RES_HEAT_0, expected_code) in writes
+
+
+@pytest.mark.parametrize("variant_id", [1, 2], ids=["bme688", "unknown-variant"])
+def test_bme680_unsupported_gas_variant_keeps_environment_readings(monkeypatch, caplog, variant_id):
+    writes = []
+    field0 = list(_BME680_FIELD0)
+    field0[14] = 0  # High-gas variants keep their gas-valid bits elsewhere.
+    _install_fake_smbus2(
+        monkeypatch, _make_fake_bme680_bus(variant_id=variant_id, field0=field0, writes=writes)
+    )
+    monkeypatch.setattr(bme680_module.time, "sleep", lambda *_args, **_kwargs: None)
+
+    reading = BME680Sensor("env").read()
+
+    assert reading["ok"] is True
+    assert reading["data"] == {
+        "temperature_c": 21.81,
+        "humidity_pct": 40.13,
+        "pressure_hpa": 1007.97,
+    }
+    assert (bme680_module._REG_CTRL_GAS_1, 0x00) in writes
+    assert (bme680_module._REG_CTRL_GAS_0, 0x08) in writes
+    assert bme680_module._REG_RES_HEAT_0 not in [register for register, _ in writes]
+    assert "gas" in caplog.text.lower() and "disabled" in caplog.text.lower()
 
 
 def test_bme680_sensor_omits_gas_when_heater_not_stable(monkeypatch):

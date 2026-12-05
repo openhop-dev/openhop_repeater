@@ -34,6 +34,8 @@ from .registry import SensorRegistry
 
 _REG_ID = 0xD0
 _CHIP_ID = 0x61
+_REG_VARIANT_ID = 0xF0
+_VARIANT_GAS_LOW = 0x00
 _REG_RESET = 0xE0
 _REG_COEFF1 = 0x89  # 25 bytes
 _REG_COEFF2 = 0xE1  # 16 bytes
@@ -153,6 +155,7 @@ def compensate(cal, adc_t, adc_p, adc_h):
 
 
 def heater_code(cal, target_c, ambient_c):
+    target_c = min(target_c, 400)  # Bosch calc_res_heat caps the target before calibration.
     var1 = cal["gh1"] / 16.0 + 49.0
     var2 = (cal["gh2"] / 32768.0) * 0.0005 + 0.00235
     var3 = cal["gh3"] / 1024.0
@@ -212,7 +215,7 @@ class BME680Sensor(SensorBase):
             "type": "number",
             "label": "Heater Temperature (degC)",
             "default": 320,
-            "help": "Gas plate target temperature",
+            "help": "Gas plate target temperature (capped at 400 degC)",
         },
         {
             "key": "heater_ms",
@@ -256,6 +259,13 @@ class BME680Sensor(SensorBase):
                 if chip_id != _CHIP_ID:
                     hint = " (0x60 is a BME280: use type bme280)" if chip_id == 0x60 else ""
                     raise RuntimeError(f"unexpected chip id 0x{chip_id:02X}{hint}")
+                variant_id = bus.read_byte_data(self.i2c_address, _REG_VARIANT_ID)
+                if variant_id != _VARIANT_GAS_LOW and self.gas:
+                    self.gas = False
+                    self.log.warning(
+                        "Unsupported BME68x gas variant 0x%02X; gas heater disabled",
+                        variant_id,
+                    )
                 self._cal = parse_calibration(
                     bus.read_i2c_block_data(self.i2c_address, _REG_COEFF1, 25),
                     bus.read_i2c_block_data(self.i2c_address, _REG_COEFF2, 16),
