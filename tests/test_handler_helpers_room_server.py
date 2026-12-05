@@ -104,10 +104,7 @@ async def test_concurrent_posts_get_consecutive_timestamps(count, monkeypatch):
     room = _make_room_server(db=db)
 
     results = await asyncio.gather(
-        *(
-            room.add_post(bytes([i]) * 32, f"post {i}", i)
-            for i in range(count - 1)
-        ),
+        *(room.add_post(bytes([i]) * 32, f"post {i}", i) for i in range(count - 1)),
         room.add_post(
             room.local_identity.get_public_key(), "server post", count, allow_server_author=True
         ),
@@ -175,7 +172,9 @@ async def test_keep_alive_for_first_post_leaves_second_eligible_for_push(
         assert await room.push_post_to_client(client, first)
         first_wire = build.call_args.kwargs["plaintext"][:4]
         room.handle_keep_alive(client, 42, first_wire)
-        assert db.get_client_sync("0x34", client.id.get_public_key().hex())["sync_since"] == first_ts
+        assert (
+            db.get_client_sync("0x34", client.id.get_public_key().hex())["sync_since"] == first_ts
+        )
         assert room.get_unsynced_count(client.id.get_public_key()) == 1
 
         monkeypatch.setattr(time, "time", lambda: 1006.5)
