@@ -1187,7 +1187,6 @@ class TextHelper:
             # getCurrentTimeUnique: two replies in one second must still
             # differ, or the second is dropped as a duplicate packet.
             timestamp = max(int(time.time()), self._last_reply_timestamp + 1)
-            self._last_reply_timestamp = timestamp
             decrypted = getattr(original_packet, "decrypted", None) or {}
             command_timestamp = decrypted.get("sender_timestamp")
             if command_timestamp is None:
@@ -1196,6 +1195,7 @@ class TextHelper:
                 # Firmware workaround: the reply's timestamp must differ from
                 # the command's, or a client's CLI view merges the two.
                 timestamp += 1
+            self._last_reply_timestamp = timestamp
             TXT_TYPE_CLI_DATA = 0x01
             flags = TXT_TYPE_CLI_DATA << 2  # Upper 6 bits are txt_type
 

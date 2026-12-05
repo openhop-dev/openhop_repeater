@@ -378,6 +378,7 @@ class TelemetryPusher:
             region = self._find_region(region_map, client.telem_scope_region_id)
             if region is None:
                 continue
+            baseline = bytes(client.telem_prev)
             if not telem_has_changed(client, telemetry):
                 continue
             # The baseline has moved; a region with no usable key sends
@@ -386,13 +387,15 @@ class TelemetryPusher:
             if key is None:
                 continue
             packet = self._build_push(identity, client, telemetry, key)
-            if packet is None:
-                continue
             try:
-                await self._injector(packet, wait_for_ack=False)
+                if packet is None or await self._injector(packet, wait_for_ack=False) is False:
+                    raise RuntimeError("not sent")
                 sent += 1
             except Exception as e:
                 logger.warning(f"Telemetry push to {client.id.get_public_key()[:6].hex()}: {e}")
+                # Nothing went out: keep the old baseline so the change is
+                # pushed on a later tick.
+                client.telem_prev[: len(baseline)] = baseline
         return sent
 
     def _build_push(self, identity, client, telemetry: bytes, key: bytes):

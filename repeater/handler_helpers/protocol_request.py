@@ -280,7 +280,13 @@ class ProtocolRequestHelper:
 
         # Radio: noise floor, last RSSI, last SNR (firmware stores SNR × 4)
         if self.radio:
-            noise_floor = int(getattr(self.radio, "get_noise_floor", lambda: 0)() or 0)
+            # The engine's sampler keeps the noise floor; asking a KISS modem
+            # here blocks the loop for up to its command timeout.
+            cached = getattr(self.engine, "get_cached_noise_floor", None)
+            if callable(cached):
+                noise_floor = int(cached() or 0)
+            else:
+                noise_floor = int(getattr(self.radio, "get_noise_floor", lambda: 0)() or 0)
             if callable(getattr(self.radio, "get_last_rssi", None)):
                 last_rssi = int(self.radio.get_last_rssi() or -120)
             else:

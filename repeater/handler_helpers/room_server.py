@@ -250,6 +250,8 @@ class RoomServer:
 
         # client pubkey hex -> when reset_push_failures last wrote it
         self._activity_written: dict = {}
+        # client pubkey hex -> its KEEP_ALIVE ACK waiting to send
+        self._keep_alive_acks: dict = {}
 
         # Background task handle
         self._sync_task = None
@@ -271,6 +273,9 @@ class RoomServer:
 
     async def stop(self):
         self._running = False
+        for task in list(self._keep_alive_acks.values()):
+            task.cancel()
+        self._keep_alive_acks.clear()
         if self._sync_task:
             self._sync_task.cancel()
             try:
@@ -319,9 +324,6 @@ class RoomServer:
                 )
                 return False
 
-            # Record this post time
-            self.client_post_times[client_key].append(now)
-
             room_hash = f"0x{self.room_hash:02X}"
             if self._last_post_timestamp is None:
                 latest = self.db.get_latest_room_post_timestamp(room_hash)
@@ -341,6 +343,9 @@ class RoomServer:
             )
 
             if msg_id:
+                # Only a stored post counts against the limit, so a sender
+                # retrying through a storage fault is not then refused.
+                self.client_post_times[client_key].append(now)
                 logger.info(
                     f"Room '{self.room_name}': New post #{msg_id} from "
                     f"{client_pubkey[:4].hex()}: {message_text[:50]}"
@@ -651,13 +656,17 @@ class RoomServer:
                 since = current
             updates["sync_since"] = since
         try:
-            self.db.upsert_client_sync(
+            applied = self.db.upsert_client_sync(
                 room_hash=f"0x{self.room_hash:02X}",
                 client_pubkey=client_pubkey.hex(),
                 **updates,
             )
         except Exception as e:
             logger.error(f"Error applying KEEP_ALIVE: {e}")
+            applied = False
+        if applied is False:
+            # Not applied, so not acknowledged: the client sends it again.
+            return
 
         out_path_len = getattr(client_info, "out_path_len", -1)
         if out_path_len is None or out_path_len < 0:
@@ -697,6 +706,18 @@ class RoomServer:
             logger.debug("KEEP_ALIVE ACK not sent: no running loop")
             return
         task.add_done_callback(_log_keep_alive_failure)
+        # One ACK waits per client: a newer KEEP_ALIVE replaces a queued one,
+        # whose unsynced count is stale, so waiting ACKs stay bounded.
+        key = client_pubkey.hex()
+        previous = self._keep_alive_acks.get(key)
+        if previous is not None and not previous.done():
+            previous.cancel()
+        self._keep_alive_acks[key] = task
+        task.add_done_callback(
+            lambda t, k=key: (
+                self._keep_alive_acks.pop(k, None) if self._keep_alive_acks.get(k) is t else None
+            )
+        )
 
     async def _handle_ack_received(self, client_pubkey: bytes, post_timestamp: float):
 

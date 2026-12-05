@@ -358,3 +358,14 @@ async def test_subscription_lapsing_while_an_earlier_push_waits_is_skipped():
 
     f.injector.side_effect = _slow_inject
     assert await f.pusher.tick() == 1
+
+
+@pytest.mark.asyncio
+async def test_a_refused_push_keeps_its_change_for_the_next_tick():
+    """[fails pre-fix] The router answers False when it sends nothing."""
+    f = _Fixture()
+    f.subscriber()
+    f.injector.return_value = False
+    assert await f.pusher.tick() == 0
+    f.injector.return_value = True
+    assert await f.pusher.tick() == 1

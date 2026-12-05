@@ -908,10 +908,12 @@ class MeshCLI:
                 af = _leading_float(value)
                 if af is None or not math.isfinite(af) or af < 0 or af > 9:
                     return "ERROR: af must be 0-9"
-                self.config.setdefault("duty_cycle", {})["max_airtime_per_minute"] = (
-                    _max_airtime_from_af(af)
-                )
-                if not self._save_config_and_apply(["duty_cycle"]):
+                if not self._save_setting(
+                    self.config.setdefault("duty_cycle", {}),
+                    "max_airtime_per_minute",
+                    _max_airtime_from_af(af),
+                    ["duty_cycle"],
+                ):
                     return "Error: Failed to save config"
                 return "OK" + _radio_budget_note(self.config)
 
@@ -920,10 +922,12 @@ class MeshCLI:
                 if dc is None or not math.isfinite(dc) or dc < 1 or dc > 100:
                     return "ERROR: dutycycle must be 1-100"
                 af = _f32(_f32(100.0 / dc) - 1.0)
-                self.config.setdefault("duty_cycle", {})["max_airtime_per_minute"] = (
-                    _max_airtime_from_af(af)
-                )
-                if not self._save_config_and_apply(["duty_cycle"]):
+                if not self._save_setting(
+                    self.config.setdefault("duty_cycle", {}),
+                    "max_airtime_per_minute",
+                    _max_airtime_from_af(af),
+                    ["duty_cycle"],
+                ):
                     return "Error: Failed to save config"
                 return f"OK - {_duty_cycle_text(af)}" + _radio_budget_note(self.config)
 

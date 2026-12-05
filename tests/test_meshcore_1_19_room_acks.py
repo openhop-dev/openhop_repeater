@@ -223,3 +223,103 @@ async def test_flooded_cli_reply_keeps_the_request_scope_and_hash_width():
 
     reply.apply_path_hash_mode.assert_called_once_with(1, mark_applied=True)
     scope.assert_called_once_with(reply, request)
+
+
+@pytest.mark.asyncio
+async def test_cli_reply_bumped_past_the_command_stamp_stays_unique():
+    """[fails pre-fix] The bump past the command's timestamp is what is sent,
+    so it is what the next reply must exceed."""
+    helper = _cli_helper()
+    stamps = []
+
+    def _datagram(**kwargs):
+        stamps.append(int.from_bytes(kwargs["plaintext"][:4], "little"))
+        return SimpleNamespace(path=bytearray(), path_len=0)
+
+    with (
+        patch("openhop_core.protocol.PacketBuilder.create_datagram", side_effect=_datagram),
+        patch("repeater.handler_helpers.text.asyncio.sleep", new_callable=AsyncMock),
+        patch("repeater.handler_helpers.text.time.time", return_value=4000.0),
+    ):
+        for command_stamp in (4000, 4002):
+            await helper._send_cli_reply(
+                original_packet=SimpleNamespace(
+                    payload=bytearray([0x10, 0x99]),
+                    get_route_type=lambda: 1,
+                    decrypted={"sender_timestamp": command_stamp},
+                ),
+                reply_text="OK",
+                handler_info={"identity": _FakeId(bytes([0x10]) + b"i" * 31)},
+            )
+
+    assert len(set(stamps)) == 2
+
+
+@pytest.mark.asyncio
+async def test_a_failed_insert_does_not_use_up_the_posting_limit():
+    """[fails pre-fix] Ten failed inserts, then storage recovers in the same
+    minute: the resend is stored."""
+    from .test_handler_helpers_room_server import _make_room_server
+
+    room = _make_room_server()
+    room.db.insert_room_message.return_value = None
+    for _ in range(10):
+        assert await room.add_post(b"A" * 32, "hi", 1) is False
+    room.db.insert_room_message.return_value = 7
+    assert await room.add_post(b"A" * 32, "hi", 1) is True
+
+
+def _keep_alive_room(applied=True):
+    from .test_handler_helpers_room_server import _FakeClient, _make_room_server
+
+    room = _make_room_server()
+    room.db.upsert_client_sync.return_value = applied
+    client = _FakeClient(b"C" * 32, out_path=b"\xaa", out_path_len=1)
+    return room, client
+
+
+@pytest.mark.asyncio
+async def test_keep_alive_not_applied_is_not_acknowledged():
+    """[fails pre-fix] An ACK tells the client its cursor was taken."""
+    room, client = _keep_alive_room(applied=False)
+    room.handle_keep_alive(client, 42, (30).to_bytes(4, "little"))
+    await asyncio.sleep(0.6)
+    room.packet_injector.assert_not_awaited()
+    assert room._keep_alive_acks == {}
+
+
+@pytest.mark.asyncio
+async def test_a_newer_keep_alive_replaces_the_waiting_ack():
+    """[fails pre-fix] Waiting KEEP_ALIVE ACKs stay one per client."""
+    room, client = _keep_alive_room()
+    for stamp in range(5):
+        room.handle_keep_alive(client, 40 + stamp, bytes(4))
+    assert len(room._keep_alive_acks) == 1
+    await asyncio.sleep(0.6)
+    assert room.packet_injector.await_count == 1
+    await room.stop()
+
+
+def test_failed_af_or_dutycycle_save_keeps_the_previous_budget():
+    """[fails pre-fix] The config is saved from the live dict."""
+    from .test_meshcore_1_19_cli import _cli, _run
+
+    for command in ("set af 9", "set dutycycle 10"):
+        cli, cfg = _cli()
+        cfg["duty_cycle"] = {"max_airtime_per_minute": 3600}
+        cli.config_manager.save_to_file.return_value = False
+        assert _run(cli, command) == "Error: Failed to save config"
+        assert cfg["duty_cycle"]["max_airtime_per_minute"] == 3600
+
+
+def test_status_reads_the_sampled_noise_floor_not_the_modem():
+    """[fails pre-fix] A KISS modem's noise-floor command can block the loop."""
+    from .test_meshcore_1_19_status import _helper, _status_engine
+
+    engine = _status_engine(get_cached_noise_floor=lambda: -97)
+    helper = _helper(engine)
+    helper.radio.get_noise_floor = MagicMock(side_effect=AssertionError("blocking call"))
+    import struct
+
+    data = bytes(helper._handle_get_status(None, 0, b"", hash_byte=1))
+    assert struct.unpack_from("<h", data, 4)[0] == -97

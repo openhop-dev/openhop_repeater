@@ -124,6 +124,8 @@ def _room(db=None):
     room.room_name = "r"
     room.db = db or MagicMock()
     room.packet_injector = AsyncMock()
+    room._keep_alive_acks = {}
+    room._activity_written = {}
     return room
 
 
