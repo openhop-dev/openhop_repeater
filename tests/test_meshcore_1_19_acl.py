@@ -74,6 +74,14 @@ def test_unset_read_only_password_matches_nothing():
     assert _login(acl, LocalIdentity(), "ropw", 1) == (False, 0)
 
 
+def test_a_long_read_only_password_matches_what_a_companion_sends():
+    """[fails pre-fix] Companions send at most 15 bytes of password."""
+    acl = _acl(ro_password="0123456789abcdefXYZ")
+    assert _login(acl, LocalIdentity(), "0123456789abcde", 1) == (True, PERM_ACL_READ_ONLY)
+    acl.update_settings(10, "adminpw", "guestpw", False, ro_password="ABCDEFGHIJKLMNOPQ")
+    assert _login(acl, LocalIdentity(), "ABCDEFGHIJKLMNO", 2) == (True, PERM_ACL_READ_ONLY)
+
+
 def test_rooms_have_no_read_only_password():
     acl = _acl(ro_password="ropw")
     assert _login(acl, LocalIdentity(), "ropw", 1, ROOM) == (False, 0)

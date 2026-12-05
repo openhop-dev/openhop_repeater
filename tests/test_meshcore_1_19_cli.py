@@ -156,6 +156,69 @@ def test_ro_password_set_get_and_clear():
     cli.config_manager.live_update_daemon.assert_called_with(["repeater"])
 
 
+def test_room_ro_password_is_the_rooms_own():
+    """[fails pre-fix] A room admin's ro.password must not read or change the
+    repeater's read-only password: firmware keeps it in the room's prefs."""
+    repeater_cli, cfg = _cli({"admin_password": "adminpw", "ro_password": "repeaterro"})
+    room = {"name": "alpha", "settings": {"admin_password": "roomadmin"}}
+    cfg["identities"] = {"room_servers": [room]}
+    room_cli = MeshCLI(
+        "/tmp/cfg.yaml",
+        cfg,
+        repeater_cli.config_manager,
+        identity_type="room_server",
+        room_config_lookup=lambda: room,
+    )
+
+    assert _run(room_cli, "get ro.password") == "> "
+    assert _run(room_cli, "set ro.password roomadmin") == (
+        "Error, must differ from admin and guest passwords"
+    )
+    assert _run(room_cli, "set ro.password roomro") == "OK"
+    assert _run(room_cli, "get ro.password") == "> roomro"
+    assert room["settings"]["ro_password"] == "roomro"
+    assert cfg["repeater"]["security"]["ro_password"] == "repeaterro"
+    assert _run(room_cli, "set ro.password") == "OK"
+    assert cfg["repeater"]["security"]["ro_password"] == "repeaterro"
+
+
+def test_ro_password_keeps_the_15_bytes_a_companion_sends():
+    """[fails pre-fix] Firmware stores ro_password in char[16]."""
+    cli, cfg = _cli()
+    assert _run(cli, "set ro.password 0123456789abcdefXYZ") == "OK"
+    assert _run(cli, "get ro.password") == "> 0123456789abcde"
+    assert cfg["repeater"]["security"]["ro_password"] == "0123456789abcde"
+
+
+@pytest.mark.parametrize(
+    "command, key, previous",
+    [
+        ("set ro.password newro", "ro_password", "oldro"),
+        ("set ro.password", "ro_password", "oldro"),
+        ("set guest.password newguest", "guest_password", "oldguest"),
+        ("password newadmin", "admin_password", "oldadmin"),
+    ],
+)
+def test_failed_password_save_leaves_the_running_config_alone(command, key, previous):
+    """[fails pre-fix] The config is saved from the live dict: a refused change
+    left there would be written by the next unrelated save."""
+    cli, cfg = _cli(
+        {"admin_password": "oldadmin", "guest_password": "oldguest", "ro_password": "oldro"}
+    )
+    cli.config_manager.save_to_file.return_value = False
+
+    assert _run(cli, command) == "Error: Failed to save config"
+    assert cfg["repeater"]["security"][key] == previous
+
+
+def test_failed_save_of_a_new_password_removes_it():
+    cli, cfg = _cli()
+    cli.config_manager.save_to_file.return_value = False
+
+    assert _run(cli, "set ro.password newro") == "Error: Failed to save config"
+    assert "ro_password" not in cfg["repeater"]["security"]
+
+
 @pytest.mark.parametrize("value", ["-1", "9.5", "abc", "nan", "inf", "1e999", ""])
 def test_af_out_of_range(value):
     cli, cfg = _cli()

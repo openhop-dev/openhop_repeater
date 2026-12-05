@@ -163,6 +163,16 @@ def _sweep_leftovers(store, label: str, current_key: Optional[str]) -> None:
         logger.info(f"Swept {swept} leftover ACL entr{'y' if swept == 1 else 'ies'} of '{label}'")
 
 
+
+
+def _wire_password(value: Optional[str]) -> str:
+    """The read-only password as a client can send it.
+
+    Firmware keeps ``ro_password`` in ``char[16]`` and companions send at most
+    15 bytes, so a longer configured value only ever matches its first 15
+    bytes. Cut at a codepoint boundary.
+    """
+    return str(value or "").encode("utf-8")[:15].decode("utf-8", errors="ignore")
 class ClientInfo:
     """Represents an authenticated client in the access control list."""
 
@@ -237,7 +247,7 @@ class ACL:
         self.admin_password = admin_password or ""
         self.guest_password = guest_password or ""
         # Repeater read-only password (MeshCore 1.19 ``ro_password``).
-        self.ro_password = ro_password or ""
+        self.ro_password = _wire_password(ro_password)
         self.allow_read_only = allow_read_only
         self.clients: Dict[bytes, ClientInfo] = {}
 
@@ -411,7 +421,7 @@ class ACL:
             self.max_clients = max_clients
             self.admin_password = admin_password or ""
             self.guest_password = guest_password or ""
-            self.ro_password = ro_password or ""
+            self.ro_password = _wire_password(ro_password)
             self.allow_read_only = allow_read_only
             if identity_label is not None:
                 self._identity_label = identity_label

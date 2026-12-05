@@ -633,11 +633,9 @@ class MeshCLI:
             return "Error, must differ from guest and ro passwords"
 
         # LoginHelper authenticates from repeater.security.admin_password.
-        self.repeater_config.setdefault("security", {})["admin_password"] = new_password
-
-        # Save config and live update
+        security = self.repeater_config.setdefault("security", {})
         try:
-            if not self._save_config_and_apply(["repeater"]):
+            if not self._save_setting(security, "admin_password", new_password, ["repeater"]):
                 logger.error("Failed to save password: config save failed")
                 return "Error: Failed to save config"
             return f"password now: {new_password}"
@@ -645,20 +643,60 @@ class MeshCLI:
             logger.error(f"Failed to save password: {e}")
             return "Error: Failed to save password"
 
-    def _set_ro_password(self, value: str) -> str:
-        """``set ro.password [pw]``: the repeater's read-only password; blank clears it.
+    def _ro_password_home(self, create: bool = False):
+        """``(settings, sections)`` holding this identity's ``ro_password``.
 
-        On a room server the setting is stored too, but rooms have no
-        read-only login (MeshCore 1.19), so it has no effect there.
+        A room keeps its own value in its settings, as firmware keeps it in
+        the room's own prefs; rooms have no read-only login (MeshCore 1.19),
+        so it has no effect there and never touches the repeater's password.
         """
-        security = self._get_security_config()
+        if self.identity_type == "room_server":
+            room = self._get_room_config()
+            if room is None:
+                return None, None
+            if create:
+                return room.setdefault("settings", {}), None
+            return room.get("settings") or {}, None
+        if create:
+            return self.repeater_config.setdefault("security", {}), ["repeater"]
+        return self._get_security_config(), ["repeater"]
+
+    def _save_setting(self, settings: Dict[str, Any], key: str, value, sections) -> bool:
+        """Set ``settings[key]`` and save; on a failed save put the old value back.
+
+        The config is saved from the live dict, so a change left behind after
+        an error would be written by the next unrelated save.
+        """
+        had_previous = key in settings
+        previous = settings.get(key)
+        settings[key] = value
+        saved = False
+        try:
+            saved = self._save_config_and_apply(sections)
+        finally:
+            if not saved:
+                if had_previous:
+                    settings[key] = previous
+                else:
+                    settings.pop(key, None)
+        return saved
+
+    def _set_ro_password(self, value: str) -> str:
+        """``set ro.password [pw]``: the read-only password; blank clears it.
+
+        Stored as firmware stores it, in 15 bytes, so the value shown is the
+        one a companion can send.
+        """
+        settings, sections = self._ro_password_home(create=True)
+        if settings is None:
+            return "Error: Failed to save config"
+        value = _pw15(value).decode("utf-8", errors="ignore")
         if value and (
-            _pw15(value) == _pw15(security.get("admin_password"))
-            or _pw15(value) == _pw15(security.get("guest_password"))
+            _pw15(value) == _pw15(settings.get("admin_password"))
+            or _pw15(value) == _pw15(settings.get("guest_password"))
         ):
             return "Error, must differ from admin and guest passwords"
-        self.repeater_config.setdefault("security", {})["ro_password"] = value
-        if not self._save_config_and_apply(["repeater"]):
+        if not self._save_setting(settings, "ro_password", value, sections):
             return "Error: Failed to save config"
         return "OK"
 
@@ -708,7 +746,8 @@ class MeshCLI:
             return f"> {policy}"
 
         elif param == "ro.password":
-            return f"> {self._get_security_config().get('ro_password') or ''}"
+            settings, _ = self._ro_password_home()
+            return f"> {(settings or {}).get('ro_password') or ''}"
 
         elif param == "name":
             return f"> {self._get_node_name()}"
@@ -991,8 +1030,8 @@ class MeshCLI:
                 ):
                     return "Error, must differ from admin and ro passwords"
                 # LoginHelper authenticates from repeater.security.guest_password.
-                self.repeater_config.setdefault("security", {})["guest_password"] = value
-                if not self._save_config_and_apply(["repeater"]):
+                security = self.repeater_config.setdefault("security", {})
+                if not self._save_setting(security, "guest_password", value, ["repeater"]):
                     return "Error: Failed to save config"
                 return "OK"
 
