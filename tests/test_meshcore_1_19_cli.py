@@ -537,3 +537,25 @@ def test_room_cli_repeater_passwords_report_a_failed_acl_refresh():
     assert _run(room_cli, "set guest.password guestpw") == error
     # The room's own ro.password has no live login behind it.
     assert _run(room_cli, "set ro.password readonly") == "OK"
+
+
+def test_the_password_target_is_found_and_checked_under_the_lock():
+    """An import can replace repeater.security; the command must write the live one."""
+    from repeater.config_manager import _CONFIG_WRITE_LOCK
+
+    cli, cfg = _cli({"admin_password": "adminpw"})
+    found = []
+    lookup = cli._repeater_security
+
+    def traced():
+        found.append(_CONFIG_WRITE_LOCK._is_owned())
+        return lookup()
+
+    cli._repeater_security = traced
+    cfg["repeater"]["security"] = {"admin_password": "imported"}  # replaced dict
+    assert (
+        _run(cli, "set guest.password imported") == "Error, must differ from admin and ro passwords"
+    )
+    assert _run(cli, "set guest.password guestpw") == "OK"
+    assert found == [True, True]
+    assert cfg["repeater"]["security"]["guest_password"] == "guestpw"

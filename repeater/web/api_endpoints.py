@@ -9317,7 +9317,8 @@ class APIEndpoints:
                 if request_user or not self._setup_status_from_config(self.config)[0]:
                     self.config["setup_completed"] = True
 
-                # Persist and live-reload
+                # Persist and live-reload under the lock, so the reload applies
+                # this import in order with other writers.
                 self.config_manager.update_and_save(
                     updates={},  # Already applied above
                     live_update=True,

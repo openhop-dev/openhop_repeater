@@ -629,18 +629,24 @@ class MeshCLI:
 
         if not new_password:
             return "Error: Password cannot be empty"
-        security = self._get_security_config()
-        ro = security.get("ro_password") or ""
-        if _pw15(new_password) == _pw15(security.get("guest_password")) or (
-            ro and _pw15(new_password) == _pw15(ro)
-        ):
-            return "Error, must differ from guest and ro passwords"
+
+        def check(security):
+            ro = security.get("ro_password") or ""
+            if _pw15(new_password) == _pw15(security.get("guest_password")) or (
+                ro and _pw15(new_password) == _pw15(ro)
+            ):
+                return "Error, must differ from guest and ro passwords"
+            return None
 
         # LoginHelper authenticates from repeater.security.admin_password.
-        security = self.repeater_config.setdefault("security", {})
         try:
             saved = self._save_setting(
-                security, "admin_password", new_password, ["repeater"], repeater_acl=True
+                self._repeater_security,
+                "admin_password",
+                new_password,
+                ["repeater"],
+                repeater_acl=True,
+                check=check,
             )
             if not saved:
                 logger.error("Failed to save password: config save failed")
@@ -667,8 +673,19 @@ class MeshCLI:
             return self.repeater_config.setdefault("security", {}), ["repeater"]
         return self._get_security_config(), ["repeater"]
 
+    def _repeater_security(self) -> Dict[str, Any]:
+        """``repeater.security``, looked up afresh: an import can replace it."""
+        return self.config.setdefault("repeater", {}).setdefault("security", {})
+
     def _save_setting(
-        self, settings: Dict[str, Any], key: str, value, sections, *, repeater_acl: bool = False
+        self,
+        settings,
+        key: str,
+        value,
+        sections,
+        *,
+        repeater_acl: bool = False,
+        check: Optional[Callable[[Dict[str, Any]], Optional[str]]] = None,
     ):
         """Set ``settings[key]`` and save; on a failed save put the old value back.
 
@@ -676,7 +693,9 @@ class MeshCLI:
         an error would be written by the next unrelated save. Returns False
         when not saved. With ``repeater_acl`` (a repeater login password) it
         returns _NOT_ACTIVE when the live repeater ACL did not take the saved
-        value, else True.
+        value, else True. ``settings`` may be a callable that finds the dict,
+        and ``check(settings)`` may return an error reply; both run under the
+        lock, so they see the dict that is saved, not one an import replaced.
         """
         # Held from the change to the rollback: another writer (the web API)
         # saving in between would write a value this command then takes back,
@@ -684,6 +703,14 @@ class MeshCLI:
         # refreshed under the same hold, so its answer is about this value.
         active = True
         with _CONFIG_WRITE_LOCK:
+            if callable(settings):
+                settings = settings()
+            if settings is None:
+                return False
+            if check is not None:
+                error = check(settings)
+                if error:
+                    return error
             had_previous = key in settings
             previous = settings.get(key)
             settings[key] = value
@@ -710,6 +737,8 @@ class MeshCLI:
 
     @staticmethod
     def _password_reply(saved, ok_reply: str) -> str:
+        if isinstance(saved, str):
+            return saved
         if not saved:
             return "Error: Failed to save config"
         if saved is _NOT_ACTIVE:
@@ -722,22 +751,25 @@ class MeshCLI:
         Stored as firmware stores it, in 15 bytes, so the value shown is the
         one a companion can send.
         """
-        settings, sections = self._ro_password_home(create=True)
-        if settings is None:
-            return "Error: Failed to save config"
+        _, sections = self._ro_password_home()
         value = _pw15(value).decode("utf-8", errors="ignore")
-        if value and (
-            _pw15(value) == _pw15(settings.get("admin_password"))
-            or _pw15(value) == _pw15(settings.get("guest_password"))
-        ):
-            return "Error, must differ from admin and guest passwords"
+
+        def check(settings):
+            if value and (
+                _pw15(value) == _pw15(settings.get("admin_password"))
+                or _pw15(value) == _pw15(settings.get("guest_password"))
+            ):
+                return "Error, must differ from admin and guest passwords"
+            return None
+
         # A room's own ro_password has no live login to refresh.
         saved = self._save_setting(
-            settings,
+            lambda: self._ro_password_home(create=True)[0],
             "ro_password",
             value,
             sections,
             repeater_acl=self.identity_type != "room_server",
+            check=check,
         )
         return self._password_reply(saved, "OK")
 
@@ -1068,16 +1100,23 @@ class MeshCLI:
                 return "OK - restart repeater to apply"
 
             elif key == "guest.password":
-                security = self._get_security_config()
-                if value and (
-                    _pw15(value) == _pw15(security.get("admin_password"))
-                    or _pw15(value) == _pw15(security.get("ro_password"))
-                ):
-                    return "Error, must differ from admin and ro passwords"
+
+                def check(security):
+                    if value and (
+                        _pw15(value) == _pw15(security.get("admin_password"))
+                        or _pw15(value) == _pw15(security.get("ro_password"))
+                    ):
+                        return "Error, must differ from admin and ro passwords"
+                    return None
+
                 # LoginHelper authenticates from repeater.security.guest_password.
-                security = self.repeater_config.setdefault("security", {})
                 saved = self._save_setting(
-                    security, "guest_password", value, ["repeater"], repeater_acl=True
+                    self._repeater_security,
+                    "guest_password",
+                    value,
+                    ["repeater"],
+                    repeater_acl=True,
+                    check=check,
                 )
                 return self._password_reply(saved, "OK")
 
