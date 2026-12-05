@@ -6,7 +6,11 @@ from unittest.mock import ANY, AsyncMock, MagicMock, mock_open, patch
 
 import cherrypy
 import pytest
+import yaml
+from openhop_core.hardware.tcp_radio import TCPLoRaRadio
 
+from repeater.airtime import AirtimeManager
+from repeater.config_manager import ConfigManager
 from repeater.handler_helpers.acl import (
     PERM_ACL_ADMIN,
     PERM_ACL_GUEST,
@@ -2775,6 +2779,76 @@ def test_transport_keys_and_transport_key_and_unscoped_policy(cherrypy_ctx):
     ok = api.unscoped_flood_policy()
     assert ok["success"] is True
     assert api.config["mesh"]["unscoped_flood_allow"] is True
+
+
+@pytest.mark.parametrize("preamble", [1, 255])
+def test_update_radio_preamble_saves_and_applies_live(cherrypy_ctx, tmp_path, preamble):
+    request, _ = cherrypy_ctx
+    request.method = "POST"
+    request.json = {"preamble_length": preamble}
+    config = {
+        "radio": {
+            "frequency": 869618000,
+            "bandwidth": 62500,
+            "spreading_factor": 8,
+            "coding_rate": 8,
+            "tx_power": 22,
+            "preamble_length": 32,
+        }
+    }
+    # Construction does not connect: exercise the real modem setter without I/O.
+    radio = TCPLoRaRadio("127.0.0.1", preamble_length=32)
+    handler = SimpleNamespace(
+        radio_config=dict(config["radio"]), airtime_mgr=AirtimeManager(config)
+    )
+    daemon = SimpleNamespace(config={}, radio=radio, repeater_handler=handler)
+    api = _make_api(config)
+    path = tmp_path / "config.yaml"
+    api.config_manager = ConfigManager(str(path), config, daemon)
+
+    out = api.update_radio_config()
+
+    assert out["success"] is True
+    assert out["data"]["live_update"] is True
+    assert radio.preamble_length == preamble
+    assert handler.radio_config["preamble_length"] == preamble
+    assert handler.airtime_mgr.preamble_length == preamble
+    assert yaml.safe_load(path.read_text())["radio"]["preamble_length"] == preamble
+
+
+@pytest.mark.parametrize("preamble", [0, 256, 1.5])
+def test_update_radio_rejects_invalid_preamble(cherrypy_ctx, tmp_path, preamble):
+    request, _ = cherrypy_ctx
+    request.method = "POST"
+    request.json = {"preamble_length": preamble, "frequency": 869618000}
+    api = _make_api({"radio": {"preamble_length": 32}})
+    path = tmp_path / "config.yaml"
+    api.config_manager = ConfigManager(str(path), api.config)
+
+    out = api.update_radio_config()
+
+    assert out["success"] is False
+    assert api.config["radio"]["preamble_length"] == 32
+    assert not path.exists()
+
+
+@pytest.mark.parametrize(
+    "frequency, expected", [(869618000.25, 869618000), (869618000.75, 869618001)]
+)
+def test_update_radio_frequency_persists_rounded_hertz(cherrypy_ctx, tmp_path, frequency, expected):
+    request, _ = cherrypy_ctx
+    request.method = "POST"
+    request.json = {"frequency": frequency}
+    api = _make_api({"radio": {"frequency": 869618000}})
+    path = tmp_path / "config.yaml"
+    api.config_manager = ConfigManager(str(path), api.config)
+
+    out = api.update_radio_config()
+
+    assert out["success"] is True
+    saved = yaml.safe_load(path.read_text())["radio"]["frequency"]
+    assert saved == expected
+    assert type(saved) is int
 
 
 def test_update_radio_config_owner_info_and_mesh_fields(cherrypy_ctx):

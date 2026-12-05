@@ -36,13 +36,16 @@ class ConfigManager:
 
     def _get_live_radio_snapshot(self) -> Dict[str, Any]:
         radio_cfg = self.config.get("radio", {}) or {}
-        return {
+        snapshot = {
             "frequency": int(radio_cfg.get("frequency", 0) or 0),
             "bandwidth": int(radio_cfg.get("bandwidth", 0) or 0),
             "spreading_factor": int(radio_cfg.get("spreading_factor", 0) or 0),
             "coding_rate": int(radio_cfg.get("coding_rate", 0) or 0),
             "tx_power": int(radio_cfg.get("tx_power", 0) or 0),
         }
+        if "preamble_length" in radio_cfg:
+            snapshot["preamble_length"] = int(radio_cfg["preamble_length"])
+        return snapshot
 
     def _sync_repeater_handler_radio_config(self, radio_cfg: Dict[str, Any]) -> None:
         repeater_handler = getattr(self.daemon, "repeater_handler", None)
@@ -386,6 +389,21 @@ class ConfigManager:
         radio_cfg = self._get_live_radio_snapshot()
 
         try:
+            preamble = radio_cfg.get("preamble_length")
+            physical = self.default_physical_radio()
+            physical = getattr(physical, "_radio", physical)
+            previous_preamble = getattr(physical, "preamble_length", None)
+            if preamble is not None and preamble != previous_preamble:
+                setter = getattr(physical, "set_preamble_length", None)
+                if not callable(setter):
+                    logger.info("Preamble change requires a radio restart")
+                    return False
+                if not setter(preamble):
+                    # Modem setters update their cache before sending. Retain the
+                    # old value on rejection so a later apply retries the change.
+                    physical.preamble_length = previous_preamble
+                    return False
+
             if hasattr(radio, "configure_radio"):
                 if hasattr(radio, "radio_config") and isinstance(radio.radio_config, dict):
                     radio.radio_config.update(radio_cfg)
@@ -482,8 +500,7 @@ class ConfigManager:
         airtime_mgr = getattr(repeater_handler, "airtime_mgr", None)
         if airtime_mgr is None or not hasattr(airtime_mgr, "refresh_radio_params"):
             return
-        # Use the full radio section so preamble_length is included; the live
-        # hardware snapshot intentionally omits fields the radio API does not set.
+        # Use the full radio section when refreshing airtime estimates.
         airtime_mgr.refresh_radio_params(self.config.get("radio", {}) or {})
 
     @staticmethod

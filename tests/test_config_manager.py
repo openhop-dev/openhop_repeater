@@ -64,6 +64,7 @@ class _DummySX1262Radio:
         self.spreading_factor = 7
         self.coding_rate = 5
         self.tx_power = 14
+        self.preamble_length = 8
         self.calls = []
         self.apply_ok = apply_ok
 
@@ -188,6 +189,59 @@ def test_live_update_daemon_applies_kiss_radio_config():
     ]
     assert radio.radio_config == config["radio"]
     assert daemon.repeater_handler.radio_config == config["radio"]
+
+
+def test_preamble_change_without_live_setter_requires_restart():
+    config = {"radio": {"preamble_length": 8}}
+    radio = _DummySX1262Radio()
+    daemon = _DummyDaemon(config, radio)
+    manager = ConfigManager("/tmp/config.yaml", config, daemon)
+    config["radio"]["preamble_length"] = 16
+
+    assert manager.live_update_daemon(["radio"]) is False
+    assert radio.preamble_length == 8
+    assert daemon.repeater_handler.airtime_mgr.preamble_length == 8
+
+
+@pytest.mark.parametrize("wrapped", ["plain", "crc", "fabric"])
+def test_failed_preamble_push_is_not_reported_live_and_can_be_retried(monkeypatch, wrapped):
+    from openhop_core.hardware.tcp_radio import TCPLoRaRadio
+    from openhop_core.rf_fabric.fabric_radio import FabricRadio
+
+    from repeater.config import BaselineCrcCounterRadio
+
+    config = {
+        "radio": {
+            "frequency": 869618000,
+            "bandwidth": 62500,
+            "spreading_factor": 8,
+            "coding_rate": 8,
+            "tx_power": 22,
+            "preamble_length": 8,
+        }
+    }
+    radio = TCPLoRaRadio("127.0.0.1", preamble_length=8)
+    daemon_radio = radio if wrapped == "plain" else BaselineCrcCounterRadio(radio)
+    if wrapped == "fabric":
+        daemon_radio = FabricRadio(radio=daemon_radio)
+    daemon = _DummyDaemon(config, daemon_radio)
+    manager = ConfigManager("/tmp/config.yaml", config, daemon)
+    config["radio"]["preamble_length"] = 16
+    monkeypatch.setattr(radio, "_push_config_live", lambda changed: False)
+
+    assert manager.live_update_daemon(["radio"]) is False
+    assert daemon.repeater_handler.airtime_mgr.preamble_length == 8
+    assert radio.preamble_length == 8
+
+    monkeypatch.setattr(radio, "_push_config_live", lambda changed: True)
+    assert manager.live_update_daemon(["radio"]) is True
+    assert radio.preamble_length == 16
+    assert daemon.repeater_handler.airtime_mgr.preamble_length == 16
+
+    config["radio"]["preamble_length"] = 8
+    assert manager.live_update_daemon(["radio"]) is True
+    assert radio.preamble_length == 8
+    assert daemon.repeater_handler.airtime_mgr.preamble_length == 8
 
 
 def test_live_update_daemon_refreshes_airtime_manager_modulation():
