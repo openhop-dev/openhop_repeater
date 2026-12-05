@@ -41,6 +41,9 @@ MAX_PUSH_FAILURES = 3  # Evict after this many consecutive failures
 INACTIVE_CLIENT_TIMEOUT = 3600  # Evict after 1 hour inactivity (seconds)
 MAX_CONSECUTIVE_SYNC_ERRORS = 10  # Circuit breaker threshold
 DB_ERROR_RETRY_DELAY = 60  # Wait 1 minute on DB error (seconds)
+# A client already at zero push failures has its activity rewritten at most
+# this often by its requests and texts (eviction works in hours).
+ACTIVITY_WRITE_INTERVAL = 60  # seconds
 
 # Backoff strategy for failed pushes (seconds)
 RETRY_BACKOFF_SCHEDULE = [0, 30, 300, 3600]  # 0s, 30s, 5min, 1hr
@@ -244,6 +247,9 @@ class RoomServer:
         if _global_push_limiter is None:
             _global_push_limiter = GlobalRateLimiter(GLOBAL_MIN_GAP_BETWEEN_MESSAGES)
         self.global_limiter = _global_push_limiter
+
+        # client pubkey hex -> when reset_push_failures last wrote it
+        self._activity_written: dict = {}
 
         # Background task handle
         self._sync_task = None
@@ -579,17 +585,32 @@ class RoomServer:
         return not state or state.get("pending_ack_crc", 0) == expected_ack_crc
 
     def reset_push_failures(self, client_pubkey: bytes) -> None:
-        """An accepted request from the client lets pushes resume (firmware
-        onPeerDataRecv REQ: ``push_failures = 0``)."""
+        """An accepted request or text from the client lets pushes resume
+        (firmware onPeerDataRecv: ``push_failures = 0``).
+
+        Runs on every accepted message, so a client known to be at zero
+        failures is written again only when its activity is stale.
+        """
+        key = client_pubkey.hex()
+        now = time.time()
+        written = self._activity_written.get(key)
+        if written is not None and now - written < ACTIVITY_WRITE_INTERVAL:
+            return
         try:
             self.db.upsert_client_sync(
                 room_hash=f"0x{self.room_hash:02X}",
-                client_pubkey=client_pubkey.hex(),
+                client_pubkey=key,
                 push_failures=0,
-                last_activity=time.time(),
+                last_activity=now,
             )
         except Exception as e:
             logger.error(f"Error resetting push failures: {e}")
+            return
+        self._activity_written[key] = now
+
+    def _forget_activity(self, client_pubkey_hex: str) -> None:
+        """The stored failures or activity changed: the next reset must write."""
+        self._activity_written.pop(client_pubkey_hex, None)
 
     def _stored_post_timestamp(self, wire_timestamp: int) -> float:
         """Keep later legacy posts in the same second eligible for delivery."""
@@ -701,6 +722,7 @@ class RoomServer:
 
             if sync_state:
                 # Increment failure counter, clear pending_ack
+                self._forget_activity(client_pubkey.hex())
                 failures = sync_state.get("push_failures", 0) + 1
                 self.db.upsert_client_sync(
                     room_hash=f"0x{self.room_hash:02X}",
@@ -763,6 +785,7 @@ class RoomServer:
                     reason = f"inactive for {(now - last_activity) / 60:.0f} minutes"
 
                 if evict:
+                    self._forget_activity(client_pubkey_hex)
                     # Remove from database
                     self.db.upsert_client_sync(
                         room_hash=f"0x{self.room_hash:02X}",

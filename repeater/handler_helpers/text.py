@@ -64,6 +64,19 @@ def _core_accepts_server_acks() -> bool:
 CORE_ACCEPTS_SERVER_ACKS = _core_accepts_server_acks()
 
 
+def _core_defers_acks() -> bool:
+    """May ``should_ack_fn`` answer later, with an awaitable?"""
+    from openhop_core.node.handlers import text as core_text
+
+    return hasattr(core_text, "ACK_GATE_TIMEOUT_S")
+
+
+CORE_DEFERS_ACKS = _core_defers_acks()
+
+# A room post's ACK waits for its store; an answer nobody gives expires here.
+ROOM_POST_ACK_GATE_TTL_S = 15.0
+
+
 # Text message type flags (firmware TxtDataHelpers.h)
 TXT_TYPE_PLAIN = 0x00
 TXT_TYPE_CLI_DATA = 0x01
@@ -132,11 +145,10 @@ def _may_ack(identity_type, client, txt_type, sender_timestamp) -> bool:
     A retry (equal timestamp) *is* acknowledged by both -- firmware suppresses
     the work, not the answer -- so only a strictly older stamp fails here.
 
-    This predicts *eligibility*, not the outcome. A post that clears the role
-    and replay checks and is then refused by ``add_post`` -- openHop's own
-    per-client rate limit, or a database error, neither of which firmware has --
-    is still acknowledged. Closing that would mean feeding the store result back
-    to an ACK the core handler has already scheduled.
+    This predicts *eligibility*, not the outcome. Firmware stores a room post
+    before it ACKs it; with a core that can wait, the room's ACK is held until
+    ``add_post`` answers, so a post refused there (openHop's per-client rate
+    limit, or a database error) is not acknowledged.
 
     ``txt_type is None`` means a core too old to publish it; there is nothing to
     judge, so keep the previous behaviour rather than silently going quiet.
@@ -208,6 +220,11 @@ class TextHelper:
         self.error_event_fn = None
         # One ReplyEchoGuard per server identity (MeshCore 1.19 _reply_echo).
         self._echo_guards = {}
+        # (room hash, sender pubkey, sender timestamp) -> future answering
+        # whether that post's ACK may go: set once the post is stored.
+        self._room_post_ack_gates = {}
+        # Last CLI reply timestamp sent (firmware getCurrentTimeUnique).
+        self._last_reply_timestamp = 0
 
         # Store config for later use
         self.config_path = config_path
@@ -509,7 +526,7 @@ class TextHelper:
     def _make_ack_policy(self, identity_hash: int, identity_type: str):
         """Bind :func:`_may_ack` to one registered identity for the core handler."""
 
-        def _policy(sender_pubkey: bytes, txt_type: int, sender_timestamp: int) -> bool:
+        def _policy(sender_pubkey: bytes, txt_type: int, sender_timestamp: int):
             client = self._client_by_pubkey(identity_hash, sender_pubkey)
             allowed = _may_ack(identity_type, client, txt_type, sender_timestamp)
             if not allowed:
@@ -517,9 +534,47 @@ class TextHelper:
                     f"[{identity_type}] withholding ACK for txt_type={txt_type} "
                     f"from {sender_pubkey[:4].hex()}"
                 )
-            return allowed
+                return False
+            if (
+                identity_type == "room_server"
+                and CORE_DEFERS_ACKS
+                and txt_type == TXT_TYPE_PLAIN
+                and sender_timestamp is not None
+            ):
+                return self._room_post_ack_gate(identity_hash, sender_pubkey, sender_timestamp)
+            return True
 
         return _policy
+
+    def _room_post_ack_gate(self, room_hash: int, sender_pubkey: bytes, sender_timestamp: int):
+        """The future a room post's ACK waits on (simple_room_server stores the
+        post, then ACKs it)."""
+        key = (room_hash, bytes(sender_pubkey), int(sender_timestamp))
+        gate = self._room_post_ack_gates.get(key)
+        if gate is not None and not gate.done():
+            return gate
+        loop = asyncio.get_running_loop()
+        gate = loop.create_future()
+        self._room_post_ack_gates[key] = gate
+
+        def _expire():
+            if self._room_post_ack_gates.get(key) is gate:
+                del self._room_post_ack_gates[key]
+            if not gate.done():
+                gate.set_result(False)
+
+        loop.call_later(ROOM_POST_ACK_GATE_TTL_S, _expire)
+        return gate
+
+    def _answer_room_post_ack(
+        self, room_hash: int, sender_client, sender_timestamp, stored: bool
+    ) -> None:
+        if sender_client is None or sender_timestamp is None:
+            return
+        key = (room_hash, bytes(sender_client.id.get_public_key()), int(sender_timestamp))
+        gate = self._room_post_ack_gates.pop(key, None)
+        if gate is not None and not gate.done():
+            gate.set_result(bool(stored))
 
     def _create_acl_contacts_wrapper(self, acl):
 
@@ -645,6 +700,7 @@ class TextHelper:
                 return
 
             sender_client = self._resolve_sender_client(dest_hash, src_hash, packet)
+            previous_watermark = getattr(sender_client, "last_timestamp", None)
 
             # Firmware checks the type, then the replay watermark, and only then
             # looks at the message. A retry is accepted but re-runs nothing.
@@ -665,6 +721,10 @@ class TextHelper:
             # Handle room server messages
             if identity_type == "room_server" and dest_hash in self.room_servers:
                 room_server = self.room_servers[dest_hash]
+                if sender_client is not None:
+                    # simple_room_server resets push_failures on every accepted
+                    # text, retries included, so a stalled member's pushes resume.
+                    room_server.reset_push_failures(sender_client.id.get_public_key())
 
                 # simple_room_server::onPeerDataRecv splits by *type*, not by
                 # text: CLI_DATA/CLI_COMMAND go to the admin CLI, PLAIN becomes
@@ -759,14 +819,16 @@ class TextHelper:
                     return
 
                 # Firmware calls addPost only when `!is_retry`, so a resent post
-                # does not appear in the room twice.
+                # does not appear in the room twice; the retry is still ACKed.
                 if is_retry:
                     logger.info(
                         f"Room '{identity_name}': retry of post from 0x{src_hash:02X}; "
                         "not storing again"
                     )
+                    self._answer_room_post_ack(dest_hash, sender_client, sender_timestamp, True)
                     return
 
+                success = False
                 try:
                     # Get sender's full pubkey
                     sender_pubkey = bytes([src_hash]) + b"\x00" * 31  # Default
@@ -774,11 +836,10 @@ class TextHelper:
                         sender_pubkey = sender_client.id.get_public_key()
 
                     # Store message as post
-                    sender_timestamp = int(time.time())
                     success = await room_server.add_post(
                         client_pubkey=sender_pubkey,
                         message_text=message_text,
-                        sender_timestamp=sender_timestamp,
+                        sender_timestamp=int(time.time()),
                         txt_type=TXT_TYPE_PLAIN,
                     )
 
@@ -790,6 +851,12 @@ class TextHelper:
                 except Exception as e:
                     logger.error(f"Error storing room post: {e}", exc_info=True)
 
+                if not success and sender_client is not None:
+                    # Nothing was stored, so the sender's resend must be taken
+                    # as a new post, not as a retry of one already kept.
+                    if getattr(sender_client, "last_timestamp", None) == sender_timestamp:
+                        sender_client.last_timestamp = previous_watermark
+                self._answer_room_post_ack(dest_hash, sender_client, sender_timestamp, success)
                 return
 
             # A repeater has no chat function, so simple_repeater::onPeerDataRecv
@@ -1037,6 +1104,26 @@ class TextHelper:
 
         return None
 
+    @staticmethod
+    def _scope_flood_reply(reply_packet, request_packet) -> None:
+        """sendFloodReply(reply, delay, packet->getPathHashSize()): a flooded
+        reply keeps the request's scope and path hash width, so it travels
+        the region the request came from rather than the node default."""
+        from openhop_core.protocol import PathUtils
+        from openhop_core.protocol.region_map import apply_reply_scope
+
+        in_path_len = getattr(request_packet, "path_len", 0) or 0
+        hash_size = (
+            PathUtils.get_path_hash_size(in_path_len)
+            if PathUtils.is_valid_path_len(in_path_len)
+            else 1
+        )
+        try:
+            reply_packet.apply_path_hash_mode(hash_size - 1, mark_applied=True)
+        except (AttributeError, TypeError) as e:  # pragma: no cover - older core
+            logger.debug(f"CLI reply keeps the default hash width: {e}")
+        apply_reply_scope(reply_packet, request_packet)
+
     async def _send_cli_reply(
         self,
         original_packet,
@@ -1097,8 +1184,15 @@ class TextHelper:
 
             # Build reply packet payload
             # Format: timestamp(4) + flags(1) + reply_text
-            timestamp = int(time.time())
-            if timestamp == int(getattr(client, "last_timestamp", 0) or 0):
+            # getCurrentTimeUnique: two replies in one second must still
+            # differ, or the second is dropped as a duplicate packet.
+            timestamp = max(int(time.time()), self._last_reply_timestamp + 1)
+            self._last_reply_timestamp = timestamp
+            decrypted = getattr(original_packet, "decrypted", None) or {}
+            command_timestamp = decrypted.get("sender_timestamp")
+            if command_timestamp is None:
+                command_timestamp = getattr(client, "last_timestamp", 0)
+            if timestamp == int(command_timestamp or 0):
                 # Firmware workaround: the reply's timestamp must differ from
                 # the command's, or a client's CLI view merges the two.
                 timestamp += 1
@@ -1126,6 +1220,9 @@ class TextHelper:
                 plaintext=plaintext,
                 route_type=route_type,
             )
+
+            if route_type == "flood":
+                self._scope_flood_reply(reply_packet, original_packet)
 
             # Add path for direct routing if available from PATH packets
             if client.out_path_len >= 0 and len(client.out_path) > 0:
