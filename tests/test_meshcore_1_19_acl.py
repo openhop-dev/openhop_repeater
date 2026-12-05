@@ -91,6 +91,21 @@ def test_a_shared_login_keeps_a_saved_entrys_permissions(db):
     assert _acl(db, local).load() == 1
 
 
+def test_a_shared_login_by_a_saved_entry_writes_nothing(db):
+    """firmware marks contacts dirty only after an admin login."""
+    local, peer = LocalIdentity(), LocalIdentity()
+    acl = _acl(db, local)
+    assert acl.apply_permissions(peer.get_public_key(), PERM_ACL_READ_WRITE)
+    store = MagicMock(wraps=db)
+    acl._store = store
+    assert _login(acl, peer, "ropw", 5) == (True, PERM_ACL_READ_WRITE)
+    store.upsert_acl_entry.assert_not_called()
+    store.delete_acl_entry.assert_not_called()
+    store.touch_acl_login.assert_not_called()
+    assert _login(acl, peer, "adminpw", 6) == (True, PERM_ACL_ADMIN)
+    store.upsert_acl_entry.assert_called_once()
+
+
 def test_a_shared_session_changes_role_with_the_next_shared_login():
     acl = _acl()
     peer = LocalIdentity()

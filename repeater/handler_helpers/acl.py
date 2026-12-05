@@ -915,18 +915,25 @@ class ACL:
             client.permissions &= ~PERM_ACL_ROLE_MASK
             client.permissions |= permissions
             client.shared_login = shared
-        # Firmware saves after an admin login. _sync_entry writes only when the
-        # stored permissions changed, and a shared session has none to store.
-        # A failed write does not fail the login: the session is valid, and the
-        # grant is written by the next change that succeeds. Whoever it evicted
-        # is then left stored, so a restart cannot lose both grants.
-        try:
-            self._sync_entry(pub_key)
-        except ACLStoreError:
-            self._defer_evictions(evicted, bytes(pub_key))
+        if shared:
+            # Firmware writes nothing for a shared login, even by a saved
+            # entry: neither its grant nor its login time. It evicts only
+            # unsaved entries, so there is nothing to keep stored; evictions
+            # an earlier failed admin write left pending stay with that grant.
+            self._commit_evictions(evicted)
         else:
-            self._commit_evictions(evicted, bytes(pub_key))
-        self._record_login(bytes(pub_key), client)
+            # Firmware saves after an admin login. _sync_entry writes only when
+            # the stored permissions changed. A failed write does not fail the
+            # login: the session is valid, and the grant is written by the next
+            # change that succeeds. Whoever it evicted is then left stored, so
+            # a restart cannot lose both grants.
+            try:
+                self._sync_entry(pub_key)
+            except ACLStoreError:
+                self._defer_evictions(evicted, bytes(pub_key))
+            else:
+                self._commit_evictions(evicted, bytes(pub_key))
+            self._record_login(bytes(pub_key), client)
 
         logger.info(f"Login success! Role: {client.role_name()}")
         return True, client.permissions
