@@ -73,9 +73,7 @@ def _max_airtime_from_af(af: float) -> int:
 def _af_from_max_airtime(config: Dict[str, Any]) -> float:
     """The operator-facing airtime factor for the effective TX budget."""
     duty_cycle = config.get("duty_cycle")
-    max_airtime = (
-        duty_cycle.get("max_airtime_per_minute") if isinstance(duty_cycle, dict) else None
-    )
+    max_airtime = duty_cycle.get("max_airtime_per_minute") if isinstance(duty_cycle, dict) else None
     if (
         not isinstance(max_airtime, (int, float))
         or isinstance(max_airtime, bool)
@@ -88,6 +86,13 @@ def _af_from_max_airtime(config: Dict[str, Any]) -> float:
 
 def _format_af(af: float) -> str:
     return f"{af:.2f}".rstrip("0").rstrip(".")
+
+
+def _redact_password(command: str, text: str = None) -> str:
+    """``text`` (default ``command``) with credentials hidden when ``command``
+    sets or reads a password, so CLI logs never carry one in clear."""
+    shown = command if text is None else text
+    return "<redacted>" if "password" in (command or "").lower() else shown
 
 
 class MeshCLI:
@@ -269,18 +274,20 @@ class MeshCLI:
         if not is_admin:
             return "Error: Admin permission required"
 
-        logger.debug(f"handle_command received: '{command}' (len={len(command)})")
+        logger.debug(f"handle_command received: '{_redact_password(command)}' (len={len(command)})")
 
         # Extract optional sequence prefix (XX|)
         prefix = ""
         if len(command) > 4 and command[2] == "|":
             prefix = command[:3]
             command = command[3:]
-            logger.debug(f"Extracted prefix: '{prefix}', remaining command: '{command}'")
+            logger.debug(
+                f"Extracted prefix: '{prefix}', remaining command: '{_redact_password(command)}'"
+            )
 
         # Strip leading/trailing whitespace
         command = command.strip()
-        logger.debug(f"After strip: '{command}'")
+        logger.debug(f"After strip: '{_redact_password(command)}'")
 
         # Route to appropriate handler
         reply = self._route_command(command, local=local)

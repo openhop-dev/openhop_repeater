@@ -18,7 +18,7 @@ from openhop_core.protocol.constants import ERR_EVENT_DIAG1
 from openhop_core.protocol.text_guard import ReplyEchoGuard
 
 from .acl import PERM_ACL_GUEST, PERM_ACL_ROLE_MASK, is_admin_permissions
-from .mesh_cli import MeshCLI
+from .mesh_cli import MeshCLI, _redact_password
 from .room_server import RoomServer
 
 logger = logging.getLogger("TextHelper")
@@ -166,13 +166,6 @@ def _is_guest_client(client) -> bool:
     if callable(is_guest):
         return bool(is_guest())
     return (getattr(client, "permissions", 0) & PERM_ACL_ROLE_MASK) == PERM_ACL_GUEST
-
-
-def _redact_password(command: str, text: str = None) -> str:
-    """``text`` (default ``command``) with credentials hidden when ``command``
-    sets or reads a password, so CLI logs never carry one in clear."""
-    shown = command if text is None else text
-    return "<redacted>" if "password" in (command or "").lower() else shown
 
 
 class TextHelper:

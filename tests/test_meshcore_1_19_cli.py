@@ -1,5 +1,6 @@
 """MeshCore 1.19 CLI: advert.loc, password uniqueness, ro.password, af, dutycycle."""
 
+import logging
 import asyncio
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -201,9 +202,7 @@ def test_af_getters_use_the_default_budget():
 @pytest.mark.parametrize("duty_cycle", [None, "6000", 0, -1, False, float("nan")])
 def test_af_getters_fall_back_on_an_invalid_budget(duty_cycle):
     cli, cfg = _cli()
-    cfg["duty_cycle"] = (
-        duty_cycle if duty_cycle is None else {"max_airtime_per_minute": duty_cycle}
-    )
+    cfg["duty_cycle"] = duty_cycle if duty_cycle is None else {"max_airtime_per_minute": duty_cycle}
     assert _run(cli, "get af") == "> 15.67"
     assert _run(cli, "get dutycycle") == "> 6.0%"
 
@@ -371,3 +370,11 @@ def test_api_room_advert_honours_policy_with_coordinates_in_request(
             room_name="alpha", identity=identity, identity_config=room, advert_kind="manual"
         )
         assert delegate.await_args.kwargs["identity_config"] is room
+
+
+def test_password_commands_are_redacted_in_debug_logs(caplog):
+    cli, _cfg = _cli()
+    with caplog.at_level(logging.DEBUG, logger="repeater.handler_helpers.mesh_cli"):
+        _run(cli, "01|set ro.password hunter2")
+    assert caplog.records
+    assert "hunter2" not in caplog.text
