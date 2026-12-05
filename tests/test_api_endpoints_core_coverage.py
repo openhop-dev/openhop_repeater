@@ -2774,6 +2774,15 @@ def test_transport_keys_and_transport_key_and_unscoped_policy(cherrypy_ctx):
     assert ok["success"] is True
     assert api.config["mesh"]["unscoped_flood_allow"] is True
 
+    # A failed save leaves the running policy as it was.
+    request.json = {"unscoped_flood_allow": False}
+    api.config_manager.save_to_file.return_value = False
+    assert api.unscoped_flood_policy()["success"] is False
+    assert api.config["mesh"]["unscoped_flood_allow"] is True
+    api.config_manager.save_to_file.side_effect = OSError("read-only")
+    assert api.unscoped_flood_policy()["success"] is False
+    assert api.config["mesh"]["unscoped_flood_allow"] is True
+
 
 def test_update_radio_config_owner_info_and_mesh_fields(cherrypy_ctx):
     request, _ = cherrypy_ctx

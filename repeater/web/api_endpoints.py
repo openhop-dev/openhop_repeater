@@ -5750,10 +5750,21 @@ class APIEndpoints:
                 if not isinstance(unscoped_flood_allow, bool):
                     return self._error("unscoped_flood_allow must be a boolean value")
 
-                # Update the running configuration first (like CAD settings)
+                # Update the running configuration first (like CAD settings);
+                # a failed save restores it, so forwarding and the receive
+                # map never disagree.
                 if "mesh" not in self.config:
                     self.config["mesh"] = {}
-                self.config["mesh"]["unscoped_flood_allow"] = unscoped_flood_allow
+                mesh_cfg = self.config["mesh"]
+                had_previous = "unscoped_flood_allow" in mesh_cfg
+                previous = mesh_cfg.get("unscoped_flood_allow")
+                mesh_cfg["unscoped_flood_allow"] = unscoped_flood_allow
+
+                def _restore():
+                    if had_previous:
+                        mesh_cfg["unscoped_flood_allow"] = previous
+                    else:
+                        mesh_cfg.pop("unscoped_flood_allow", None)
 
                 # Get the actual config path from daemon instance (same as CAD settings)
                 config_path = getattr(self, "_config_path", "/etc/openhop_repeater/config.yaml")
@@ -5770,9 +5781,11 @@ class APIEndpoints:
                             f"Updated running config and saved unscoped flood policy to file: {'allow' if unscoped_flood_allow else 'deny'}"
                         )
                     else:
+                        _restore()
                         logger.error("Failed to save unscoped flood policy to file")
                         return self._error("Failed to save configuration to file")
                 except Exception as e:
+                    _restore()
                     logger.error(f"Failed to save unscoped flood policy to file: {e}")
                     return self._error(f"Failed to save configuration to file: {e}")
 
