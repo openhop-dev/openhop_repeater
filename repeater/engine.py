@@ -242,6 +242,7 @@ class RepeaterHandler(BaseHandler):
         self.recent_packets = deque(maxlen=self.max_recent_packets)
         self._recent_hash_index = {}
         self.start_time = time.time()
+        self._start_monotonic = time.monotonic()
         # Flood/direct and duplicate counters (for GET_STATUS / firmware RepeaterStats)
         self.recv_flood_count = 0
         self.recv_direct_count = 0
@@ -2509,16 +2510,29 @@ class RepeaterHandler(BaseHandler):
             counts[radio_id] = int(getattr(radio, "crc_error_count", 0) or 0)
         return counts
 
+    @property
+    def uptime_seconds(self) -> float:
+        """Elapsed runtime unaffected by wall-clock corrections."""
+        return time.monotonic() - self._start_monotonic
+
     def get_stats(self) -> dict:
         runtime_config = normalize_modem_config(self.config, warn=False)
         redact_modem_tokens_in_place(runtime_config)
 
-        uptime_seconds = time.time() - self.start_time
+        uptime_seconds = self.uptime_seconds
 
         # Get config sections
         repeater_config = self.config.get("repeater", {})
         duty_cycle_config = self.config.get("duty_cycle", {})
         delays_config = self.config.get("delays", {})
+
+        radio_config = dict(self.config.get("radio", {}) or {})
+        radio = getattr(self.dispatcher, "radio", None)
+        actual_power = getattr(radio, "tx_power_actual", None)
+        if isinstance(actual_power, int):
+            # This config snapshot also refills the settings editor. Preserve
+            # the requested value and expose the modem's report separately.
+            radio_config["tx_power_actual"] = actual_power
 
         max_airtime_ms = duty_cycle_config.get("max_airtime_per_minute", 3600)
         max_duty_cycle_percent = (max_airtime_ms / 60000) * 100  # 60000ms = 1 minute
@@ -2586,9 +2600,7 @@ class RepeaterHandler(BaseHandler):
                     "advert_penalty_box": repeater_config.get("advert_penalty_box", {}),
                     "advert_adaptive": repeater_config.get("advert_adaptive", {}),
                 },
-                "radio": self.config.get(
-                    "radio", {}
-                ),  # Read from live config, not cached radio_config
+                "radio": radio_config,
                 "radios": runtime_config.get("radios") or [],
                 "fabric": self.config.get("fabric") or {},
                 "radio_type": runtime_config.get("radio_type"),
