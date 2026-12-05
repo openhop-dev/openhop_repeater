@@ -1054,3 +1054,40 @@ async def test_global_rate_limiter_releases_lock_on_send_exception():
     # The lock is reusable immediately afterwards.
     await limiter.acquire()
     limiter.release()
+
+
+@pytest.mark.asyncio
+async def test_push_is_not_sent_when_its_pending_state_was_not_written():
+    """upsert_client_sync reports a failed write as False. Firmware records the
+    pending ACK before it sends; a push sent without it cannot advance the cursor
+    when acknowledged, and the same post is delivered again."""
+    db = _FakeDB()
+    db.upsert_client_sync.return_value = False
+    injector = AsyncMock(return_value=True)
+    rs = _make_room_server(db=db, injector=injector)
+    rs.global_limiter = SimpleNamespace(acquire=AsyncMock(), release=MagicMock())
+    rs._handle_ack_received = AsyncMock()
+
+    client = _FakeClient(pubkey=b"E" * 32, out_path=b"\xaa", out_path_len=1)
+    post = {"author_pubkey": (b"F" * 32).hex(), "message_text": "x", "post_timestamp": 1.0}
+    with patch(
+        "repeater.handler_helpers.room_server.PacketBuilder.create_datagram",
+        return_value=SimpleNamespace(path=bytearray(), path_len=0),
+    ):
+        ok = await rs.push_post_to_client(client, post)
+
+    assert ok is False
+    injector.assert_not_awaited()
+    assert rs.num_post_pushes == 0
+    rs._handle_ack_received.assert_not_awaited()
+    rs.global_limiter.release.assert_called_once()
+
+
+def test_a_failed_activity_write_is_retried_at_once():
+    db = _FakeDB()
+    db.upsert_client_sync.return_value = False
+    rs = _make_room_server(db=db)
+    key = b"\x03" * 32
+    rs.reset_push_failures(key)
+    rs.reset_push_failures(key)
+    assert db.upsert_client_sync.call_count == 2

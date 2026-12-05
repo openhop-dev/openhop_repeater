@@ -521,7 +521,7 @@ class RoomServer:
                 # Update client sync state with pending ACK. Done under the lock
                 # so the ACK-timeout clock starts when the send actually begins,
                 # not before the inter-message gap has elapsed.
-                self.db.upsert_client_sync(
+                written = self.db.upsert_client_sync(
                     room_hash=f"0x{self.room_hash:02X}",
                     client_pubkey=client_info.id.get_public_key().hex(),
                     sync_since=current_sync_since,
@@ -530,6 +530,16 @@ class RoomServer:
                     ack_timeout_time=time.time() + ack_timeout,
                     last_activity=time.time(),
                 )
+                if written is False:
+                    # Firmware records the pending ACK before it sends. Without
+                    # it the ACK of this push would look superseded and leave
+                    # the cursor where it is, so the post would go out again.
+                    logger.warning(
+                        f"Room '{self.room_name}': push to "
+                        f"0x{client_info.id.get_public_key()[0]:02X} not sent: "
+                        "its pending ACK could not be stored"
+                    )
+                    return False
                 # Send and wait for the client's delivery ACK. The injector must
                 # be told the crypto ACK CRC we computed above — its default
                 # (packet.get_crc()) is a packet-hash CRC no client ever sends.
@@ -602,7 +612,7 @@ class RoomServer:
         if written is not None and now - written < ACTIVITY_WRITE_INTERVAL:
             return
         try:
-            self.db.upsert_client_sync(
+            written = self.db.upsert_client_sync(
                 room_hash=f"0x{self.room_hash:02X}",
                 client_pubkey=key,
                 push_failures=0,
@@ -610,6 +620,9 @@ class RoomServer:
             )
         except Exception as e:
             logger.error(f"Error resetting push failures: {e}")
+            return
+        if written is False:
+            # Not stored: the next accepted message must try again.
             return
         self._activity_written[key] = now
 
