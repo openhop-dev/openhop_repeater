@@ -528,6 +528,7 @@ class TestPersistSkipWhenOff:
 
         fs = CompanionFrameServer.__new__(CompanionFrameServer)
         fs.sqlite_handler = MagicMock()
+        fs._pending_message_writes = set()
         fs.companion_hash = "0x01"
         bridge = MagicMock()
         bridge.message_queue.max_size = max_size
