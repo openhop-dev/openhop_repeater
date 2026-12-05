@@ -10,6 +10,10 @@ import openhop_core
 
 from repeater import __version__ as repeater_version
 from repeater.config import AGC_RESET_INTERVAL_MAX_SEC, agc_reset_interval_error
+from repeater.config_manager import _CONFIG_WRITE_LOCK
+
+# _save_setting: saved, but the live repeater ACL still checks the old password.
+_NOT_ACTIVE = object()
 
 logger = logging.getLogger(__name__)
 
@@ -635,10 +639,12 @@ class MeshCLI:
         # LoginHelper authenticates from repeater.security.admin_password.
         security = self.repeater_config.setdefault("security", {})
         try:
-            if not self._save_setting(security, "admin_password", new_password, ["repeater"]):
+            saved = self._save_setting(
+                security, "admin_password", new_password, ["repeater"], repeater_acl=True
+            )
+            if not saved:
                 logger.error("Failed to save password: config save failed")
-                return "Error: Failed to save config"
-            return f"password now: {new_password}"
+            return self._password_reply(saved, f"password now: {new_password}")
         except Exception as e:
             logger.error(f"Failed to save password: {e}")
             return "Error: Failed to save password"
@@ -661,25 +667,54 @@ class MeshCLI:
             return self.repeater_config.setdefault("security", {}), ["repeater"]
         return self._get_security_config(), ["repeater"]
 
-    def _save_setting(self, settings: Dict[str, Any], key: str, value, sections) -> bool:
+    def _save_setting(
+        self, settings: Dict[str, Any], key: str, value, sections, *, repeater_acl: bool = False
+    ):
         """Set ``settings[key]`` and save; on a failed save put the old value back.
 
         The config is saved from the live dict, so a change left behind after
-        an error would be written by the next unrelated save.
+        an error would be written by the next unrelated save. Returns False
+        when not saved. With ``repeater_acl`` (a repeater login password) it
+        returns _NOT_ACTIVE when the live repeater ACL did not take the saved
+        value, else True.
         """
-        had_previous = key in settings
-        previous = settings.get(key)
-        settings[key] = value
-        saved = False
-        try:
-            saved = self._save_config_and_apply(sections)
-        finally:
-            if not saved:
-                if had_previous:
-                    settings[key] = previous
-                else:
-                    settings.pop(key, None)
-        return saved
+        # Held from the change to the rollback: another writer (the web API)
+        # saving in between would write a value this command then takes back,
+        # and a rollback could undo that writer's own change. The ACL is
+        # refreshed under the same hold, so its answer is about this value.
+        active = True
+        with _CONFIG_WRITE_LOCK:
+            had_previous = key in settings
+            previous = settings.get(key)
+            settings[key] = value
+            saved = False
+            try:
+                result = self.config_manager.save_to_file()
+                saved = result[0] if isinstance(result, tuple) else bool(result)
+            finally:
+                if not saved:
+                    if had_previous:
+                        settings[key] = previous
+                    else:
+                        settings.pop(key, None)
+            if saved and repeater_acl:
+                refresh = getattr(self.config_manager, "refresh_repeater_security", None)
+                active = not (callable(refresh) and refresh() is False)
+        if not saved:
+            return False
+        # Outside the hold: a live update can wait on modem I/O, and other
+        # config writers must not queue behind it.
+        if sections:
+            self.config_manager.live_update_daemon(sections)
+        return True if active else _NOT_ACTIVE
+
+    @staticmethod
+    def _password_reply(saved, ok_reply: str) -> str:
+        if not saved:
+            return "Error: Failed to save config"
+        if saved is _NOT_ACTIVE:
+            return "Error: saved, but not active until restart"
+        return ok_reply
 
     def _set_ro_password(self, value: str) -> str:
         """``set ro.password [pw]``: the read-only password; blank clears it.
@@ -696,9 +731,15 @@ class MeshCLI:
             or _pw15(value) == _pw15(settings.get("guest_password"))
         ):
             return "Error, must differ from admin and guest passwords"
-        if not self._save_setting(settings, "ro_password", value, sections):
-            return "Error: Failed to save config"
-        return "OK"
+        # A room's own ro_password has no live login to refresh.
+        saved = self._save_setting(
+            settings,
+            "ro_password",
+            value,
+            sections,
+            repeater_acl=self.identity_type != "room_server",
+        )
+        return self._password_reply(saved, "OK")
 
     def _cmd_clear_stats(self) -> str:
         """Restart the status counters and error flags (firmware CommonCLI)."""
@@ -1035,9 +1076,10 @@ class MeshCLI:
                     return "Error, must differ from admin and ro passwords"
                 # LoginHelper authenticates from repeater.security.guest_password.
                 security = self.repeater_config.setdefault("security", {})
-                if not self._save_setting(security, "guest_password", value, ["repeater"]):
-                    return "Error: Failed to save config"
-                return "OK"
+                saved = self._save_setting(
+                    security, "guest_password", value, ["repeater"], repeater_acl=True
+                )
+                return self._password_reply(saved, "OK")
 
             elif key == "owner.info":
                 self.repeater_config["owner_info"] = value.replace("|", "\n")

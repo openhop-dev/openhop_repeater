@@ -460,3 +460,80 @@ def test_dutycycle_reply_names_radios_with_their_own_budget():
     assert _run(cli, "set dutycycle 50") == "OK - 50.0% (own budget kept: r868)"
     assert _run(cli, "set af 1") == "OK (own budget kept: r868)"
     assert cfg["radios"][0]["duty_cycle"]["max_airtime_per_minute"] == 6000
+
+
+def test_password_saved_but_not_applied_live_is_not_reported_as_ok():
+    """The live ACL keeps the old password when the live apply fails."""
+    for command, key in (
+        ("set ro.password readonly", "ro_password"),
+        ("set guest.password guestpw", "guest_password"),
+        ("password adminpw2", "admin_password"),
+    ):
+        cli, cfg = _cli()
+        cli.config_manager.refresh_repeater_security = MagicMock(return_value=False)
+        reply = _run(cli, command)
+        assert reply == "Error: saved, but not active until restart", command
+        assert key in cfg["repeater"]["security"]  # it is on disk
+
+
+def test_password_taken_by_the_acl_is_ok_whatever_else_the_live_update_did():
+    """An unrelated section (an unsupported KISS setting) can fail the live update."""
+    cli, _ = _cli()
+    cli.config_manager.live_update_daemon.return_value = False
+    cli.config_manager.refresh_repeater_security = MagicMock(return_value=True)
+    assert _run(cli, "set ro.password readonly") == "OK"
+
+
+def test_a_setting_is_changed_and_saved_under_the_config_write_lock():
+    """A concurrent writer must not save a value this command then rolls back."""
+    from repeater.config_manager import _CONFIG_WRITE_LOCK
+
+    cli, cfg = _cli()
+    seen = []
+
+    def save():
+        seen.append(
+            (_CONFIG_WRITE_LOCK._is_owned(), cfg["repeater"]["security"].get("ro_password"))
+        )
+        return False
+
+    cli.config_manager.save_to_file.side_effect = save
+    assert _run(cli, "set ro.password readonly") == "Error: Failed to save config"
+    assert seen == [(True, "readonly")]
+    assert "ro_password" not in cfg["repeater"]["security"]
+
+
+def test_the_acl_is_asked_under_the_save_lock_and_the_live_update_runs_after_it():
+    """The ACL answer is about this value; modem I/O never holds config writers."""
+    from repeater.config_manager import _CONFIG_WRITE_LOCK
+
+    cli, cfg = _cli()
+    calls = []
+    cli.config_manager.refresh_repeater_security = lambda: calls.append(
+        ("acl", _CONFIG_WRITE_LOCK._is_owned(), cfg["repeater"]["security"]["guest_password"])
+    )
+    cli.config_manager.live_update_daemon.side_effect = lambda sections: calls.append(
+        ("live", _CONFIG_WRITE_LOCK._is_owned(), sections)
+    )
+    assert _run(cli, "set guest.password guestpw") == "OK"
+    assert calls == [("acl", True, "guestpw"), ("live", False, ["repeater"])]
+
+
+def test_room_cli_repeater_passwords_report_a_failed_acl_refresh():
+    """A room's password and guest.password write the repeater's credentials."""
+    _, cfg = _cli()
+    room = {"name": "alpha", "settings": {}}
+    cfg["identities"] = {"room_servers": [room]}
+    mgr = SimpleNamespace(
+        save_to_file=MagicMock(return_value=True),
+        live_update_daemon=MagicMock(),
+        refresh_repeater_security=MagicMock(return_value=False),
+    )
+    room_cli = MeshCLI(
+        "/tmp/cfg.yaml", cfg, mgr, identity_type="room_server", room_config_lookup=lambda: room
+    )
+    error = "Error: saved, but not active until restart"
+    assert _run(room_cli, "password adminpw2") == error
+    assert _run(room_cli, "set guest.password guestpw") == error
+    # The room's own ro.password has no live login behind it.
+    assert _run(room_cli, "set ro.password readonly") == "OK"

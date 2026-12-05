@@ -787,6 +787,26 @@ class ConfigManager:
             logger.error(f"Failed to live update daemon config: {e}", exc_info=True)
             return False
 
+    def refresh_repeater_security(self) -> Optional[bool]:
+        """Push ``repeater.security`` to the live repeater ACL.
+
+        True once logins check the saved passwords, False when the ACL did not
+        take them, None with no running daemon (nothing live to fall behind).
+        """
+        daemon = self.daemon
+        login_helper = getattr(daemon, "login_helper", None) if daemon else None
+        refresh = getattr(login_helper, "refresh_repeater_security", None)
+        if not callable(refresh):
+            return None
+        try:
+            # The manager's config holds the value just saved; the daemon's
+            # copy is synced by the live update that follows.
+            with _CONFIG_WRITE_LOCK:
+                return refresh(self.config) is not False
+        except Exception as e:
+            logger.error(f"Failed to refresh repeater security: {e}")
+            return False
+
     def update_and_save(
         self,
         updates: Dict[str, Any],

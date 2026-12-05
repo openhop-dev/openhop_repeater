@@ -568,3 +568,18 @@ def test_live_kiss_update_rx_boosted_gain_unsupported():
     config = {"kiss": {"port": "/dev/ttyACM0", "rx_boosted_gain": True}}
     manager, _ = _kiss_manager(config, _DummyKissHwRadio(caps=("agc",)))
     assert manager.live_update_daemon(["kiss"]) is False
+
+
+def test_security_refresh_reports_whether_the_live_acl_took_the_passwords():
+    from types import SimpleNamespace
+
+    config = {"repeater": {"security": {"ro_password": "readonly"}}}
+    daemon = SimpleNamespace(
+        config={"repeater": {}},
+        login_helper=SimpleNamespace(refresh_repeater_security=lambda cfg: False),
+    )
+    manager = ConfigManager("/tmp/config.yaml", config, daemon)
+    assert manager.refresh_repeater_security() is False
+    daemon.login_helper.refresh_repeater_security = lambda cfg: True
+    assert manager.refresh_repeater_security() is True
+    assert ConfigManager("/tmp/config.yaml", config).refresh_repeater_security() is None
