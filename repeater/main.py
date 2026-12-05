@@ -1,7 +1,6 @@
 import asyncio
 import functools
 import logging
-import math
 import os
 import signal
 import socket
@@ -51,6 +50,7 @@ from repeater.neighbors_publisher import NeighborsPublisher
 from repeater.packet_router import PacketRouter
 from repeater.region_map_builder import build_region_map, resolve_default_scope_key
 from repeater.sensors import SensorManager
+from repeater.sensors.voltage import battery_voltage_mv
 from repeater.utils_packet import create_scoped_advert_packet
 from repeater.web.http_server import HTTPStatsServer, _log_buffer
 
@@ -1599,8 +1599,8 @@ class RepeaterDaemon:
         MeshCore companion clients show the battery of the device they are
         connected to. A Python repeater has no battery of its own, but a sensor
         plug-in often reports one -- an attached UPS HAT, or the battery of an
-        openHop modem the repeater is driving -- so surface the first sensor
-        publishing a usable voltage instead of always reporting 0.
+        openHop modem the repeater is driving. Prefer a usable battery reading,
+        then fall back to a sensor's bus voltage, as remote status does.
 
         Returns 0 when nothing is available, which is what clients already
         expect for a mains-powered node.
@@ -1613,34 +1613,7 @@ class RepeaterDaemon:
             logger.debug("companion battery lookup failed", exc_info=True)
             return 0
 
-        for reading in readings:
-            if not isinstance(reading, dict) or not reading.get("ok"):
-                continue
-            data = reading.get("data")
-            if not isinstance(data, dict):
-                continue
-
-            millivolts = data.get("battery_voltage_mv")
-            if millivolts is None:
-                volts = data.get("battery_voltage_v")
-                if volts is None:
-                    continue
-                try:
-                    millivolts = float(volts) * 1000.0
-                except (TypeError, ValueError):
-                    continue
-            try:
-                millivolts = float(millivolts)
-            except (TypeError, ValueError, OverflowError):
-                continue
-            if not math.isfinite(millivolts):
-                continue
-            millivolts = round(millivolts)
-
-            # The core-stats frame packs battery_mv as an unsigned 16-bit int.
-            if 0 < millivolts <= 0xFFFF:
-                return millivolts
-        return 0
+        return battery_voltage_mv(readings)
 
     async def _get_companion_stats(self, stats_type: int) -> dict:
         """Return stats dict for companion CMD_GET_STATS (format expected by frame_server + meshcore_py)."""
