@@ -1539,6 +1539,23 @@ class TestTransportForwarding:
 class TestStatistics:
     """RX/TX/dropped counters and recent_packets list."""
 
+    @pytest.mark.parametrize("actual", [18, 0, None])
+    def test_stats_reports_modem_power_without_changing_config(self, handler, actual):
+        handler.config["radio"]["tx_power"] = 22
+        handler.dispatcher.radio.tx_power = 22
+        handler.dispatcher.radio.tx_power_actual = actual
+
+        with patch.object(handler, "storage", None):
+            radio = handler.get_stats()["config"]["radio"]
+
+        assert radio["tx_power"] == 22
+        if actual is not None:
+            assert radio["tx_power_actual"] == actual
+        else:
+            assert "tx_power_actual" not in radio
+        assert handler.config["radio"]["tx_power"] == 22
+        assert "tx_power_actual" not in handler.config["radio"]
+
     def test_initial_counters_zero(self, handler):
         assert handler.rx_count == 0
         assert handler.forwarded_count == 0

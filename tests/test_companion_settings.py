@@ -73,6 +73,24 @@ class TestParseCompanionBridgeKwargs:
 
 
 class TestCompanionRadioCapabilities:
+    @pytest.mark.parametrize("actual, expected", [(18, 18), (0, 0), (None, 22)])
+    def test_companion_uses_reported_power_without_changing_request(self, actual, expected):
+        daemon = RepeaterDaemon.__new__(RepeaterDaemon)
+        daemon.config = {"radio": {"tx_power": 22}}
+        daemon.repeater_handler = SimpleNamespace(radio_config={"tx_power": 22})
+        daemon.radio = SimpleNamespace(tx_power=22, tx_power_actual=actual)
+        bridge = CompanionBridge(
+            LocalIdentity(),
+            AsyncMock(return_value=True),
+            radio_settings_getter=daemon._get_companion_radio_settings,
+        )
+
+        assert bridge.get_radio_params()["tx_power_dbm"] == expected
+        if actual is not None:
+            assert daemon._get_companion_radio_settings()["tx_power_requested"] == 22
+        assert daemon.config["radio"]["tx_power"] == 22
+        assert daemon.repeater_handler.radio_config == {"tx_power": 22}
+
     def test_reads_active_radio_state_and_known_sx1262_limit(self):
         # The SX1262 driver declares its 22 dBm limit as a backend attribute
         # (SX1262Radio.max_tx_power_dbm); the daemon no longer string-matches

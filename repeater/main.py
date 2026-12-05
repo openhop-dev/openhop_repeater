@@ -881,6 +881,10 @@ class RepeaterDaemon:
             value = getattr(radio, attr, None)
             if value is not None:
                 settings[config_key] = value
+        actual_power = getattr(radio, "tx_power_actual", None)
+        if isinstance(actual_power, int):
+            settings["tx_power_requested"] = settings.get("tx_power")
+            settings["tx_power"] = actual_power
         return settings
 
     def _get_companion_max_tx_power_dbm(self):
