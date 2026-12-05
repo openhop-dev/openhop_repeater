@@ -163,6 +163,16 @@ def _sweep_leftovers(store, label: str, current_key: Optional[str]) -> None:
         logger.info(f"Swept {swept} leftover ACL entr{'y' if swept == 1 else 'ies'} of '{label}'")
 
 
+def _wire_password(value: Optional[str]) -> str:
+    """The read-only password as a client can send it.
+
+    Firmware keeps ``ro_password`` in ``char[16]`` and companions send at most
+    15 bytes, so a longer configured value only ever matches its first 15
+    bytes. Cut at a codepoint boundary.
+    """
+    return str(value or "").encode("utf-8")[:15].decode("utf-8", errors="ignore")
+
+
 class ClientInfo:
     """Represents an authenticated client in the access control list."""
 
@@ -171,11 +181,24 @@ class ClientInfo:
         self.permissions = permissions
         self.shared_secret = b""
         self.last_timestamp = 0
+        # REQ replay watermark, apart from the login/text one (MeshCore 1.19
+        # ClientInfo::last_req_timestamp): zero for a new or reloaded entry.
+        self.last_req_timestamp = 0
         self.last_activity = 0
         self.last_login_success = 0
         self.out_path_len = -1
         self.out_path = bytearray()
         self.sync_since = 0  # For room servers - timestamp of last synced message
+        # Logged in with a shared (guest or read-only) password: a transient
+        # session, never stored, first to be evicted (MeshCore 1.19).
+        self.shared_login = False
+        # Telemetry subscription (MeshCore 1.19 ClientInfo::extra.sensor). The
+        # baseline starts at zero with the slot and outlives a subscription.
+        self.telem_push_tag = b"\x00" * 4
+        self.telem_expiry = 0
+        self.telem_scope_region_id = 0
+        self.telem_min_deltas = b""
+        self.telem_prev = bytearray(14)
 
     def is_admin(self) -> bool:
         return is_admin_permissions(self.permissions)
@@ -218,10 +241,13 @@ class ACL:
         identity_label: Optional[str] = None,
         persist_filter: Optional[Callable[["ClientInfo"], bool]] = None,
         adopt_by_label: bool = False,
+        ro_password: Optional[str] = None,
     ):
         self.max_clients = max_clients
         self.admin_password = admin_password or ""
         self.guest_password = guest_password or ""
+        # Repeater read-only password (MeshCore 1.19 ``ro_password``).
+        self.ro_password = _wire_password(ro_password)
         self.allow_read_only = allow_read_only
         self.clients: Dict[bytes, ClientInfo] = {}
 
@@ -283,8 +309,8 @@ class ACL:
 
         Every stored entry is loaded even past ``max_clients``: lowering the
         limit must not silently revoke provisioned grants. An over-full table
-        still evicts non-admins for newcomers; once all are admins, only an
-        admin grant evicts one (see ``_put_client``).
+        still evicts non-admins for newcomers; once all are admins, newcomers
+        are refused (see ``_put_client``).
 
         A failed read is recorded in ``load_error`` and retried by the next
         login or change, so stored keys work again once the store recovers.
@@ -327,9 +353,11 @@ class ACL:
             live = self.clients.get(pub_key)
             if live is not None:
                 # Joined while the store could not be read (a retried load).
-                # Keep the session; a guest session takes its stored grant.
-                if live.permissions == 0:
+                # Keep the session; a guest or shared-password session takes
+                # its stored grant, as a shared login never changes one.
+                if live.permissions == 0 or live.shared_login:
                     live.permissions = permissions
+                    live.shared_login = False
                 # The later login wins: one made while the entry was not known
                 # to be stored went unrecorded, and is written now rather than
                 # at its next login; an entry that has not logged in since
@@ -386,12 +414,14 @@ class ACL:
         guest_password: Optional[str],
         allow_read_only: bool,
         identity_label: Optional[str] = None,
+        ro_password: Optional[str] = None,
     ) -> None:
         """Apply new security settings in one step, so a login never sees half of them."""
         with self._lock:
             self.max_clients = max_clients
             self.admin_password = admin_password or ""
             self.guest_password = guest_password or ""
+            self.ro_password = _wire_password(ro_password)
             self.allow_read_only = allow_read_only
             if identity_label is not None:
                 self._identity_label = identity_label
@@ -431,7 +461,7 @@ class ACL:
         return bytes(self._local_identity.get_public_key()[:PUB_KEY_SIZE]).hex()
 
     def _should_persist(self, client: "ClientInfo") -> bool:
-        if client.permissions == 0:
+        if client.permissions == 0 or client.shared_login:
             return False
         return self._persist_filter is None or bool(self._persist_filter(client))
 
@@ -508,24 +538,21 @@ class ACL:
         self,
         identity: Identity,
         evicted: Optional[list] = None,
-        admin_grant: bool = False,
+        shared: bool = False,
         keep_grants: bool = False,
     ) -> Optional["ClientInfo"]:
         """Find or add a client, firmware ``putClient``. Call under the lock.
 
-        When the table is full the least recently active non-admin is evicted.
-        When every entry is an admin, firmware evicts its last slot, whoever
-        the newcomer is. Here only an authenticated admin grant (``admin_grant``:
-        the admin password, or setperm to an admin role) may evict an admin, so
-        a blank-password or guest login cannot strip provisioned admins one by
-        one; any other newcomer is refused. The admin evicted is the one seen
-        least recently, by its last login when it has not been active since a
-        restart: the stored order is not the order entries were added, so a
-        "last slot" would be arbitrary here.
+        When the table is full, MeshCore 1.19 evicts the least recently active
+        unsaved entry (no permissions, or a shared-password session); failing
+        that, a ``shared`` newcomer (a guest or read-only login) is refused and
+        any other evicts the least recently active non-admin. Admins are never
+        evicted: with no other slot the newcomer is refused. Firmware's
+        "every entry is an admin" note says the same.
 
-        ``keep_grants`` (a blank-password newcomer, who proved nothing) evicts
-        only entries that are not stored, so anonymous logins cannot churn
-        provisioned grants out of the table; with none to evict it is refused.
+        ``keep_grants`` (a blank-password newcomer, who proved nothing) also
+        spares every stored entry, so anonymous logins cannot churn
+        provisioned grants out of the table.
 
         Given ``evicted``, the evicted ``(key, client)`` is appended there and
         its stored entry left for the caller to delete once the newcomer is
@@ -539,39 +566,27 @@ class ACL:
         # Read before an eviction below can prune it.
         watermark = self._evicted_watermarks.get(pub_key, 0)
         if len(self.clients) >= self.max_clients:
-            if not self.clients:
-                logger.error(f"ACL for '{self._identity_label}' has max_clients={self.max_clients}")
-                return None
-            candidates = [
+            pool = [
                 (k, c)
                 for k, c in self.clients.items()
                 if not c.is_admin() and not (keep_grants and self._should_persist(c))
             ]
-            if keep_grants and not candidates:
-                logger.warning(
-                    f"ACL for '{self._identity_label}' is full of stored grants "
-                    f"(max_clients={self.max_clients}): refused a blank-password newcomer"
-                )
-                return None
-            if candidates:
-                evict_key, evict_client = min(candidates, key=lambda kc: kc[1].last_activity)
-                logger.info(f"ACL full, evicted least active client {evict_key[:6].hex()}...")
-            elif not admin_grant:
-                logger.warning(
-                    f"ACL for '{self._identity_label}' is full of admins "
-                    f"(max_clients={self.max_clients}): refused a non-admin newcomer"
-                )
-                return None
+            unsaved = [(k, c) for k, c in pool if c.permissions == 0 or c.shared_login]
+            if unsaved:
+                candidates = unsaved
+            elif shared:
+                candidates = []
             else:
-                evict_key, evict_client = min(
-                    self.clients.items(),
-                    key=lambda kc: max(kc[1].last_activity, kc[1].last_login_success),
-                )
+                candidates = pool
+            if not candidates:
                 logger.warning(
-                    f"ACL for '{self._identity_label}' is full of admins "
-                    f"(max_clients={self.max_clients}): evicted the least recently "
-                    f"seen, {evict_key[:6].hex()}..."
+                    f"ACL for '{self._identity_label}' is full "
+                    f"(max_clients={self.max_clients}) of entries this login may not "
+                    f"evict: refused a newcomer"
                 )
+                return None
+            evict_key, evict_client = min(candidates, key=lambda kc: kc[1].last_activity)
+            logger.info(f"ACL full, evicted least active client {evict_key[:6].hex()}...")
             del self.clients[evict_key]
             self._evicted_watermarks.pop(evict_key, None)
             self._evicted_watermarks[evict_key] = evict_client.last_timestamp
@@ -582,6 +597,7 @@ class ACL:
 
         client = ClientInfo(identity, 0)
         client.last_timestamp = watermark
+        client.shared_login = shared
         self.clients[pub_key] = client
         return client
 
@@ -684,13 +700,14 @@ class ACL:
                 return False
             existing = self.clients.get(pub_key)
             previous = existing.permissions if existing is not None else None
+            previous_shared = existing.shared_login if existing is not None else False
             evicted = []
-            client = self._put_client(
-                identity, evicted, admin_grant=is_admin_permissions(permissions)
-            )
+            client = self._put_client(identity, evicted)
             if client is None:
                 return False
             client.permissions = permissions
+            # An explicit grant is saved, even over a shared-password session.
+            client.shared_login = False
             client.shared_secret = self._derive_secret(pub_key) or client.shared_secret
             try:
                 self._sync_entry(pub_key)
@@ -700,6 +717,7 @@ class ACL:
                     self._undo_put(pub_key, True, evicted)
                 else:
                     client.permissions = previous
+                    client.shared_login = previous_shared
                 raise
             self._commit_evictions(evicted, bytes(pub_key))
             logger.info(f"setperm: {pub_key[:6].hex()}... permissions=0x{permissions:02X}")
@@ -831,7 +849,11 @@ class ACL:
                 if not (self.allow_read_only or open_guest):
                     logger.info("Blank password, sender not in ACL and read-only disabled")
                     return False, 0
-                client = self._put_client(client_identity, evicted, keep_grants=True)
+                # On a repeater this is firmware's guest-password match, a
+                # shared login; a room keeps its stricter allow_read_only.
+                client = self._put_client(
+                    client_identity, evicted, shared=not is_room_server, keep_grants=True
+                )
                 if client is None:
                     return False, 0
                 client.permissions = PERM_ACL_GUEST
@@ -863,6 +885,10 @@ class ACL:
         if admin_pwd and password == admin_pwd:
             permissions = PERM_ACL_ADMIN
             logger.info(f"Admin password validated for '{target_identity_name or 'unknown'}'")
+        elif not is_room_server and self.ro_password and password == self.ro_password:
+            # MeshCore 1.19 repeater: admin, then read-only, then guest.
+            permissions = PERM_ACL_READ_ONLY
+            logger.info(f"Read-only password validated for '{target_identity_name or 'unknown'}'")
         elif guest_pwd and password == guest_pwd:
             # Firmware splits the guest password by server type. simple_repeater
             # grants GUEST (may fetch base telemetry, may not change settings);
@@ -873,13 +899,18 @@ class ACL:
                 f"(role={role_name(permissions)})"
             )
         else:
+            # Deliberately stricter than firmware's room server, whose
+            # allow_read_only also admits a wrong non-blank password as a
+            # guest: here only a blank password does (above).
             logger.info(f"Invalid password for '{target_identity_name or 'unknown'}'")
             return False, 0
 
+        # A repeater's guest and read-only passwords are shared: such a login
+        # is never saved and never evicts a saved entry (MeshCore 1.19). A
+        # room keeps firmware's room rules: any password login is its own.
+        shared = not is_room_server and permissions != PERM_ACL_ADMIN
         is_new = pub_key not in self.clients
-        client = self._put_client(
-            client_identity, evicted, admin_grant=permissions == PERM_ACL_ADMIN
-        )
+        client = self._put_client(client_identity, evicted, shared=shared)
         if client is None:
             return False, 0
         if is_new:
@@ -889,20 +920,30 @@ class ACL:
             self._undo_put(pub_key, is_new, evicted)
             return False, 0
         self._touch_client_session(client, shared_secret, timestamp, sync_since=sync_since)
-        client.permissions &= ~PERM_ACL_ROLE_MASK
-        client.permissions |= permissions
-        # Firmware saves after any non-guest password login. _sync_entry writes
-        # only when the stored permissions changed, and a guest has none to store.
-        # A failed write does not fail the login: the session is valid, and the
-        # grant is written by the next change that succeeds. Whoever it evicted
-        # is then left stored, so a restart cannot lose both grants.
-        try:
-            self._sync_entry(pub_key)
-        except ACLStoreError:
-            self._defer_evictions(evicted, bytes(pub_key))
+        # A shared login leaves a saved entry's permissions byte alone.
+        if not shared or client.permissions == 0 or client.shared_login:
+            client.permissions &= ~PERM_ACL_ROLE_MASK
+            client.permissions |= permissions
+            client.shared_login = shared
+        if shared:
+            # Firmware writes nothing for a shared login, even by a saved
+            # entry: neither its grant nor its login time. It evicts only
+            # unsaved entries, so there is nothing to keep stored; evictions
+            # an earlier failed admin write left pending stay with that grant.
+            self._commit_evictions(evicted)
         else:
-            self._commit_evictions(evicted, bytes(pub_key))
-        self._record_login(bytes(pub_key), client)
+            # Firmware saves after an admin login. _sync_entry writes only when
+            # the stored permissions changed. A failed write does not fail the
+            # login: the session is valid, and the grant is written by the next
+            # change that succeeds. Whoever it evicted is then left stored, so
+            # a restart cannot lose both grants.
+            try:
+                self._sync_entry(pub_key)
+            except ACLStoreError:
+                self._defer_evictions(evicted, bytes(pub_key))
+            else:
+                self._commit_evictions(evicted, bytes(pub_key))
+            self._record_login(bytes(pub_key), client)
 
         logger.info(f"Login success! Role: {client.role_name()}")
         return True, client.permissions

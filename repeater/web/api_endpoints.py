@@ -38,7 +38,7 @@ from repeater.modem_config import (
 )
 from repeater.policy_engine import PolicyEngine
 from repeater.service_utils import get_buildroot_image_info
-from repeater.utils_packet import create_scoped_advert_packet
+from repeater.utils_packet import create_scoped_advert_packet, resolve_advert_location
 
 from .auth.middleware import require_auth
 from .auth_endpoints import AuthAPIEndpoints
@@ -159,7 +159,7 @@ POLICY_GROUP_KINDS = {
 # POST   /api/create_identity {"name": "...", "identity_key": "...", "type": "room_server", "settings": {...}} - Create identity
 # PUT    /api/update_identity {"name": "...", "new_name": "...", "identity_key": "...", "settings": {...}} - Update identity
 # DELETE /api/delete_identity?name=<name> - Delete identity
-# POST   /api/send_room_server_advert {"name": "...", "node_name": "...", "latitude": 0.0, "longitude": 0.0} - Send room server advert
+# POST   /api/send_room_server_advert {"name": "..."} - Send room server advert using its location policy
 
 # ACL (Access Control List)
 # GET    /api/acl_info - Get ACL configuration and stats for all identities
@@ -5750,10 +5750,21 @@ class APIEndpoints:
                 if not isinstance(unscoped_flood_allow, bool):
                     return self._error("unscoped_flood_allow must be a boolean value")
 
-                # Update the running configuration first (like CAD settings)
+                # Update the running configuration first (like CAD settings);
+                # a failed save restores it, so forwarding and the receive
+                # map never disagree.
                 if "mesh" not in self.config:
                     self.config["mesh"] = {}
-                self.config["mesh"]["unscoped_flood_allow"] = unscoped_flood_allow
+                mesh_cfg = self.config["mesh"]
+                had_previous = "unscoped_flood_allow" in mesh_cfg
+                previous = mesh_cfg.get("unscoped_flood_allow")
+                mesh_cfg["unscoped_flood_allow"] = unscoped_flood_allow
+
+                def _restore():
+                    if had_previous:
+                        mesh_cfg["unscoped_flood_allow"] = previous
+                    else:
+                        mesh_cfg.pop("unscoped_flood_allow", None)
 
                 # Get the actual config path from daemon instance (same as CAD settings)
                 config_path = getattr(self, "_config_path", "/etc/openhop_repeater/config.yaml")
@@ -5770,11 +5781,21 @@ class APIEndpoints:
                             f"Updated running config and saved unscoped flood policy to file: {'allow' if unscoped_flood_allow else 'deny'}"
                         )
                     else:
+                        _restore()
                         logger.error("Failed to save unscoped flood policy to file")
                         return self._error("Failed to save configuration to file")
                 except Exception as e:
+                    _restore()
                     logger.error(f"Failed to save unscoped flood policy to file: {e}")
                     return self._error(f"Failed to save configuration to file: {e}")
+
+                # The receive map's wildcard flag follows this policy.
+                refresh_region_map = getattr(self.daemon_instance, "refresh_region_map", None)
+                if callable(refresh_region_map):
+                    try:
+                        refresh_region_map()
+                    except Exception as e:
+                        logger.warning(f"Failed to refresh the region map: {e}")
 
                 return self._success(
                     {"unscoped_flood_allow": unscoped_flood_allow},
@@ -7573,10 +7594,7 @@ class APIEndpoints:
 
             # Get settings from config
             settings = config.get("settings", {})
-            node_name = settings.get("node_name", name)
-            latitude = settings.get("latitude", 0.0)
-            longitude = settings.get("longitude", 0.0)
-            disable_fwd = settings.get("disable_fwd", False)
+            node_name = settings.get("node_name", settings.get("room_name", name))
 
             # Send the advert asynchronously
             if self.event_loop is None:
@@ -7586,11 +7604,10 @@ class APIEndpoints:
 
             future = asyncio.run_coroutine_threadsafe(
                 self._send_room_server_advert_async(
+                    room_name=name,
                     identity=identity,
                     node_name=node_name,
-                    latitude=latitude,
-                    longitude=longitude,
-                    disable_fwd=disable_fwd,
+                    identity_config=config,
                 ),
                 self.event_loop,
             )
@@ -7598,6 +7615,7 @@ class APIEndpoints:
             result = future.result(timeout=10)
 
             if result:
+                latitude, longitude = result
                 return self._success(
                     {
                         "name": name,
@@ -7616,35 +7634,24 @@ class APIEndpoints:
             logger.error(f"Error sending room server advert: {e}", exc_info=True)
             return self._error(e)
 
-    async def _send_room_server_advert_async(
-        self, identity, node_name, latitude, longitude, disable_fwd
-    ):
-        """Send advert for a room server identity"""
+    async def _send_room_server_advert_async(self, room_name, identity, node_name, identity_config):
         try:
-            if self.daemon_instance and hasattr(self.daemon_instance, "_send_room_server_advert"):
-                identity_manager = getattr(self.daemon_instance, "identity_manager", None)
-                room_name = node_name
-                room_cfg = {
-                    "settings": {
-                        "node_name": node_name,
-                        "latitude": latitude,
-                        "longitude": longitude,
-                    }
-                }
-                if identity_manager is not None:
-                    for n, room_identity, cfg in identity_manager.get_identities_by_type(
-                        "room_server"
-                    ):
-                        if room_identity is identity:
-                            room_name = n
-                            room_cfg = cfg
-                            break
-                return await self.daemon_instance._send_room_server_advert(
+            settings = identity_config.get("settings", {})
+            latitude, longitude, _ = resolve_advert_location(
+                settings.get("advert_loc_policy"),
+                settings.get("latitude", 0.0),
+                settings.get("longitude", 0.0),
+                getattr(self.daemon_instance, "gps_service", None),
+            )
+            send_advert = getattr(self.daemon_instance, "_send_room_server_advert", None)
+            if callable(send_advert):
+                sent = await send_advert(
                     room_name=room_name,
                     identity=identity,
-                    identity_config=room_cfg,
+                    identity_config=identity_config,
                     advert_kind="manual",
                 )
+                return (latitude, longitude) if sent else None
 
             from openhop_core.protocol.constants import (
                 ADVERT_FLAG_HAS_NAME,
@@ -7653,9 +7660,8 @@ class APIEndpoints:
 
             if not self.daemon_instance or not self.daemon_instance.dispatcher:
                 logger.error("Cannot send advert: dispatcher not initialized")
-                return False
+                return None
 
-            # Build flags - just use HAS_NAME for room servers
             flags = ADVERT_FLAG_IS_ROOM_SERVER | ADVERT_FLAG_HAS_NAME
 
             mesh_config = self.config.get("mesh", {}) if isinstance(self.config, dict) else {}
@@ -7678,7 +7684,7 @@ class APIEndpoints:
 
             if not sent:
                 logger.error("Failed to send room server advert: packet transmission was rejected")
-                return False
+                return None
 
             # Mark as seen only when bypassing the engine and sending directly.
             if not callable(injector) and self.daemon_instance.repeater_handler:
@@ -7690,11 +7696,11 @@ class APIEndpoints:
             )
             if scoped_region_name:
                 logger.info("Room server advert scoped to default region '%s'", scoped_region_name)
-            return True
+            return latitude, longitude
 
         except Exception as e:
             logger.error(f"Failed to send room server advert: {e}", exc_info=True)
-            return False
+            return None
 
     # ========== ACL (Access Control List) Endpoints ==========
 
@@ -7836,6 +7842,7 @@ class APIEndpoints:
                         **self._acl_counts(acl),
                         "has_admin_password": bool(acl.admin_password),
                         "has_guest_password": bool(acl.guest_password),
+                        "has_ro_password": bool(getattr(acl, "ro_password", "")),
                         "allow_read_only": acl.allow_read_only,
                     }
                 )
@@ -7970,6 +7977,9 @@ class APIEndpoints:
                                 "permissions": acl_role_name(permissions),
                                 "permissions_value": permissions & 0xFF,
                                 "persisted": acl.is_persisted(pub_key),
+                                # Logged in with a shared guest or read-only
+                                # password: a session, never saved.
+                                "shared_login": bool(getattr(client, "shared_login", False)),
                                 "last_activity": client.last_activity,
                                 "last_login_success": client.last_login_success,
                                 "last_timestamp": client.last_timestamp,
@@ -8941,7 +8951,7 @@ class APIEndpoints:
             else:
                 # Redact sensitive fields
                 sec = exported.get("repeater", {}).get("security", {})
-                for field in ("admin_password", "guest_password", "jwt_secret"):
+                for field in ("admin_password", "guest_password", "ro_password", "jwt_secret"):
                     if field in sec:
                         sec[field] = "*** REDACTED ***"
 
@@ -9195,7 +9205,12 @@ class APIEndpoints:
                     sec = value.get("security", {})
                     if isinstance(sec, dict):
                         cur_sec = self.config.get("repeater", {}).get("security", {})
-                        for field in ("admin_password", "guest_password", "jwt_secret"):
+                        for field in (
+                            "admin_password",
+                            "guest_password",
+                            "ro_password",
+                            "jwt_secret",
+                        ):
                             if sec.get(field) == "*** REDACTED ***":
                                 sec[field] = cur_sec.get(field, "")
                     # Restore identity_key only if a real (non-redacted) hex value is provided

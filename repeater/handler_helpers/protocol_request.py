@@ -5,6 +5,7 @@ Provides repeater-specific callbacks for status and telemetry requests.
 """
 
 import asyncio
+import functools
 import logging
 import struct
 import time
@@ -15,6 +16,9 @@ from openhop_core.node.handlers.protocol_request import (
     REQ_TYPE_GET_OWNER_INFO,
     REQ_TYPE_GET_STATUS,
     REQ_TYPE_GET_TELEMETRY_DATA,
+    REQ_TYPE_KEEP_ALIVE,
+    REQ_TYPE_SUBSCRIBE,
+    REQ_TYPE_UNSUBSCRIBE,
     SERVER_RESPONSE_DELAY_MS,
     ProtocolRequestHandler,
 )
@@ -29,7 +33,38 @@ from openhop_core.protocol.cayenne_lpp import (
 )
 from openhop_core.protocol.constants import TELEM_PERM_ENVIRONMENT
 
+from repeater import telemetry_subscriptions
+
 logger = logging.getLogger("ProtocolRequestHelper")
+
+# Counters that ``clear stats`` resets for one identity (firmware clearStats:
+# radio, Dispatcher and duplicate-table counters; air time and uptime stay).
+_CLEARABLE_COUNTERS = (
+    "n_packets_recv",
+    "n_packets_sent",
+    "n_sent_flood",
+    "n_sent_direct",
+    "n_recv_flood",
+    "n_recv_direct",
+    "n_direct_dups",
+    "n_flood_dups",
+    "n_recv_errors",
+)
+
+
+def _sat_u16(value) -> int:
+    """Saturate to a C ``uint16_t`` (firmware clamps its duplicate counters)."""
+    return min(max(int(value or 0), 0), 0xFFFF)
+
+
+def _sat_i16(value) -> int:
+    """Saturate to a C ``int16_t`` (RSSI, noise floor, SNR x4)."""
+    return min(max(int(value or 0), -0x8000), 0x7FFF)
+
+
+def _wrap_u32(value) -> int:
+    """Wrap to a C ``uint32_t``, as firmware's counters do."""
+    return int(value or 0) & 0xFFFFFFFF
 
 
 class ProtocolRequestHelper:
@@ -45,6 +80,7 @@ class ProtocolRequestHelper:
         neighbor_tracker=None,
         config=None,
         sensor_manager=None,
+        room_server_lookup=None,
     ):
 
         self.identity_manager = identity_manager
@@ -55,9 +91,46 @@ class ProtocolRequestHelper:
         self.neighbor_tracker = neighbor_tracker
         self.config = config or {}
         self.sensor_manager = sensor_manager
+        # fn(hash_byte) -> RoomServer or None, for a room's post counters,
+        # KEEP_ALIVE and push-failure reset.
+        self.room_server_lookup = room_server_lookup
+        # fn() -> the RegionEntry mesh.default_region names, or None: the
+        # scope a telemetry subscription takes when its request had none.
+        self.default_region_fn = None
 
         # Dictionary of core handlers keyed by dest_hash
         self.handlers = {}
+        # Sticky ERR_EVENT_* flags per identity (firmware Dispatcher::_err_flags).
+        self._err_flags = {}
+        # Counter values at the last ``clear stats``, per identity.
+        self._status_baselines = {}
+
+    def note_error_event(self, hash_byte: int, flag: int) -> None:
+        """Set a sticky ``err_events`` flag for one identity's status reply."""
+        self._err_flags[hash_byte] = self._err_flags.get(hash_byte, 0) | (flag & 0xFFFF)
+
+    def error_flags(self, hash_byte: int) -> int:
+        return self._err_flags.get(hash_byte, 0)
+
+    def clear_stats(self, hash_byte: int) -> bool:
+        """``clear stats``: restart this identity's status counters and error flags.
+
+        The engine's counters also feed the dashboard, so they are not zeroed:
+        the status reply reports them relative to this snapshot instead.
+        """
+        values = self._status_counters()
+        self._status_baselines[hash_byte] = {k: values[k] for k in _CLEARABLE_COUNTERS}
+        self._err_flags.pop(hash_byte, None)
+        return True
+
+    def _room_server(self, hash_byte: int):
+        lookup = self.room_server_lookup
+        if lookup is None:
+            return None
+        try:
+            return lookup(hash_byte)
+        except Exception:
+            return None
 
     def register_identity(self, name: str, identity, identity_type: str = "repeater"):
 
@@ -72,14 +145,32 @@ class ProtocolRequestHelper:
         # Create ACL contacts wrapper
         acl_contacts = self._create_acl_contacts_wrapper(identity_acl)
 
-        # Build request handlers dict
-        request_handlers = {
-            REQ_TYPE_GET_STATUS: self._handle_get_status,
-            REQ_TYPE_GET_TELEMETRY_DATA: self._handle_get_telemetry,
-            REQ_TYPE_GET_ACCESS_LIST: self._make_handle_get_access_list(identity_acl),
-            REQ_TYPE_GET_NEIGHBOURS: self._handle_get_neighbours,
-            REQ_TYPE_GET_OWNER_INFO: self._handle_get_owner_info,
-        }
+        is_room = identity_type == "room_server"
+        status = functools.partial(self._handle_get_status, hash_byte=hash_byte, room=is_room)
+        if is_room:
+            # simple_room_server handleRequest: status (room layout), telemetry,
+            # admin-only access list, and a direct KEEP_ALIVE answered by ACK.
+            request_handlers = {
+                REQ_TYPE_GET_STATUS: status,
+                REQ_TYPE_GET_TELEMETRY_DATA: self._handle_get_telemetry,
+                REQ_TYPE_GET_ACCESS_LIST: self._make_handle_get_access_list(
+                    identity_acl, admins_only=True
+                ),
+                REQ_TYPE_KEEP_ALIVE: functools.partial(
+                    self._handle_room_keep_alive, hash_byte=hash_byte
+                ),
+            }
+        else:
+            request_handlers = {
+                REQ_TYPE_GET_STATUS: status,
+                REQ_TYPE_GET_TELEMETRY_DATA: self._handle_get_telemetry,
+                REQ_TYPE_GET_ACCESS_LIST: self._make_handle_get_access_list(identity_acl),
+                REQ_TYPE_GET_NEIGHBOURS: self._handle_get_neighbours,
+                REQ_TYPE_GET_OWNER_INFO: self._handle_get_owner_info,
+                # MeshCore 1.19: telemetry pushes, on repeaters only.
+                REQ_TYPE_SUBSCRIBE: self._handle_subscribe,
+                REQ_TYPE_UNSUBSCRIBE: self._handle_unsubscribe,
+            }
 
         # Create core handler
         handler = ProtocolRequestHandler(
@@ -89,6 +180,10 @@ class ProtocolRequestHelper:
             get_clients_fn=lambda src_hash: self._get_clients_from_acl(identity_acl, src_hash),
             request_handlers=request_handlers,
             log_fn=logger.info,
+            replay_mode="room" if is_room else "repeater",
+            on_request_accepted=(
+                functools.partial(self._on_room_request_accepted, hash_byte) if is_room else None
+            ),
         )
 
         self.handlers[hash_byte] = {
@@ -171,14 +266,8 @@ class ProtocolRequestHelper:
             logger.error(f"Error processing protocol request: {e}", exc_info=True)
             return False
 
-    def _handle_get_status(self, client, timestamp: int, req_data: bytes):
-        """Build 56-byte RepeaterStats (firmware layout from MeshCore simple_repeater/MyMesh.h)."""
-        # RepeaterStats: uint16 batt, uint16 curr_tx_queue_len, int16 noise_floor, int16 last_rssi,
-        # uint32 n_packets_recv, n_packets_sent, total_air_time_secs, total_up_time_secs,
-        # n_sent_flood, n_sent_direct, n_recv_flood, n_recv_direct,
-        # uint16 err_events, int16 last_snr (×4), uint16 n_direct_dups, n_flood_dups,
-        # uint32 total_rx_air_time_secs, n_recv_errors  → 56 bytes
-
+    def _status_counters(self) -> dict:
+        """The node's current status figures, before any ``clear stats`` baseline."""
         # Battery Readings: uses first configured sensor that reports bus/pack voltage.
         readings = self._get_sensor_readings()
         batt = int(min(max(self._battery_voltage(readings) * 1000, 0), 0xFFFF))
@@ -191,7 +280,13 @@ class ProtocolRequestHelper:
 
         # Radio: noise floor, last RSSI, last SNR (firmware stores SNR × 4)
         if self.radio:
-            noise_floor = int(getattr(self.radio, "get_noise_floor", lambda: 0)() or 0)
+            # The engine's sampler keeps the noise floor; asking a KISS modem
+            # here blocks the loop for up to its command timeout.
+            cached = getattr(self.engine, "get_cached_noise_floor", None)
+            if callable(cached):
+                noise_floor = int(cached() or 0)
+            else:
+                noise_floor = int(getattr(self.radio, "get_noise_floor", lambda: 0)() or 0)
             if callable(getattr(self.radio, "get_last_rssi", None)):
                 last_rssi = int(self.radio.get_last_rssi() or -120)
             else:
@@ -258,40 +353,145 @@ class ProtocolRequestHelper:
         elif self.radio:
             n_recv_errors = int(getattr(self.radio, "crc_error_count", 0) or 0)
 
-        # Pack 56-byte RepeaterStats (layout matches firmware)
-        stats = struct.pack(
-            "<HHhhIIIIIIIIHhHHII",
-            batt,  # battery in mV
-            0,  # curr_tx_queue_len (TODO)
-            noise_floor,
-            last_rssi,
-            n_packets_recv,
-            n_packets_sent,
-            total_air_time_secs,
-            total_up_time_secs,
-            n_sent_flood,
-            n_sent_direct,
-            n_recv_flood,
-            n_recv_direct,
-            0,  # err_events
-            last_snr,
-            n_direct_dups,
-            n_flood_dups,
-            total_rx_air_time_secs,
-            n_recv_errors,
+        return {
+            "batt": batt,
+            "curr_tx_queue_len": self._tx_queue_len(),
+            "noise_floor": noise_floor,
+            "last_rssi": last_rssi,
+            "last_snr": last_snr,
+            "n_packets_recv": n_packets_recv,
+            "n_packets_sent": n_packets_sent,
+            "total_air_time_secs": total_air_time_secs,
+            "total_up_time_secs": total_up_time_secs,
+            "n_sent_flood": n_sent_flood,
+            "n_sent_direct": n_sent_direct,
+            "n_recv_flood": n_recv_flood,
+            "n_recv_direct": n_recv_direct,
+            "n_direct_dups": n_direct_dups,
+            "n_flood_dups": n_flood_dups,
+            "total_rx_air_time_secs": total_rx_air_time_secs,
+            "n_recv_errors": n_recv_errors,
+        }
+
+    def _tx_queue_len(self) -> int:
+        """Packets waiting to transmit (firmware ``_mgr->getOutboundTotal()``)."""
+        pending = getattr(self.engine, "pending_tx_count", 0) if self.engine else 0
+        try:
+            return int(pending() if callable(pending) else pending)
+        except (TypeError, ValueError):
+            return 0
+
+    def _handle_get_status(
+        self,
+        client,
+        timestamp: int,
+        req_data: bytes,
+        *,
+        hash_byte=None,
+        room: bool = False,
+    ):
+        """Build the firmware status struct for this identity.
+
+        A repeater answers a 56-byte RepeaterStats (simple_repeater/MyMesh.h); a
+        room server a 52-byte ServerStats (simple_room_server/MyMesh.h), whose
+        last four bytes are uint16 n_posted and n_post_push.
+        """
+        v = self._status_counters()
+        baseline = self._status_baselines.get(hash_byte, {})
+        for key, base in baseline.items():
+            # A counter that went backwards (engine restart) restarts from zero.
+            v[key] = v[key] - base if v[key] >= base else v[key]
+
+        # Every value is fitted to its C field first: struct.pack raises on an
+        # out-of-range int, which would drop the whole reply. Firmware saturates
+        # the uint16 duplicate counters at 0xFFFF; its uint32 counters wrap.
+        common = (
+            _sat_u16(v["batt"]),  # battery in mV
+            _sat_u16(v["curr_tx_queue_len"]),
+            _sat_i16(v["noise_floor"]),
+            _sat_i16(v["last_rssi"]),
+            _wrap_u32(v["n_packets_recv"]),
+            _wrap_u32(v["n_packets_sent"]),
+            _wrap_u32(v["total_air_time_secs"]),
+            _wrap_u32(v["total_up_time_secs"]),
+            _wrap_u32(v["n_sent_flood"]),
+            _wrap_u32(v["n_sent_direct"]),
+            _wrap_u32(v["n_recv_flood"]),
+            _wrap_u32(v["n_recv_direct"]),
+            self.error_flags(hash_byte) & 0xFFFF,
+            _sat_i16(v["last_snr"]),
+            _sat_u16(v["n_direct_dups"]),
+            _sat_u16(v["n_flood_dups"]),
         )
+        if room:
+            room_server = self._room_server(hash_byte)
+            n_posted = getattr(room_server, "num_posted", 0) if room_server else 0
+            n_post_push = getattr(room_server, "num_post_pushes", 0) if room_server else 0
+            # uint16 counters that wrap, as firmware's do.
+            stats = struct.pack(
+                "<HHhhIIIIIIIIHhHHHH",
+                *common,
+                int(n_posted) & 0xFFFF,
+                int(n_post_push) & 0xFFFF,
+            )
+        else:
+            stats = struct.pack(
+                "<HHhhIIIIIIIIHhHHII",
+                *common,
+                _wrap_u32(v["total_rx_air_time_secs"]),
+                _wrap_u32(v["n_recv_errors"]),
+            )
 
         logger.debug(
             "GET_STATUS: uptime=%ds, noise=%ddBm, rssi=%ddBm, snr=%.1fdB, rx=%s, tx=%s",
-            total_up_time_secs,
-            noise_floor,
-            last_rssi,
-            last_snr / 4.0,
-            n_packets_recv,
-            n_packets_sent,
+            v["total_up_time_secs"],
+            v["noise_floor"],
+            v["last_rssi"],
+            v["last_snr"] / 4.0,
+            v["n_packets_recv"],
+            v["n_packets_sent"],
         )
 
         return stats
+
+    def _on_room_request_accepted(self, hash_byte: int, client, timestamp: int) -> None:
+        """simple_room_server: an accepted REQ resets the client's push failures."""
+        room_server = self._room_server(hash_byte)
+        if room_server is not None:
+            room_server.reset_push_failures(client.id.get_public_key())
+
+    def _handle_room_keep_alive(
+        self, client, timestamp: int, req_data: bytes, packet=None, *, hash_byte=None
+    ):
+        """simple_room_server KEEP_ALIVE: answered by ACK, never by a RESPONSE.
+
+        Only a direct-routed KEEP_ALIVE counts; a flood one reaches handleRequest,
+        which has no case for it and so sends nothing.
+        """
+        if packet is None or not packet.is_route_direct():
+            return None
+        room_server = self._room_server(hash_byte)
+        if room_server is None:
+            return None
+        room_server.handle_keep_alive(client, timestamp, req_data)
+        return None
+
+    def _handle_subscribe(self, client, timestamp: int, req_data: bytes, packet=None):
+        return telemetry_subscriptions.handle_subscribe(
+            client, req_data, packet, default_region_fn=self.default_region_fn
+        )
+
+    def _handle_unsubscribe(self, client, timestamp: int, req_data: bytes):
+        return telemetry_subscriptions.handle_unsubscribe(client, req_data)
+
+    def subscription_targets(self):
+        """``(identity, acl)`` of each identity that takes telemetry subscriptions."""
+        for hash_byte, entry in list(self.handlers.items()):
+            if entry.get("type") != "repeater":
+                continue
+            acl = self.acl_dict.get(hash_byte)
+            if acl is not None:
+                yield entry["identity"], acl
 
     def _handle_get_telemetry(self, client, timestamp: int, req_data: bytes):
         """Return CayenneLPP telemetry: base voltage + configured sensors.
@@ -312,7 +512,14 @@ class ProtocolRequestHelper:
         # Guests get base telemetry only (firmware: PERM_ACL_GUEST -> perm_mask 0).
         if hasattr(client, "is_guest") and client.is_guest():
             perm_mask = 0x00
+        return self.build_telemetry(perm_mask)
 
+    def build_telemetry(self, perm_mask: int = 0xFF) -> bytes:
+        """CayenneLPP telemetry for ``perm_mask``: base voltage, then sensors if allowed.
+
+        The subscription push reads it with every permission, as firmware's
+        ``querySensors(0xFF, ...)``.
+        """
         readings = self._get_sensor_readings()
 
         # Base voltage entry: configured UPS/battery voltage when available,
@@ -428,15 +635,24 @@ class ProtocolRequestHelper:
                 pass
         return bytes(out)
 
-    def _make_handle_get_access_list(self, identity_acl):
+    def _make_handle_get_access_list(self, identity_acl, admins_only: bool = False):
         """Create a closure for GET_ACCESS_LIST bound to a specific identity ACL."""
 
         def _handler(client, timestamp: int, req_data: bytes):
-            return self._handle_get_access_list(client, timestamp, req_data, identity_acl)
+            return self._handle_get_access_list(
+                client, timestamp, req_data, identity_acl, admins_only=admins_only
+            )
 
         return _handler
 
-    def _handle_get_access_list(self, client, timestamp: int, req_data: bytes, identity_acl):
+    def _handle_get_access_list(
+        self,
+        client,
+        timestamp: int,
+        req_data: bytes,
+        identity_acl,
+        admins_only: bool = False,
+    ):
         """Return ACL entries: [pub_key_prefix(6) + permissions(1)] per client.
 
         Admin-only. Matches C++ simple_repeater handleRequest REQ_TYPE_GET_ACCESS_LIST.
@@ -452,6 +668,8 @@ class ProtocolRequestHelper:
 
         result = bytearray()
         for ci in identity_acl.get_all_clients():
+            if admins_only and not ci.is_admin():
+                continue  # simple_room_server lists admins only
             if ci.permissions == 0:
                 # Skip deleted entries. Firmware does the same check verbatim,
                 # so plain guests (role 0, no extra bits) are deliberately

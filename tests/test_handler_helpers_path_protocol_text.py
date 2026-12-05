@@ -1,4 +1,5 @@
 import asyncio
+import logging
 import struct
 import time
 from types import SimpleNamespace
@@ -10,7 +11,7 @@ from openhop_core.hardware.tcp_radio import TCPLoRaRadio
 from openhop_core.hardware.usb_radio import USBLoRaRadio
 from openhop_core.node.handlers.result import HandlerResult
 from openhop_core.node.handlers.text import TXT_ACK_DELAY_MS
-from openhop_core.protocol import Identity, LocalIdentity
+from openhop_core.protocol import CryptoUtils, Identity, LocalIdentity
 from openhop_core.protocol.constants import PAYLOAD_TYPE_ACK
 from openhop_core.protocol.packet_builder import PacketBuilder
 
@@ -775,6 +776,23 @@ async def test_room_dispatches_on_type_not_text(txt_type, is_command):
 
 
 @pytest.mark.asyncio
+async def test_room_password_command_is_redacted_in_the_log(caplog):
+    helper, room = _room_helper()
+    room.cli.handle_command = MagicMock(return_value="OK - hunter2")
+
+    with caplog.at_level(logging.INFO):
+        await _deliver(
+            helper,
+            _TxtPacket("set ro.password hunter2", 1, sender_timestamp=100),
+            identity_type="room_server",
+            name="room",
+        )
+
+    assert room.cli.handle_command.called
+    assert "hunter2" not in caplog.text
+
+
+@pytest.mark.asyncio
 async def test_room_runs_a_command_whose_text_is_not_a_known_prefix():
     """[fails pre-fix] The other direction: an unrecognised CLI command still runs.
 
@@ -1013,6 +1031,70 @@ async def test_guest_plain_post_earns_no_ack_on_the_wire(permissions, expect_ack
     assert room.add_post.await_count == (1 if expect_ack else 0)
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("out_path", [None, b"\xaa\xbb"])
+async def test_flooded_room_post_gets_a_four_byte_server_ack(out_path):
+    """simple_room_server: createAck(sha256(data[:5+strlen], client)[:4]),
+    flooded with no saved path and direct along it otherwise; never the
+    six-byte ACK in a PATH return that a chat node sends."""
+    from repeater.handler_helpers.text import CORE_ACCEPTS_SERVER_ACKS
+
+    if not CORE_ACCEPTS_SERVER_ACKS:
+        pytest.skip("installed openhop_core has no server_acks option")
+
+    server, sender = _distinct_identities(2)
+    acl = ACL()
+    client = ClientInfo(Identity(sender.get_public_key()), permissions=PERM_ACL_READ_WRITE)
+    client.shared_secret = Identity(sender.get_public_key()).calc_shared_secret(
+        server.get_private_key()
+    )
+    if out_path is not None:
+        client.out_path = out_path
+        client.out_path_len = len(out_path)
+    acl.clients[sender.get_public_key()] = client
+
+    injector = AsyncMock(return_value=True)
+    helper = TextHelper(
+        identity_manager=MagicMock(),
+        packet_injector=injector,
+        acl_dict={server.get_public_key()[0]: acl},
+    )
+    room = MagicMock()
+    room.add_post = AsyncMock(return_value=True)
+    room.cli = None
+    helper.register_identity("room", server, identity_type="room_server", radio_config={})
+    helper.room_servers[server.get_public_key()[0]] = room
+
+    packet, _crc = PacketBuilder.create_text_message(
+        _SendDest(server.get_public_key()),
+        sender,
+        "hello room",
+        0,
+        "flood",
+        None,
+        0,
+        timestamp=1234,
+    )
+    assert await helper.process_text_packet(packet) is True
+    await asyncio.sleep(TXT_ACK_DELAY_MS / 1000.0 + 0.2)
+
+    acks = [
+        call.args[0]
+        for call in injector.await_args_list
+        if call.args[0].get_payload_type() == PAYLOAD_TYPE_ACK
+    ]
+    assert len(acks) == 1
+    expected = CryptoUtils.sha256(
+        (1234).to_bytes(4, "little") + b"\x00" + b"hello room" + sender.get_public_key()
+    )[:4]
+    assert bytes(acks[0].payload) == expected
+    if out_path is None:
+        assert acks[0].is_route_flood()
+    else:
+        assert acks[0].is_route_direct()
+        assert bytes(acks[0].path) == out_path
+
+
 def test_register_identity_survives_a_core_without_the_ack_hook():
     """[fails pre-fix] An older core must not take the node off the air.
 
@@ -1214,6 +1296,35 @@ async def test_text_helper_send_cli_reply_uses_direct_path_from_client():
     assert bytes(reply_packet.path) == b"\xaa\xbb"
     assert reply_packet.path_len == 2
     helper._send_packet.assert_awaited_once_with(reply_packet, wait_for_ack=False)
+
+
+@pytest.mark.asyncio
+async def test_send_cli_reply_does_not_log_the_reply_body(caplog):
+    """`get ro.password` answers with the password; it must not reach the log."""
+    helper = TextHelper(identity_manager=MagicMock(), packet_injector=AsyncMock())
+    sender = _FakeClient(
+        pubkey=bytes([0x99]) + b"x" * 31, shared_secret=b"s" * 32, permissions=0x03
+    )
+    helper.acl_dict = {0x10: _FakeACL([sender])}
+    helper._send_packet = AsyncMock(return_value=True)
+    original_packet = SimpleNamespace(payload=bytearray([0x10, 0x99]), get_route_type=lambda: 1)
+
+    with (
+        caplog.at_level(logging.DEBUG),
+        patch(
+            "openhop_core.protocol.PacketBuilder.create_datagram",
+            return_value=SimpleNamespace(path=bytearray(), path_len=0),
+        ),
+        patch("repeater.handler_helpers.text.asyncio.sleep", new_callable=AsyncMock),
+    ):
+        await helper._send_cli_reply(
+            original_packet=original_packet,
+            reply_text="> hunter2",
+            handler_info={"identity": _FakeId(bytes([0x10]) + b"i" * 31)},
+        )
+
+    helper._send_packet.assert_awaited_once()
+    assert "hunter2" not in caplog.text
 
 
 # ---------------------------------------------------------------------------
@@ -1563,7 +1674,9 @@ async def test_telemetry_req_end_to_end_produces_response_and_advances_watermark
 
     assert genuine.is_marked_do_not_retransmit()
     injector.assert_awaited()  # a RESPONSE frame was transmitted
-    assert client.last_timestamp == ts  # replay watermark advanced
+    # MeshCore 1.19: the REQ watermark advanced; the login/text one did not.
+    assert client.last_req_timestamp == ts
+    assert client.last_timestamp == 0
 
 
 def test_acl_contact_proxy_exposes_live_out_path():
@@ -1605,3 +1718,47 @@ def test_direct_dm_ack_uses_the_clients_known_path_not_flood():
     ack_packet, _delay = scheduled[0]
     assert not ack_packet.is_route_flood()
     assert bytes(ack_packet.path) == b""
+
+
+def test_protocol_request_get_status_saturates_duplicate_counters():
+    """Firmware clamps n_direct_dups/n_flood_dups at 0xFFFF; packing an
+    unclamped count into the uint16 field raised and dropped the reply."""
+    engine = _status_engine(direct_dup_count=70000, flood_dup_count=0x10000)
+    helper = ProtocolRequestHelper(
+        identity_manager=MagicMock(),
+        packet_injector=AsyncMock(),
+        radio=_status_radio(),
+        engine=engine,
+    )
+
+    data = helper._handle_get_status(client=None, timestamp=0, req_data=b"")
+
+    assert len(data) == 56
+    direct_dups, flood_dups = struct.unpack_from("<HH", bytes(data), 44)
+    assert (direct_dups, flood_dups) == (0xFFFF, 0xFFFF)
+
+
+def test_protocol_request_get_status_fits_other_fields_to_c_types():
+    """uint32 counters wrap like firmware's; int16 radio readings saturate."""
+    engine = _status_engine(rx_count=(1 << 32) + 5, sent_flood_count=-1)
+    radio = SimpleNamespace(
+        get_noise_floor=lambda: -40000,
+        get_last_rssi=lambda: 40000,
+        get_last_snr=lambda: 9000.0,
+        crc_error_count=(1 << 32) + 2,
+    )
+    helper = ProtocolRequestHelper(
+        identity_manager=MagicMock(),
+        packet_injector=AsyncMock(),
+        radio=radio,
+        engine=engine,
+    )
+
+    data = bytes(helper._handle_get_status(client=None, timestamp=0, req_data=b""))
+
+    noise, rssi = struct.unpack_from("<hh", data, 4)
+    assert (noise, rssi) == (-0x8000, 0x7FFF)
+    assert struct.unpack_from("<I", data, 8)[0] == 5
+    assert struct.unpack_from("<I", data, 24)[0] == 0xFFFFFFFF
+    assert struct.unpack_from("<h", data, 42)[0] == 0x7FFF
+    assert struct.unpack_from("<I", data, 52)[0] == 2
