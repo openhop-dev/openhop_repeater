@@ -523,13 +523,9 @@ class ConfigManager:
             logger.warning("Daemon not available for HTTP live update")
             return False
 
-        http_server = getattr(self.daemon, "http_server", None)
-        if http_server is None:
-            # Early in daemon lifecycle, there is nothing to control yet.
-            logger.info("HTTP server not initialized yet; skipping live HTTP update")
-            return True
-
         http_cfg = self.config.get("http", {}) if isinstance(self.config, dict) else {}
+        if not isinstance(http_cfg, dict):
+            http_cfg = {}
         enabled = self._parse_bool(http_cfg.get("enabled", True), default=True)
         host = str(http_cfg.get("host", "0.0.0.0") or "0.0.0.0")  # nosec B104 - intentional LAN bind default
 
@@ -538,6 +534,23 @@ class ConfigManager:
         except (TypeError, ValueError):
             logger.warning("Invalid http.port=%r, falling back to 8000", http_cfg.get("port"))
             port = 8000
+
+        http_server = getattr(self.daemon, "http_server", None)
+        if http_server is None:
+            if not enabled:
+                logger.info("HTTP server not initialized and http.enabled=false; skipping stop")
+                return True
+            ensure_http_server = getattr(self.daemon, "ensure_http_server", None)
+            if callable(ensure_http_server):
+                try:
+                    http_server = ensure_http_server()
+                except Exception as exc:
+                    logger.warning("Failed live HTTP config apply: %s", exc)
+                    return False
+            if http_server is None:
+                # Early in daemon lifecycle, there is nothing to control yet.
+                logger.info("HTTP server not initialized yet; skipping live HTTP update")
+                return True
 
         # Keep runtime server settings aligned with config before start/restart.
         http_server.host = host

@@ -151,15 +151,19 @@ class MCPService:
             )
 
             async def serve():
+                was_running = False
                 try:
                     self._check_startup()
                     await self.server.serve(sockets=[self.listener])
                 except (SystemExit, Exception):
+                    was_running = self._health["state"] == "running"
                     if self._accepting and not self.daemon._stop_requested:
                         self._health = {"state": "failed", "reason": "listener_failed"}
                 finally:
-                    if self._health["state"] == "running" and self._stop_task is None:
-                        self._health = {"state": "failed", "reason": "listener_stopped"}
+                    was_running = was_running or self._health["state"] == "running"
+                    if was_running and self._stop_task is None:
+                        if self._health["state"] == "running":
+                            self._health = {"state": "failed", "reason": "listener_stopped"}
                         self.stop_admission()
                         self._stop_task = asyncio.create_task(self._close())
 

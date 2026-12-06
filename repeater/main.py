@@ -107,6 +107,7 @@ class RepeaterDaemon:
         self.identity_manager = None
         self.config_manager = None
         self.http_server = None
+        self._event_loop = None
         # SDK imports and state creation are deferred until enabled startup.
         from repeater.mcp import OptionalMCPService
 
@@ -2203,6 +2204,53 @@ class RepeaterDaemon:
             pass
         return os.path.exists("/run/host/container-manager")
 
+    def ensure_http_server(self):
+        """Construct the in-process HTTP stats server on demand."""
+        if self.http_server is not None:
+            return self.http_server
+
+        http_config = self.config.get("http") if isinstance(self.config, dict) else {}
+        if not isinstance(http_config, dict):
+            http_config = {}
+        http_port = http_config.get("port", 8000)
+        http_host = http_config.get("host", "0.0.0.0")  # nosec B104
+
+        repeater_config = self.config.get("repeater") if isinstance(self.config, dict) else {}
+        if not isinstance(repeater_config, dict):
+            repeater_config = {}
+        node_name = repeater_config.get("node_name", "Repeater")
+
+        # Format public key for display
+        pub_key_formatted = ""
+        if self.local_identity:
+            pub_key_hex = self.local_identity.get_public_key().hex()
+            # Format as <first8...last8>
+            if len(pub_key_hex) >= 16:
+                pub_key_formatted = f"{pub_key_hex[:8]}...{pub_key_hex[-8:]}"
+            else:
+                pub_key_formatted = pub_key_hex
+
+        current_loop = getattr(self, "_event_loop", None)
+        if current_loop is None:
+            try:
+                current_loop = asyncio.get_running_loop()
+            except RuntimeError:
+                current_loop = None
+
+        self.http_server = HTTPStatsServer(
+            host=http_host,
+            port=http_port,
+            stats_getter=self.get_stats,
+            node_name=node_name,
+            pub_key=pub_key_formatted,
+            send_advert_func=self.send_advert,
+            config=self.config,
+            event_loop=current_loop,
+            daemon_instance=self,
+            config_path=getattr(self, "config_path", "/etc/openhop_repeater/config.yaml"),
+        )
+        return self.http_server
+
     async def run(self):
 
         logger.info("Repeater daemon started")
@@ -2210,6 +2258,7 @@ class RepeaterDaemon:
 
         # Register signal handlers for graceful shutdown
         loop = asyncio.get_running_loop()
+        self._event_loop = loop
         for sig in (signal.SIGTERM, signal.SIGINT):
             loop.add_signal_handler(
                 sig,
@@ -2230,8 +2279,8 @@ class RepeaterDaemon:
 
             # Start HTTP stats server
             http_config = self.config.get("http", {})
-            http_port = http_config.get("port", 8000)
-            http_host = http_config.get("host", "0.0.0.0")  # nosec B104
+            if not isinstance(http_config, dict):
+                http_config = {}
             http_enabled_raw = http_config.get("enabled", True)
             if isinstance(http_enabled_raw, str):
                 http_enabled = http_enabled_raw.strip().lower() in (
@@ -2243,33 +2292,8 @@ class RepeaterDaemon:
             else:
                 http_enabled = bool(http_enabled_raw)
 
-            node_name = self.config.get("repeater", {}).get("node_name", "Repeater")
-
-            # Format public key for display
-            pub_key_formatted = ""
-            if self.local_identity:
-                pub_key_hex = self.local_identity.get_public_key().hex()
-                # Format as <first8...last8>
-                if len(pub_key_hex) >= 16:
-                    pub_key_formatted = f"{pub_key_hex[:8]}...{pub_key_hex[-8:]}"
-                else:
-                    pub_key_formatted = pub_key_hex
-
-            current_loop = asyncio.get_event_loop()
-
             if http_enabled:
-                self.http_server = HTTPStatsServer(
-                    host=http_host,
-                    port=http_port,
-                    stats_getter=self.get_stats,
-                    node_name=node_name,
-                    pub_key=pub_key_formatted,
-                    send_advert_func=self.send_advert,
-                    config=self.config,
-                    event_loop=current_loop,
-                    daemon_instance=self,
-                    config_path=getattr(self, "config_path", "/etc/openhop_repeater/config.yaml"),
-                )
+                self.ensure_http_server()
                 try:
                     self.http_server.start()
                 except Exception as e:

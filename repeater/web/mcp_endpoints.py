@@ -189,9 +189,12 @@ class MCPAdminAPI:
                 desired = parse_settings(candidate)
             except ConfigError as error:
                 return self._error(error.code, str(error))
+            canonical = {"host": desired.host, "public_url": desired.public_url}
             try:
                 saved_config = self._read_saved_config()
-                if parse_settings(saved_config) != parse_settings(self.config):
+                saved_settings = parse_settings(saved_config)
+                loaded_settings = parse_settings(self.config)
+                if saved_settings != loaded_settings:
                     return self._error(
                         "configuration_changed",
                         "MCP configuration changed on disk. Restart to load it before editing.",
@@ -200,7 +203,7 @@ class MCPAdminAPI:
                 # Validate against the actual saved web listener as well.
                 candidate = copy.deepcopy(saved_config)
                 candidate["mcp"] = copy.deepcopy(saved_config["mcp"])
-                candidate["mcp"].update(body)
+                candidate["mcp"].update(canonical)
                 parse_settings(candidate)
             except ConfigError as error:
                 return self._error(error.code, str(error))
@@ -208,8 +211,10 @@ class MCPAdminAPI:
                 return self._error(
                     "config_unavailable", "The saved configuration could not be read.", 503
                 )
-            current = self._settings()
-            if desired.host != current["host"] or desired.public_url != current["public_url"]:
+            if (
+                desired.host != loaded_settings.host
+                or desired.public_url != loaded_settings.public_url
+            ):
                 # Stage from disk so an unrelated unloaded manual edit is not
                 # overwritten by the daemon's older in-memory configuration.
                 saved_config["mcp"] = copy.deepcopy(saved_config["mcp"])
@@ -219,7 +224,7 @@ class MCPAdminAPI:
                         "save_failed", "Connection settings could not be saved.", 503
                     )
                 # Break an optional YAML alias to an unrelated operator section.
-                self.config["mcp"] = {**source, **body}
+                self.config["mcp"] = {**source, **canonical}
                 try:
                     observed = self._read_saved_config()
                     if observed.get("mcp") != candidate["mcp"]:
