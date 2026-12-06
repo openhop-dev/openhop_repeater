@@ -105,6 +105,17 @@ def test_neighbor_top_n_preserves_inactive_and_per_radio_observations_without_mu
     assert tracker.links["2:0000"].radios["radio-a"].sample_count == 1
 
 
+def test_neighbor_limit_selects_most_recent_after_wall_clock_moves_back():
+    tracker = NeighbourLinkTracker({})
+    mono = time.monotonic()
+    tracker.links["1:AA"] = NeighbourLink("AA", 1, 2000, 2000, mono - 300)
+    tracker.links["1:BB"] = NeighbourLink("BB", 1, 1000, 1000, mono - 5)
+
+    (link,) = tracker.get_monitoring_links(limit=1, active_within_seconds=90)["links"]
+    assert link["peer_hash"] == "BB"
+    assert link["active"] and link["last_seen"] == 1000
+
+
 def test_neighbor_hash_is_not_shortened_to_a_different_width_identity():
     tracker = NeighbourLinkTracker({})
     tracker.links["4:000000AA"] = NeighbourLink("000000AA", 4, 1, 2, time.monotonic())
