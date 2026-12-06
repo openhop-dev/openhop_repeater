@@ -69,6 +69,8 @@ class PolicyEngine:
     def evaluate(self, packet, context: dict) -> PolicyDecision:
         if not self.enabled:
             return PolicyDecision(action="allow", matched=False, reason="policy_disabled")
+        # Only keep decrypt results for this call: id() values are reused once a packet is freed.
+        self._channel_decrypt_cache.clear()
 
         for rule in self.rules:
             if not isinstance(rule, dict):
@@ -131,6 +133,9 @@ class PolicyEngine:
             return False
 
         field = condition.get("field")
+        # Unsupported groups and malformed entries must not match as None == None.
+        if not isinstance(field, str) or not field:
+            return False
         op = condition.get("op", "equals")
         try:
             expected = self._resolve_value(condition.get("value"))

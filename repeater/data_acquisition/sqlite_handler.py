@@ -7,9 +7,689 @@ import sqlite3
 import threading
 import time
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
+
+from openhop_core.protocol.packet_utils import calculate_lora_airtime_ms
 
 logger = logging.getLogger("SQLiteHandler")
+
+# Every column the airtime charts read. idx_packets_airtime must hold all of
+# them: on slow storage the difference between an index-only range scan and a
+# heap lookup per row is what keeps a 24 h window inside the client timeout.
+AIRTIME_INDEX_COLUMNS = (
+    "timestamp",
+    "length",
+    "payload_length",
+    "transmitted",
+    "rx_radio_id",
+    "tx_radio_id",
+    "tx_radio_ids",
+)
+
+AIRTIME_BUCKETS_QUERY = (
+    "SELECT timestamp, length, transmitted, rx_radio_id, tx_radio_id, tx_radio_ids "
+    "FROM packets WHERE timestamp >= ? AND timestamp <= ? ORDER BY timestamp ASC"
+)
+
+# Grouped on the attribution columns (all in idx_packets_airtime), so a week of
+# traffic comes back as a few rows per bucket rather than one per packet.
+RADIO_PACKET_RATES_QUERY = (
+    "SELECT CAST(timestamp / ? AS INTEGER) * ? AS bucket_ts, rx_radio_id, transmitted, "
+    "tx_radio_id, tx_radio_ids, COUNT(*) AS n FROM packets "
+    "WHERE timestamp >= ? AND timestamp <= ? "
+    "GROUP BY bucket_ts, rx_radio_id, transmitted, tx_radio_id, tx_radio_ids"
+)
+
+# One pass for both the legacy packet_stats totals and the per-radio breakdown.
+# INDEXED BY for the same reason as the packet_types query in get_packet_stats.
+PACKET_STATS_BY_RADIO_QUERY = """
+    SELECT
+        rx_radio_id, transmitted, tx_radio_id, tx_radio_ids,
+        COUNT(*) AS n,
+        SUM(is_duplicate) AS duplicates,
+        SUM(rssi) AS rssi_sum, COUNT(rssi) AS rssi_n,
+        SUM(snr) AS snr_sum, COUNT(snr) AS snr_n,
+        SUM(score) AS score_sum, COUNT(score) AS score_n,
+        SUM(payload_length) AS payload_sum, COUNT(payload_length) AS payload_n,
+        SUM(tx_delay_ms) AS delay_sum, COUNT(tx_delay_ms) AS delay_n
+    FROM packets INDEXED BY idx_packets_timestamp
+    WHERE timestamp > ?
+    GROUP BY rx_radio_id, transmitted, tx_radio_id, tx_radio_ids
+"""
+
+# Neighbour history. A NULL radio parameter disables the rx_radio_id filter, so
+# each variant stays one fixed query rather than SQL assembled per call.
+NEIGHBOR_HISTORY_ROWS_QUERY = """
+    SELECT
+        timestamp,
+        rssi,
+        snr,
+        score,
+        is_duplicate,
+        packet_hash,
+        type,
+        route,
+        original_path,
+        rx_radio_id
+    FROM packets INDEXED BY idx_packets_upstream_time
+    WHERE upstream_hash = ?
+      AND upstream_hash_size = ?
+      AND timestamp >= ?
+      AND (? IS NULL OR rx_radio_id = ?)
+    ORDER BY timestamp DESC
+    LIMIT ?
+"""
+
+NEIGHBOR_HISTORY_BUCKETS_QUERY = """
+    SELECT
+        CAST(timestamp / ? AS INTEGER) * ? AS bucket_ts,
+        COUNT(*) AS n,
+        SUM(is_duplicate) AS dup,
+        MAX(timestamp) AS last_ts,
+        AVG(score) AS score,
+        AVG(rssi) AS rssi,
+        AVG(snr) AS snr
+    FROM packets INDEXED BY idx_packets_upstream_time
+    WHERE upstream_hash = ?
+      AND upstream_hash_size = ?
+      AND timestamp >= ?
+      AND (? IS NULL OR rx_radio_id = ?)
+    GROUP BY bucket_ts
+    ORDER BY bucket_ts DESC
+    LIMIT ?
+"""
+
+NEIGHBOR_HISTORY_BUCKETS_BY_RADIO_QUERY = """
+    SELECT
+        CAST(timestamp / ? AS INTEGER) * ? AS bucket_ts,
+        rx_radio_id,
+        COUNT(*) AS n,
+        SUM(is_duplicate) AS dup,
+        MAX(timestamp) AS last_ts,
+        AVG(score) AS score,
+        AVG(rssi) AS rssi,
+        AVG(snr) AS snr
+    FROM packets INDEXED BY idx_packets_upstream_time
+    WHERE upstream_hash = ?
+      AND upstream_hash_size = ?
+      AND timestamp >= ?
+      AND (? IS NULL OR rx_radio_id = ?)
+    GROUP BY bucket_ts, rx_radio_id
+    ORDER BY bucket_ts DESC, rx_radio_id DESC
+    LIMIT ?
+"""
+
+# Noise floor and CRC error samples. Each variant is a fixed query: concatenating
+# a radio filter trips bandit B608, and naming the radio in its own query also
+# lets the planner reach for idx_noise_radio_time / idx_crc_radio_time instead of
+# scanning the whole window and discarding the other radio's rows.
+NOISE_FLOOR_HISTORY_QUERY = """
+    SELECT timestamp, noise_floor_dbm, radio_id
+    FROM noise_floor
+    WHERE timestamp > ?
+    ORDER BY timestamp DESC
+    LIMIT ?
+    OFFSET ?
+"""
+
+NOISE_FLOOR_HISTORY_BY_RADIO_QUERY = """
+    SELECT timestamp, noise_floor_dbm, radio_id
+    FROM noise_floor INDEXED BY idx_noise_radio_time
+    WHERE radio_id = ?
+      AND timestamp > ?
+    ORDER BY timestamp DESC
+    LIMIT ?
+    OFFSET ?
+"""
+
+NOISE_FLOOR_STATS_QUERY = """
+    SELECT
+        COUNT(*) as measurement_count,
+        AVG(noise_floor_dbm) as avg_noise_floor,
+        MIN(noise_floor_dbm) as min_noise_floor,
+        MAX(noise_floor_dbm) as max_noise_floor
+    FROM noise_floor
+    WHERE timestamp > ?
+"""
+
+NOISE_FLOOR_STATS_BY_RADIO_QUERY = """
+    SELECT
+        COUNT(*) as measurement_count,
+        AVG(noise_floor_dbm) as avg_noise_floor,
+        MIN(noise_floor_dbm) as min_noise_floor,
+        MAX(noise_floor_dbm) as max_noise_floor
+    FROM noise_floor INDEXED BY idx_noise_radio_time
+    WHERE radio_id = ?
+      AND timestamp > ?
+"""
+
+CRC_ERROR_HISTORY_QUERY = """
+    SELECT timestamp, count, radio_id
+    FROM crc_errors
+    WHERE timestamp > ?
+    ORDER BY timestamp DESC
+    LIMIT ?
+"""
+
+CRC_ERROR_HISTORY_BY_RADIO_QUERY = """
+    SELECT timestamp, count, radio_id
+    FROM crc_errors INDEXED BY idx_crc_radio_time
+    WHERE radio_id = ?
+      AND timestamp > ?
+    ORDER BY timestamp DESC
+    LIMIT ?
+"""
+
+CRC_ERROR_COUNT_QUERY = "SELECT COALESCE(SUM(count), 0) FROM crc_errors WHERE timestamp > ?"
+
+CRC_ERROR_COUNT_BY_RADIO_QUERY = (
+    "SELECT COALESCE(SUM(count), 0) FROM crc_errors INDEXED BY idx_crc_radio_time "
+    "WHERE radio_id = ? AND timestamp > ?"
+)
+
+# Per-radio LBT, read from packet_egress rather than packets: one row per
+# physical send, so a packet fanned out across a bridge is counted on each radio
+# it went out on, and a send that failed on one radio is counted there too.
+# Written out in full rather than sharing a CTE constant: bandit B608 flags any
+# query built by concatenation, even from literals.
+LBT_EGRESS_BUCKETS_QUERY = """
+    WITH egress AS (
+        SELECT
+            CAST(timestamp / ? AS INTEGER) * ? AS bucket_ts,
+            radio_id,
+            CASE
+                WHEN lbt_attempts IS NULL OR lbt_attempts < 0 THEN 1
+                ELSE lbt_attempts + 1
+            END AS attempts_total,
+            CASE WHEN success = 1 THEN 1 ELSE 0 END AS tx_success,
+            CASE WHEN COALESCE(lbt_channel_busy, 0) = 1 THEN 1 ELSE 0 END AS busy
+        FROM packet_egress INDEXED BY idx_packet_egress_time_radio
+        WHERE timestamp >= ?
+          AND timestamp <= ?
+    )
+    SELECT
+        bucket_ts,
+        radio_id,
+        COUNT(*) AS transmissions,
+        SUM(attempts_total) AS total_attempts,
+        SUM(CASE WHEN attempts_total = 1 THEN 1 ELSE 0 END) AS attempts_1,
+        SUM(CASE WHEN attempts_total = 2 THEN 1 ELSE 0 END) AS attempts_2,
+        SUM(CASE WHEN attempts_total = 3 THEN 1 ELSE 0 END) AS attempts_3,
+        SUM(CASE WHEN attempts_total >= 4 THEN 1 ELSE 0 END) AS attempts_4_plus,
+        SUM(CASE WHEN attempts_total > 1 THEN 1 ELSE 0 END) AS retry_packets,
+        SUM(CASE WHEN tx_success = 1 AND attempts_total = 1 THEN 1 ELSE 0 END)
+            AS first_attempt_success,
+        SUM(CASE WHEN tx_success = 0 THEN 1 ELSE 0 END) AS failed_transmissions,
+        SUM(busy) AS busy_channel_events,
+        SUM(CASE WHEN attempts_total >= ? THEN 1 ELSE 0 END) AS severe_contention_count,
+        MAX(attempts_total) AS max_attempts
+    FROM egress
+    GROUP BY bucket_ts, radio_id
+    ORDER BY bucket_ts ASC
+"""
+
+LBT_EGRESS_DISTRIBUTION_QUERY = """
+    WITH egress AS (
+        SELECT
+            CAST(timestamp / ? AS INTEGER) * ? AS bucket_ts,
+            radio_id,
+            CASE
+                WHEN lbt_attempts IS NULL OR lbt_attempts < 0 THEN 1
+                ELSE lbt_attempts + 1
+            END AS attempts_total,
+            CASE WHEN success = 1 THEN 1 ELSE 0 END AS tx_success,
+            CASE WHEN COALESCE(lbt_channel_busy, 0) = 1 THEN 1 ELSE 0 END AS busy
+        FROM packet_egress INDEXED BY idx_packet_egress_time_radio
+        WHERE timestamp >= ?
+          AND timestamp <= ?
+    )
+    SELECT bucket_ts, radio_id, attempts_total, COUNT(*) AS cnt
+    FROM egress
+    GROUP BY bucket_ts, radio_id, attempts_total
+    ORDER BY bucket_ts ASC, attempts_total ASC
+"""
+
+ROUTE_NAMES = {0: "Transport Flood", 1: "Flood", 2: "Direct", 3: "Transport Direct"}
+
+
+def decode_tx_radio_ids(value) -> Optional[list]:
+    """Return a stored ``tx_radio_ids`` value as a list, or None when it holds none."""
+    if isinstance(value, list):
+        return value
+    if not isinstance(value, str):
+        return None
+    try:
+        decoded = json.loads(value)
+    except ValueError:
+        return None
+    return decoded if isinstance(decoded, list) else None
+
+
+def packet_carriers(transmitted, rx_radio_id, tx_radio_id, tx_radio_ids) -> Tuple[list, list]:
+    """Return ``(rx_ids, tx_ids)``: the stored radio ids one packet row occupied.
+
+    A forwarded row is a reception on its ingress radio (none when this node
+    originated the packet) plus one transmission per successful egress, falling
+    back to the scalar ``tx_radio_id`` for rows written before fan-out. Any other
+    row is a reception, duplicates included. Ids come back as stored; map them
+    onto the active radios with ``RadioResolver``.
+    """
+    if not transmitted:
+        return [rx_radio_id], []
+    rx_ids = [rx_radio_id] if rx_radio_id is not None else []
+    return rx_ids, decode_tx_radio_ids(tx_radio_ids) or [tx_radio_id]
+
+
+def _lbt_weighted_percentile(attempt_counts: dict, q: float) -> Optional[float]:
+    total = sum(int(v) for v in attempt_counts.values())
+    if total <= 0:
+        return None
+
+    q = max(0.0, min(1.0, float(q)))
+    # Use nearest-rank percentile so p95 on sparse samples doesn't
+    # systematically under-report tail attempts.
+    rank = max(1, int(math.ceil(total * q)))
+    running = 0
+    for attempt in sorted(int(k) for k in attempt_counts.keys()):
+        running += int(attempt_counts.get(attempt, 0))
+        if running >= rank:
+            return float(attempt)
+    return float(max(int(k) for k in attempt_counts.keys()))
+
+
+def _lbt_distributions(dist_rows) -> Tuple[dict, dict]:
+    """Fold attempt-count rows into per-bucket and overall distributions."""
+    dist_by_bucket: dict = {}
+    overall_dist: dict = {}
+    for row in dist_rows:
+        bucket_ts = int(row["bucket_ts"])
+        attempt = int(row["attempts_total"])
+        count = int(row["cnt"])
+        bucket_dist = dist_by_bucket.setdefault(bucket_ts, {})
+        bucket_dist[attempt] = bucket_dist.get(attempt, 0) + count
+        overall_dist[attempt] = overall_dist.get(attempt, 0) + count
+    return dist_by_bucket, overall_dist
+
+
+def _lbt_bucket_series(
+    aggregate_rows,
+    dist_by_bucket: dict,
+    start_timestamp: float,
+    end_timestamp: float,
+    bucket_seconds: int,
+) -> list:
+    """Expand grouped LBT counters onto every bucket in the window.
+
+    Empty buckets are kept so a chart draws a gap rather than joining across
+    hours of silence.
+    """
+    bucket_map: dict = {}
+    start_bucket = int(float(start_timestamp) // bucket_seconds) * bucket_seconds
+    end_bucket = int(float(end_timestamp) // bucket_seconds) * bucket_seconds
+    for bucket_ts in range(start_bucket, end_bucket + 1, bucket_seconds):
+        bucket_map[bucket_ts] = {
+            "timestamp": bucket_ts,
+            "transmissions": 0,
+            "total_attempts": 0,
+            "attempts_1": 0,
+            "attempts_2": 0,
+            "attempts_3": 0,
+            "attempts_4_plus": 0,
+            "retry_packets": 0,
+            "first_attempt_success": 0,
+            "failed_transmissions": 0,
+            "busy_channel_events": 0,
+            "severe_contention_count": 0,
+            "max_attempts": 0,
+        }
+
+    for row in aggregate_rows:
+        bucket_ts = int(row["bucket_ts"])
+        if bucket_ts not in bucket_map:
+            bucket_map[bucket_ts] = {
+                "timestamp": bucket_ts,
+                "transmissions": 0,
+                "total_attempts": 0,
+                "attempts_1": 0,
+                "attempts_2": 0,
+                "attempts_3": 0,
+                "attempts_4_plus": 0,
+                "retry_packets": 0,
+                "first_attempt_success": 0,
+                "failed_transmissions": 0,
+                "busy_channel_events": 0,
+                "severe_contention_count": 0,
+                "max_attempts": 0,
+            }
+        bucket_map[bucket_ts].update(
+            {
+                "transmissions": int(row["transmissions"] or 0),
+                "total_attempts": int(row["total_attempts"] or 0),
+                "attempts_1": int(row["attempts_1"] or 0),
+                "attempts_2": int(row["attempts_2"] or 0),
+                "attempts_3": int(row["attempts_3"] or 0),
+                "attempts_4_plus": int(row["attempts_4_plus"] or 0),
+                "retry_packets": int(row["retry_packets"] or 0),
+                "first_attempt_success": int(row["first_attempt_success"] or 0),
+                "failed_transmissions": int(row["failed_transmissions"] or 0),
+                "busy_channel_events": int(row["busy_channel_events"] or 0),
+                "severe_contention_count": int(row["severe_contention_count"] or 0),
+                "max_attempts": int(row["max_attempts"] or 0),
+            }
+        )
+
+    buckets = []
+    for bucket_ts in sorted(bucket_map.keys()):
+        bucket = bucket_map[bucket_ts]
+        transmissions = int(bucket["transmissions"])
+        total_attempts = int(bucket["total_attempts"])
+        attempts_3_plus = int(bucket["attempts_3"] + bucket["attempts_4_plus"])
+
+        median_attempts = _lbt_weighted_percentile(dist_by_bucket.get(bucket_ts, {}), 0.5)
+        p95_attempts = _lbt_weighted_percentile(dist_by_bucket.get(bucket_ts, {}), 0.95)
+
+        retry_rate_pct = None
+        first_attempt_success_rate_pct = None
+        avg_attempts = None
+        attempts_3_plus_pct = None
+        attempts_4_plus_pct = None
+        severe_contention_pct = None
+
+        if transmissions > 0:
+            retry_rate_pct = (bucket["retry_packets"] * 100.0) / transmissions
+            first_attempt_success_rate_pct = (
+                bucket["first_attempt_success"] * 100.0
+            ) / transmissions
+            avg_attempts = total_attempts / transmissions
+            attempts_3_plus_pct = (attempts_3_plus * 100.0) / transmissions
+            attempts_4_plus_pct = (bucket["attempts_4_plus"] * 100.0) / transmissions
+            severe_contention_pct = (bucket["severe_contention_count"] * 100.0) / transmissions
+
+        buckets.append(
+            {
+                "timestamp": bucket_ts,
+                "transmissions": transmissions,
+                "total_attempts": total_attempts,
+                "first_attempt_success": int(bucket["first_attempt_success"]),
+                "retry_packets": int(bucket["retry_packets"]),
+                "retry_rate_pct": retry_rate_pct,
+                "first_attempt_success_rate_pct": first_attempt_success_rate_pct,
+                "avg_attempts": avg_attempts,
+                "median_attempts": median_attempts,
+                "p95_attempts": p95_attempts,
+                "max_attempts": int(bucket["max_attempts"]),
+                "attempts_1": int(bucket["attempts_1"]),
+                "attempts_2": int(bucket["attempts_2"]),
+                "attempts_3": int(bucket["attempts_3"]),
+                "attempts_4_plus": int(bucket["attempts_4_plus"]),
+                "attempts_3_plus": int(attempts_3_plus),
+                "attempts_3_plus_pct": attempts_3_plus_pct,
+                "attempts_4_plus_pct": attempts_4_plus_pct,
+                "failed_transmissions": int(bucket["failed_transmissions"]),
+                "busy_channel_events": int(bucket["busy_channel_events"]),
+                "severe_contention_count": int(bucket["severe_contention_count"]),
+                "severe_contention_pct": severe_contention_pct,
+            }
+        )
+    return buckets
+
+
+def _lbt_radio_series(
+    bucket_rows,
+    dist_rows,
+    resolver: "RadioResolver",
+    start_timestamp: float,
+    end_timestamp: float,
+    bucket_seconds: int,
+    severe_attempt_threshold: int,
+) -> Tuple[list, int]:
+    """Split per-egress LBT rows into one bucket series and summary per radio.
+
+    Returns ``(radios, unattributed)``. A row whose radio is no longer
+    configured is counted as unattributed rather than folded into another
+    radio's contention figures, which would blame the wrong band.
+    """
+    buckets_by_radio: dict = {radio_id: [] for radio_id in resolver.order}
+    dists_by_radio: dict = {radio_id: [] for radio_id in resolver.order}
+    unattributed = 0
+
+    for row in bucket_rows:
+        radio_id = resolver.resolve(row["radio_id"])
+        if radio_id is None:
+            unattributed += int(row["transmissions"] or 0)
+            continue
+        buckets_by_radio[radio_id].append(row)
+
+    for row in dist_rows:
+        radio_id = resolver.resolve(row["radio_id"])
+        if radio_id is not None:
+            dists_by_radio[radio_id].append(row)
+
+    radios = []
+    for radio_id in resolver.order:
+        dist_by_bucket, overall_dist = _lbt_distributions(dists_by_radio[radio_id])
+        buckets = _lbt_bucket_series(
+            buckets_by_radio[radio_id],
+            dist_by_bucket,
+            start_timestamp,
+            end_timestamp,
+            bucket_seconds,
+        )
+        radios.append(
+            {
+                "radio_id": radio_id,
+                "summary": _lbt_summary(buckets, overall_dist, severe_attempt_threshold),
+                "buckets": buckets,
+            }
+        )
+    return radios, unattributed
+
+
+def _lbt_summary(buckets: list, overall_dist: dict, severe_attempt_threshold: int) -> dict:
+    """Roll a bucket series up into the window summary."""
+    total_transmissions = int(sum(b["transmissions"] for b in buckets))
+    total_attempts = int(sum(b["total_attempts"] for b in buckets))
+    first_attempt_success = int(sum(b["first_attempt_success"] for b in buckets))
+    retry_packets = int(sum(b["retry_packets"] for b in buckets))
+    attempts_1 = int(sum(b["attempts_1"] for b in buckets))
+    attempts_2 = int(sum(b["attempts_2"] for b in buckets))
+    attempts_3 = int(sum(b["attempts_3"] for b in buckets))
+    attempts_4_plus = int(sum(b["attempts_4_plus"] for b in buckets))
+    attempts_3_plus = int(attempts_3 + attempts_4_plus)
+    failed_transmissions = int(sum(b["failed_transmissions"] for b in buckets))
+    busy_channel_events = int(sum(b["busy_channel_events"] for b in buckets))
+    severe_contention_count = int(sum(b["severe_contention_count"] for b in buckets))
+    max_attempts = int(max([b["max_attempts"] for b in buckets], default=0))
+
+    retry_rate_pct = None
+    first_attempt_success_rate_pct = None
+    avg_attempts = None
+    attempts_3_plus_pct = None
+    attempts_4_plus_pct = None
+    severe_contention_pct = None
+
+    if total_transmissions > 0:
+        retry_rate_pct = (retry_packets * 100.0) / total_transmissions
+        first_attempt_success_rate_pct = (first_attempt_success * 100.0) / total_transmissions
+        avg_attempts = total_attempts / total_transmissions
+        attempts_3_plus_pct = (attempts_3_plus * 100.0) / total_transmissions
+        attempts_4_plus_pct = (attempts_4_plus * 100.0) / total_transmissions
+        severe_contention_pct = (severe_contention_count * 100.0) / total_transmissions
+
+    worst_bucket = None
+    scored_buckets = [
+        b
+        for b in buckets
+        if int(b.get("transmissions", 0)) > 0 and b.get("retry_rate_pct") is not None
+    ]
+    if scored_buckets:
+        worst = max(scored_buckets, key=lambda item: float(item.get("retry_rate_pct") or 0.0))
+        worst_bucket = {
+            "timestamp": int(worst["timestamp"]),
+            "retry_rate_pct": float(worst.get("retry_rate_pct") or 0.0),
+            "attempts_3_plus_pct": float(worst.get("attempts_3_plus_pct") or 0.0),
+            "max_attempts": int(worst.get("max_attempts") or 0),
+            "transmissions": int(worst.get("transmissions") or 0),
+        }
+
+    summary = {
+        "total_transmissions": total_transmissions,
+        "total_attempts": total_attempts,
+        "first_attempt_success": first_attempt_success,
+        "retry_packets": retry_packets,
+        "retry_rate_pct": retry_rate_pct,
+        "first_attempt_success_rate_pct": first_attempt_success_rate_pct,
+        "avg_attempts": avg_attempts,
+        "median_attempts": _lbt_weighted_percentile(overall_dist, 0.5),
+        "p95_attempts": _lbt_weighted_percentile(overall_dist, 0.95),
+        "max_attempts": max_attempts,
+        "attempts_1": attempts_1,
+        "attempts_2": attempts_2,
+        "attempts_3": attempts_3,
+        "attempts_4_plus": attempts_4_plus,
+        "attempts_3_plus": attempts_3_plus,
+        "attempts_3_plus_pct": attempts_3_plus_pct,
+        "attempts_4_plus_pct": attempts_4_plus_pct,
+        "failed_transmissions": failed_transmissions,
+        "busy_channel_events": busy_channel_events,
+        "severe_contention_count": severe_contention_count,
+        "severe_contention_pct": severe_contention_pct,
+        "severe_attempt_threshold": severe_attempt_threshold,
+        "has_lbt_data": total_transmissions > 0,
+        "worst_bucket": worst_bucket,
+    }
+    return summary
+
+
+class RadioResolver:
+    """Map stored radio ids onto the active radios, in configured order.
+
+    With one radio every row belongs to it, which keeps pre-Fabric history (whose
+    radio id columns are NULL) attributed as before. With two or more, a missing
+    id, or one that is no longer configured, resolves to None and is counted as
+    unattributed rather than guessed onto the default radio.
+    """
+
+    def __init__(self, radio_profiles: Optional[list]):
+        order: list = []
+        for profile in radio_profiles or []:
+            if not isinstance(profile, dict):
+                continue
+            radio_id = str(profile.get("radio_id") or "radio0")
+            if radio_id not in order:
+                order.append(radio_id)
+        self.order = order or ["radio0"]
+        self.multi = len(self.order) > 1
+
+    def resolve(self, radio_id) -> Optional[str]:
+        if not self.multi:
+            return self.order[0]
+        if radio_id is None:
+            return None
+        radio_id = str(radio_id)
+        return radio_id if radio_id in self.order else None
+
+
+def route_totals(counts: dict) -> dict:
+    """Name per-route-type counts the way ``get_route_stats`` has always reported them."""
+    totals = {}
+    other = 0
+    for route_type, count in sorted(counts.items()):
+        if 0 <= route_type <= 3:
+            totals[ROUTE_NAMES[route_type]] = count
+        else:
+            other += count
+    if other > 0:
+        totals["Other Routes (>3)"] = other
+    return totals
+
+
+def _mean(total: float, count: int) -> Optional[float]:
+    return total / count if count else None
+
+
+def _packet_stats_by_radio(groups, resolver: RadioResolver) -> Tuple[dict, dict]:
+    """Fold ``PACKET_STATS_BY_RADIO_QUERY`` groups into legacy totals and per-radio stats.
+
+    The legacy totals keep their meaning: every row counts once, and a relay sent
+    on both radios is one transmitted packet. Per radio, ``transmissions`` counts
+    physical sends, so that relay is one transmission on each radio.
+    """
+    total = transmitted_total = 0
+    sums = {name: [0.0, 0] for name in ("rssi", "snr", "score", "payload", "delay")}
+    per_radio = {
+        radio_id: {
+            "radio_id": radio_id,
+            "received": 0,
+            "duplicates": 0,
+            "dropped": 0,
+            "transmissions": 0,
+            "rssi": [0.0, 0],
+            "snr": [0.0, 0],
+        }
+        for radio_id in resolver.order
+    }
+    unattributed_rx = unattributed_tx = 0
+
+    for row in groups:
+        n = int(row["n"])
+        transmitted = bool(row["transmitted"])
+        total += n
+        if transmitted:
+            transmitted_total += n
+        for name, pair in sums.items():
+            if row[f"{name}_n"]:
+                pair[0] += row[f"{name}_sum"]
+                pair[1] += row[f"{name}_n"]
+
+        rx_ids, tx_ids = packet_carriers(
+            transmitted, row["rx_radio_id"], row["tx_radio_id"], row["tx_radio_ids"]
+        )
+        for stored_id in rx_ids:
+            radio_id = resolver.resolve(stored_id)
+            if radio_id is None:
+                unattributed_rx += n
+                continue
+            entry = per_radio[radio_id]
+            entry["received"] += n
+            entry["duplicates"] += int(row["duplicates"] or 0)
+            if not transmitted:
+                entry["dropped"] += n
+            for name in ("rssi", "snr"):
+                if row[f"{name}_n"]:
+                    entry[name][0] += row[f"{name}_sum"]
+                    entry[name][1] += row[f"{name}_n"]
+        for stored_id in tx_ids:
+            radio_id = resolver.resolve(stored_id)
+            if radio_id is None:
+                unattributed_tx += n
+            else:
+                per_radio[radio_id]["transmissions"] += n
+
+    stats = {
+        # SUM() over an empty window is NULL; keep reporting it the same way.
+        "total_packets": total,
+        "transmitted_packets": transmitted_total if total else None,
+        "dropped_packets": total - transmitted_total if total else None,
+        "avg_rssi": _mean(*sums["rssi"]),
+        "avg_snr": _mean(*sums["snr"]),
+        "avg_score": _mean(*sums["score"]),
+        "avg_payload_length": _mean(*sums["payload"]),
+        "avg_tx_delay": _mean(*sums["delay"]),
+    }
+    radios = []
+    for radio_id in resolver.order:
+        entry = per_radio[radio_id]
+        rssi = _mean(*entry.pop("rssi"))
+        snr = _mean(*entry.pop("snr"))
+        entry["avg_rssi"] = None if rssi is None else round(rssi, 1)
+        entry["avg_snr"] = None if snr is None else round(snr, 1)
+        radios.append(entry)
+    return stats, {
+        "radios": radios,
+        "unattributed_rx_count": unattributed_rx,
+        "unattributed_tx_count": unattributed_tx,
+    }
 
 
 class SQLiteHandler:
@@ -22,18 +702,14 @@ class SQLiteHandler:
         self._packet_stats_cache = {}
         self._packet_type_stats_cache = {}
         self._neighbors_cache = {"timestamp": 0.0, "value": None}
-        # Short time-based cache for the per-packet cumulative-counts aggregate
-        # (two full-table scans). The storage writer thread calls this once per
-        # recorded packet/duplicate; a few seconds of staleness is fine for the
-        # RRD/UI counters and stops a full scan running on every packet.
-        # Intentionally NOT cleared by _invalidate_hot_caches() — that runs on
-        # every write, which would defeat the cache under load.
-        self._cumulative_counts_cache = {"timestamp": 0.0, "value": None}
-        self._cumulative_counts_ttl_sec = 3.0
         # Optional callback fired after any transport_keys (region) write, so the
         # daemon can rebuild the flood-reply RegionMap. Fired after commit, in the
         # writer's thread; see set_transport_keys_changed_callback.
         self._transport_keys_changed_cb = None
+        # Counts purges of companion_message_history. A companion's writer stamps
+        # each row with it as the row is queued, and companion_record_history
+        # refuses a row queued before a purge that has committed since.
+        self.history_generation = 0
         # Thread-local storage for persistent SQLite connections.
         # Opening a new connection on every DB call is expensive on SD-card
         # storage: each sqlite3.connect() call triggers file-system operations
@@ -80,6 +756,108 @@ class SQLiteHandler:
             self._local.conn = conn
         return conn
 
+    def store_usage_buckets(self, buckets: list) -> None:
+        """Add a batch of minute deltas atomically; callers must not replay batches."""
+        rows = [
+            (
+                row["bucket"],
+                row["kind"],
+                row["source"],
+                row["upload_bytes"],
+                row["download_bytes"],
+                row["messages"],
+            )
+            for row in buckets
+        ]
+        with self._connect() as conn:
+            conn.executemany(
+                """INSERT INTO network_usage
+                   (bucket, kind, source, upload_bytes, download_bytes, messages)
+                   VALUES (?, ?, ?, ?, ?, ?)
+                   ON CONFLICT(kind, source, bucket) DO UPDATE SET
+                   upload_bytes = upload_bytes + excluded.upload_bytes,
+                   download_bytes = download_bytes + excluded.download_bytes,
+                   messages = messages + excluded.messages""",
+                rows,
+            )
+
+    def store_usage_batch(self, batch_id, rows, names, coverage, timestamp):
+        """Replay-safe collector transaction; receipt and increments commit together."""
+        with self._connect() as conn:
+            if not conn.execute(
+                "INSERT OR IGNORE INTO network_usage_batches(id, timestamp) VALUES (?, ?)",
+                (batch_id, timestamp),
+            ).rowcount:
+                return
+            conn.executemany(
+                """INSERT INTO network_usage
+                (bucket, kind, source, upload_bytes, download_bytes, messages)
+                VALUES (:bucket, :kind, :source, :upload_bytes, :download_bytes, :messages)
+                ON CONFLICT(kind, source, bucket) DO UPDATE SET
+                upload_bytes=upload_bytes+excluded.upload_bytes,
+                download_bytes=download_bytes+excluded.download_bytes,
+                messages=messages+excluded.messages""",
+                rows,
+            )
+            conn.executemany(
+                "INSERT OR REPLACE INTO network_usage_names(kind, source, name) VALUES (?, ?, ?)",
+                [(kind, source, name) for (kind, source), name in names.items()],
+            )
+            conn.executemany(
+                "INSERT OR IGNORE INTO network_usage_coverage(bucket) VALUES (?)",
+                [(bucket,) for bucket in coverage],
+            )
+
+    def get_usage_snapshot(self, start: int, end: int):
+        """Read totals, coverage and labels from one WAL snapshot during concurrent flushes."""
+        with self._connect() as conn:
+            # sqlite3's implicit transactions begin on writes, not SELECTs.
+            # An explicit BEGIN keeps all three reads on the same snapshot.
+            conn.execute("BEGIN")
+            rows = self.get_usage_totals(start, end)
+            first, covered, names = self.get_usage_coverage(start, end)
+            return rows, first, covered, names
+
+    def get_usage_coverage(self, start, end):
+        conn = self._connect()
+        first = conn.execute("SELECT MIN(bucket) FROM network_usage_coverage").fetchone()[0]
+        count = conn.execute(
+            "SELECT COUNT(*) FROM network_usage_coverage WHERE bucket >= ? AND bucket < ?",
+            (start, end),
+        ).fetchone()[0]
+        names = {
+            (kind, source): name
+            for kind, source, name in conn.execute(
+                "SELECT kind, source, name FROM network_usage_names"
+            )
+        }
+        return first, count, names
+
+    def prune_usage_before(self, cutoff: int) -> None:
+        """Delete expired usage buckets independently of packet-history retention."""
+        with self._connect() as conn:
+            conn.execute("DELETE FROM network_usage WHERE bucket < ?", (cutoff,))
+            conn.execute("DELETE FROM network_usage_coverage WHERE bucket < ?", (cutoff,))
+            conn.execute("DELETE FROM network_usage_batches WHERE timestamp < ?", (cutoff,))
+            conn.execute("""DELETE FROM network_usage_names WHERE NOT EXISTS
+                (SELECT 1 FROM network_usage u WHERE u.kind=network_usage_names.kind
+                 AND u.source=network_usage_names.source)""")
+
+    def get_usage_totals(self, start: int, end: int) -> list:
+        """Return source totals for minute buckets in the half-open [start, end) range."""
+        rows = (
+            self._connect()
+            .execute(
+                """SELECT kind, source, SUM(upload_bytes), SUM(download_bytes), SUM(messages)
+               FROM network_usage WHERE bucket >= ? AND bucket < ?
+               GROUP BY kind, source ORDER BY kind, source""",
+                (start, end),
+            )
+            .fetchall()
+        )
+        keys = ("kind", "source", "upload_bytes", "download_bytes", "messages")
+        return [dict(zip(keys, row)) for row in rows]
+
     def _invalidate_hot_caches(self) -> None:
         self._packet_stats_cache.clear()
         self._neighbors_cache = {"timestamp": 0.0, "value": None}
@@ -108,6 +886,36 @@ class SQLiteHandler:
         try:
             with self._connect() as conn:
                 conn.execute(
+                    "CREATE TABLE IF NOT EXISTS network_usage_batches (id TEXT PRIMARY KEY, timestamp INTEGER NOT NULL)"
+                )
+                conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_network_usage_batches_time ON network_usage_batches(timestamp)"
+                )
+                conn.execute(
+                    "CREATE TABLE IF NOT EXISTS network_usage_names (kind TEXT, source TEXT, name TEXT, PRIMARY KEY(kind, source))"
+                )
+                conn.execute(
+                    "CREATE TABLE IF NOT EXISTS network_usage_coverage (bucket INTEGER PRIMARY KEY)"
+                )
+                conn.execute(
+                    """CREATE TABLE IF NOT EXISTS network_usage (
+                        bucket INTEGER NOT NULL CHECK(typeof(bucket) = 'integer'
+                            AND bucket >= 0 AND bucket % 60 = 0),
+                        kind TEXT NOT NULL CHECK(kind IN ('interface', 'mqtt')),
+                        source TEXT NOT NULL CHECK(length(source) BETWEEN 1 AND 256),
+                        upload_bytes INTEGER NOT NULL CHECK(typeof(upload_bytes) = 'integer'
+                            AND upload_bytes >= 0),
+                        download_bytes INTEGER NOT NULL CHECK(typeof(download_bytes) = 'integer'
+                            AND download_bytes >= 0),
+                        messages INTEGER NOT NULL CHECK(typeof(messages) = 'integer'
+                            AND messages >= 0),
+                        PRIMARY KEY(kind, source, bucket)
+                    )"""
+                )
+                conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_network_usage_bucket ON network_usage(bucket)"
+                )
+                conn.execute(
                     """
                     CREATE TABLE IF NOT EXISTS packets (
                         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -133,6 +941,7 @@ class SQLiteHandler:
                         tx_delay_ms REAL,
                         rx_radio_id TEXT,
                         tx_radio_id TEXT,
+                        tx_radio_ids TEXT,
                         packet_hash TEXT,
                         original_path TEXT,
                         forwarded_path TEXT,
@@ -169,7 +978,8 @@ class SQLiteHandler:
                     CREATE TABLE IF NOT EXISTS noise_floor (
                         id INTEGER PRIMARY KEY AUTOINCREMENT,
                         timestamp REAL NOT NULL,
-                        noise_floor_dbm REAL NOT NULL
+                        noise_floor_dbm REAL NOT NULL,
+                        radio_id TEXT
                     )
                 """
                 )
@@ -179,7 +989,28 @@ class SQLiteHandler:
                     CREATE TABLE IF NOT EXISTS crc_errors (
                         id INTEGER PRIMARY KEY AUTOINCREMENT,
                         timestamp REAL NOT NULL,
-                        count INTEGER NOT NULL DEFAULT 1
+                        count INTEGER NOT NULL DEFAULT 1,
+                        radio_id TEXT
+                    )
+                """
+                )
+
+                # One row per physical transmission of a packet, written only on a
+                # node with two or more radios. The packets table carries the
+                # primary egress; a bridge fans one packet out across radios whose
+                # LBT outcomes differ, and a send that failed on one radio leaves
+                # no trace there at all.
+                conn.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS packet_egress (
+                        id INTEGER PRIMARY KEY,
+                        packet_id INTEGER NOT NULL,
+                        timestamp REAL NOT NULL,
+                        radio_id TEXT,
+                        success INTEGER NOT NULL DEFAULT 0,
+                        lbt_attempts INTEGER NOT NULL DEFAULT 0,
+                        lbt_backoff_ms_total REAL NOT NULL DEFAULT 0,
+                        lbt_channel_busy INTEGER NOT NULL DEFAULT 0
                     )
                 """
                 )
@@ -227,8 +1058,11 @@ class SQLiteHandler:
                 )
                 # Covering index for the airtime/utilization charts. get_airtime_data
                 # and get_airtime_buckets range-scan and order by timestamp, selecting
-                # only these columns; keeping them all in the index lets SQLite serve
-                # the query index-only, avoiding a full scan of the (large) row heap.
+                # only indexed columns, so SQLite serves them index-only instead of
+                # reading the (large) row heap. This creates the original four-column
+                # shape, which is safe before the radio id columns exist; the
+                # packets_airtime_index_radio_ids migration widens it to
+                # AIRTIME_INDEX_COLUMNS.
                 conn.execute(
                     "CREATE INDEX IF NOT EXISTS idx_packets_airtime "
                     "ON packets(timestamp, length, payload_length, transmitted)"
@@ -242,6 +1076,12 @@ class SQLiteHandler:
                 )
                 conn.execute(
                     "CREATE INDEX IF NOT EXISTS idx_crc_errors_timestamp ON crc_errors(timestamp)"
+                )
+                # Covering: the LBT aggregate reads only these columns, so a
+                # window of egresses never touches the row heap.
+                conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_packet_egress_time_radio ON packet_egress("
+                    "timestamp, radio_id, success, lbt_attempts, lbt_channel_busy)"
                 )
                 conn.execute(
                     "CREATE INDEX IF NOT EXISTS idx_transport_keys_name ON transport_keys(name)"
@@ -296,6 +1136,40 @@ class SQLiteHandler:
                 conn.execute(
                     "CREATE INDEX IF NOT EXISTS idx_room_client_sync_pending ON room_client_sync(pending_ack_crc)"
                 )
+
+                # Persistent ACL entries, firmware's /s_contacts. Rows are keyed
+                # by the local identity's full public key rather than its 1-byte
+                # hash, which collides between identities. identity_label
+                # ("repeater", "room_server:<name>") names the owner; the
+                # repeater, which is unique, adopts its rows by label after a
+                # key change, as firmware's ACL survives a new private key.
+                # Shared secrets are derived on load, not stored, so a key
+                # change cannot leave stale ones on disk. last_login is the
+                # time of the entry's last successful login, NULL until one;
+                # firmware keeps it in RAM only, we keep it for the web UI.
+                conn.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS acl_entries (
+                        identity_pubkey TEXT NOT NULL,
+                        identity_label TEXT NOT NULL,
+                        client_pubkey TEXT NOT NULL,
+                        permissions INTEGER NOT NULL,
+                        updated_at REAL NOT NULL,
+                        last_login REAL,
+                        PRIMARY KEY (identity_pubkey, client_pubkey)
+                    )
+                """
+                )
+                conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_acl_entries_label ON acl_entries(identity_label)"
+                )
+                # Added to a table created before last_login, here rather than
+                # in the migrations: the ACL load reads it, and a failed
+                # earlier migration must not stop stored admins logging in.
+                columns = [c[1] for c in conn.execute("PRAGMA table_info(acl_entries)")]
+                if "last_login" not in columns:
+                    conn.execute("ALTER TABLE acl_entries ADD COLUMN last_login REAL")
+                    logger.info("Added last_login column to acl_entries table")
 
                 conn.commit()
                 logger.info(f"SQLite database initialized: {self.sqlite_path}")
@@ -818,6 +1692,183 @@ class SQLiteHandler:
                     )
                     logger.info(f"Migration '{migration_name}' applied successfully")
 
+                # Migration 17: every radio that carried a fanned-out packet, as a
+                # JSON list beside the scalar primary tx_radio_id.
+                migration_name = "add_packet_tx_radio_ids"
+                existing = conn.execute(
+                    "SELECT migration_name FROM migrations WHERE migration_name = ?",
+                    (migration_name,),
+                ).fetchone()
+                if not existing:
+                    cursor = conn.execute("PRAGMA table_info(packets)")
+                    columns = [column[1] for column in cursor.fetchall()]
+
+                    if "tx_radio_ids" not in columns:
+                        conn.execute("ALTER TABLE packets ADD COLUMN tx_radio_ids TEXT")
+                        logger.info("Added tx_radio_ids column to packets table")
+
+                    conn.execute(
+                        "INSERT INTO migrations (migration_name, applied_at) VALUES (?, ?)",
+                        (migration_name, time.time()),
+                    )
+                    logger.info(f"Migration '{migration_name}' applied successfully")
+
+                # Migration 18: widen idx_packets_airtime to the radio id columns.
+                # get_airtime_buckets reads them to charge airtime per radio, and
+                # without them in the index every row in the window costs a heap
+                # lookup. CREATE INDEX IF NOT EXISTS never reshapes an existing
+                # index, so drop and rebuild it. Runs after migrations 16 and 17,
+                # which add the columns it spans.
+                migration_name = "packets_airtime_index_radio_ids"
+                existing = conn.execute(
+                    "SELECT migration_name FROM migrations WHERE migration_name = ?",
+                    (migration_name,),
+                ).fetchone()
+                if not existing:
+                    logger.info(
+                        "Rebuilding idx_packets_airtime to cover radio ids; "
+                        "this reads the packets table once"
+                    )
+                    conn.execute("DROP INDEX IF EXISTS idx_packets_airtime")
+                    conn.execute(
+                        "CREATE INDEX idx_packets_airtime ON packets("
+                        + ", ".join(AIRTIME_INDEX_COLUMNS)
+                        + ")"
+                    )
+                    conn.execute(
+                        "INSERT INTO migrations (migration_name, applied_at) VALUES (?, ?)",
+                        (migration_name, time.time()),
+                    )
+                    logger.info(f"Migration '{migration_name}' applied successfully")
+
+                # Migration 19: attribute noise floor and CRC samples to the radio
+                # they were read from. Rows written before this, and every row on a
+                # single-radio node, stay NULL: one radio needs no label, and
+                # labelling old rows would claim an attribution nobody measured.
+                migration_name = "add_radio_id_to_rf_samples"
+                existing = conn.execute(
+                    "SELECT migration_name FROM migrations WHERE migration_name = ?",
+                    (migration_name,),
+                ).fetchone()
+                if not existing:
+                    cursor = conn.execute("PRAGMA table_info(noise_floor)")
+                    columns = [column[1] for column in cursor.fetchall()]
+                    if "radio_id" not in columns:
+                        conn.execute("ALTER TABLE noise_floor ADD COLUMN radio_id TEXT")
+                        logger.info("Added radio_id column to noise_floor table")
+
+                    cursor = conn.execute("PRAGMA table_info(crc_errors)")
+                    columns = [column[1] for column in cursor.fetchall()]
+                    if "radio_id" not in columns:
+                        conn.execute("ALTER TABLE crc_errors ADD COLUMN radio_id TEXT")
+                        logger.info("Added radio_id column to crc_errors table")
+
+                    # Covering indexes: the per-radio history and stats queries read
+                    # only these columns, so one radio's series never touches the
+                    # other's rows. Created here rather than beside the other
+                    # indexes because radio_id does not exist until the ALTERs above.
+                    conn.execute(
+                        "CREATE INDEX IF NOT EXISTS idx_noise_radio_time "
+                        "ON noise_floor(radio_id, timestamp, noise_floor_dbm)"
+                    )
+                    conn.execute(
+                        "CREATE INDEX IF NOT EXISTS idx_crc_radio_time "
+                        "ON crc_errors(radio_id, timestamp, count)"
+                    )
+                    conn.execute(
+                        "INSERT INTO migrations (migration_name, applied_at) VALUES (?, ?)",
+                        (migration_name, time.time()),
+                    )
+                    logger.info(f"Migration '{migration_name}' applied successfully")
+
+                # Migration 20: per-egress TX metadata. CREATE TABLE IF NOT EXISTS
+                # above already covers a fresh database; this creates the table and
+                # its index on one that predates them.
+                migration_name = "add_packet_egress"
+                existing = conn.execute(
+                    "SELECT migration_name FROM migrations WHERE migration_name = ?",
+                    (migration_name,),
+                ).fetchone()
+                if not existing:
+                    conn.execute(
+                        """
+                        CREATE TABLE IF NOT EXISTS packet_egress (
+                            id INTEGER PRIMARY KEY,
+                            packet_id INTEGER NOT NULL,
+                            timestamp REAL NOT NULL,
+                            radio_id TEXT,
+                            success INTEGER NOT NULL DEFAULT 0,
+                            lbt_attempts INTEGER NOT NULL DEFAULT 0,
+                            lbt_backoff_ms_total REAL NOT NULL DEFAULT 0,
+                            lbt_channel_busy INTEGER NOT NULL DEFAULT 0
+                        )
+                        """
+                    )
+                    conn.execute(
+                        "CREATE INDEX IF NOT EXISTS idx_packet_egress_time_radio ON packet_egress("
+                        "timestamp, radio_id, success, lbt_attempts, lbt_channel_busy)"
+                    )
+                    conn.execute(
+                        "INSERT INTO migrations (migration_name, applied_at) VALUES (?, ?)",
+                        (migration_name, time.time()),
+                    )
+                    logger.info(f"Migration '{migration_name}' applied successfully")
+
+                # Migration 21: message history, received and sent, for companions
+                # that opt in (``message_history``). Separate from companion_messages,
+                # the frame client's delivery queue, which is emptied as it syncs.
+                # Rows belong to the full public key: companion_hash is one byte, so
+                # a replacement identity could otherwise read its predecessor's.
+                # AUTOINCREMENT so an id is never reissued after retention empties
+                # the table, which would hide new rows behind a client's cursor.
+                migration_name = "add_companion_message_history"
+                existing = conn.execute(
+                    "SELECT migration_name FROM migrations WHERE migration_name = ?",
+                    (migration_name,),
+                ).fetchone()
+                if not existing:
+                    conn.execute(
+                        """
+                        CREATE TABLE IF NOT EXISTS companion_message_history (
+                            id INTEGER PRIMARY KEY AUTOINCREMENT,
+                            companion_public_key BLOB NOT NULL,
+                            sender_key BLOB NOT NULL,
+                            recipient_key BLOB NOT NULL,
+                            txt_type INTEGER NOT NULL DEFAULT 0,
+                            timestamp INTEGER NOT NULL DEFAULT 0,
+                            text TEXT NOT NULL,
+                            is_channel INTEGER NOT NULL DEFAULT 0,
+                            channel_idx INTEGER NOT NULL DEFAULT 0,
+                            path_len INTEGER NOT NULL DEFAULT 0,
+                            sender_prefix TEXT NOT NULL DEFAULT '',
+                            snr REAL,
+                            rssi INTEGER,
+                            channel_data_type INTEGER,
+                            channel_data_payload BLOB,
+                            packet_hash TEXT,
+                            expected_ack INTEGER,
+                            created_at REAL NOT NULL
+                        )
+                        """
+                    )
+                    # companion_load_history reads one companion's rows after its
+                    # cursor, and the retention delete reads by created_at. Without
+                    # these each walks every companion's rows: LIMIT caps what is
+                    # returned, not what is read.
+                    conn.execute(
+                        "CREATE INDEX IF NOT EXISTS idx_companion_message_history_key_id "
+                        "ON companion_message_history(companion_public_key, id)"
+                    )
+                    conn.execute(
+                        "CREATE INDEX IF NOT EXISTS idx_companion_message_history_created_at "
+                        "ON companion_message_history(created_at)"
+                    )
+                    conn.execute(
+                        "INSERT INTO migrations (migration_name, applied_at) VALUES (?, ?)",
+                        (migration_name, time.time()),
+                    )
+                    logger.info(f"Migration '{migration_name}' applied successfully")
+
                 conn.commit()
 
         except Exception as e:
@@ -1018,6 +2069,18 @@ class SQLiteHandler:
             logger.error(f"Failed to list API tokens: {e}")
             return []
 
+    @staticmethod
+    def _decode_packet_row(row: dict) -> dict:
+        """Decode a packets row's JSON ``tx_radio_ids`` column back into a list."""
+        raw = row.get("tx_radio_ids")
+        if isinstance(raw, str):
+            try:
+                decoded = json.loads(raw)
+            except ValueError:
+                decoded = None
+            row["tx_radio_ids"] = decoded if isinstance(decoded, list) else None
+        return row
+
     def store_packet(self, record: dict):
         try:
             with self._connect() as conn:
@@ -1039,10 +2102,10 @@ class SQLiteHandler:
                         transmitted, is_duplicate, drop_reason, src_hash, dst_hash, path_hash,
                         upstream_hash, upstream_hash_size,
                         header, transport_codes, payload, payload_length,
-                        tx_delay_ms, rx_radio_id, tx_radio_id,
+                        tx_delay_ms, rx_radio_id, tx_radio_id, tx_radio_ids,
                         packet_hash, original_path, forwarded_path, raw_packet,
                         lbt_attempts, lbt_backoff_delays_ms, lbt_channel_busy
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                     (
                         record.get("timestamp", time.time()),
@@ -1067,6 +2130,11 @@ class SQLiteHandler:
                         record.get("tx_delay_ms"),
                         record.get("rx_radio_id"),
                         record.get("tx_radio_id"),
+                        (
+                            json.dumps(list(record["tx_radio_ids"]))
+                            if record.get("tx_radio_ids")
+                            else None
+                        ),
                         record.get("packet_hash"),
                         orig_path_val,
                         fwd_path_val,
@@ -1085,6 +2153,45 @@ class SQLiteHandler:
 
         except Exception as e:
             logger.error(f"Failed to store packet in SQLite: {e}")
+
+    def store_packet_egress(self, packet_id: int, timestamp: float, egresses) -> None:
+        """Persist one row per physical send of a stored packet.
+
+        Written only on a node with two or more radios: with one radio the
+        packet row already says everything this table would. Failed egresses are
+        stored too -- a forward can go out on one band and be held off on the
+        other, and until now that half of the story survived only in the log.
+        """
+        if not packet_id or not egresses:
+            return
+        try:
+            rows = [
+                (
+                    int(packet_id),
+                    float(timestamp),
+                    egress.get("radio_id"),
+                    int(bool(egress.get("success"))),
+                    int(egress.get("lbt_attempts") or 0),
+                    float(egress.get("lbt_backoff_ms_total") or 0.0),
+                    int(bool(egress.get("lbt_channel_busy"))),
+                )
+                for egress in egresses
+                if isinstance(egress, dict)
+            ]
+            if not rows:
+                return
+            with self._connect() as conn:
+                conn.executemany(
+                    """
+                    INSERT INTO packet_egress (
+                        packet_id, timestamp, radio_id, success,
+                        lbt_attempts, lbt_backoff_ms_total, lbt_channel_busy
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                    rows,
+                )
+        except Exception as e:
+            logger.error(f"Failed to store packet egress in SQLite: {e}")
 
     def store_advert(self, record: dict):
         try:
@@ -1177,14 +2284,19 @@ class SQLiteHandler:
             logger.error(f"Failed to store advert in SQLite: {e}")
 
     def store_noise_floor(self, record: dict):
+        """Store one noise floor sample. ``radio_id`` is NULL on a single-radio node."""
         try:
             with self._connect() as conn:
                 conn.execute(
                     """
-                    INSERT INTO noise_floor (timestamp, noise_floor_dbm)
-                    VALUES (?, ?)
+                    INSERT INTO noise_floor (timestamp, noise_floor_dbm, radio_id)
+                    VALUES (?, ?, ?)
                 """,
-                    (record.get("timestamp", time.time()), record.get("noise_floor_dbm")),
+                    (
+                        record.get("timestamp", time.time()),
+                        record.get("noise_floor_dbm"),
+                        record.get("radio_id"),
+                    ),
                 )
         except Exception as e:
             logger.error(f"Failed to store noise floor in SQLite: {e}")
@@ -1195,44 +2307,73 @@ class SQLiteHandler:
             with self._connect() as conn:
                 conn.execute(
                     """
-                    INSERT INTO crc_errors (timestamp, count)
-                    VALUES (?, ?)
+                    INSERT INTO crc_errors (timestamp, count, radio_id)
+                    VALUES (?, ?, ?)
                 """,
-                    (record.get("timestamp", time.time()), record.get("count", 1)),
+                    (
+                        record.get("timestamp", time.time()),
+                        record.get("count", 1),
+                        record.get("radio_id"),
+                    ),
                 )
         except Exception as e:
             logger.error(f"Failed to store CRC errors in SQLite: {e}")
 
-    def get_crc_error_count(self, hours: int = 24) -> int:
-        """Return total CRC errors within the given time window."""
+    def get_crc_error_count(self, hours: int = 24, radio_id: Optional[str] = None) -> int:
+        """Return total CRC errors within the given time window.
+
+        ``radio_id`` narrows the count to samples read from that radio. Samples
+        stored before per-radio sampling, and every sample on a single-radio
+        node, carry no radio id and so are counted only by the unfiltered call.
+        """
         try:
             cutoff = time.time() - (hours * 3600)
             with self._connect() as conn:
-                row = conn.execute(
-                    "SELECT COALESCE(SUM(count), 0) FROM crc_errors WHERE timestamp > ?", (cutoff,)
-                ).fetchone()
+                if radio_id:
+                    row = conn.execute(
+                        CRC_ERROR_COUNT_BY_RADIO_QUERY, (str(radio_id), cutoff)
+                    ).fetchone()
+                else:
+                    row = conn.execute(CRC_ERROR_COUNT_QUERY, (cutoff,)).fetchone()
                 return row[0] if row else 0
         except Exception as e:
             logger.error(f"Failed to get CRC error count: {e}")
             return 0
 
-    def get_crc_error_history(self, hours: int = 24, limit: int = None) -> list:
-        """Return CRC error records within the given time window (chronological)."""
+    def get_crc_error_history(
+        self,
+        hours: int = 24,
+        limit: int = None,
+        radio_id: Optional[str] = None,
+        radio_profiles: Optional[list] = None,
+    ) -> list:
+        """Return CRC error records within the given time window (chronological).
+
+        Without an explicit limit, include the whole requested window.
+        Rows carry ``radio_id`` only on a node with two or more radios, so a
+        single-radio response is byte-for-byte what it was before per-radio
+        sampling.
+        """
         try:
             cutoff = time.time() - (hours * 3600)
             if limit is None:
-                limit = 1000
+                limit = -1  # SQLite's unlimited LIMIT; the time/radio filters still apply.
+            resolver = RadioResolver(radio_profiles)
             with self._connect() as conn:
                 conn.row_factory = sqlite3.Row
-                query = """
-                    SELECT timestamp, count
-                    FROM crc_errors
-                    WHERE timestamp > ?
-                    ORDER BY timestamp DESC
-                    LIMIT ?
-                """
-                rows = conn.execute(query, (cutoff, int(limit))).fetchall()
-                return [{"timestamp": r["timestamp"], "count": r["count"]} for r in reversed(rows)]
+                if radio_id:
+                    rows = conn.execute(
+                        CRC_ERROR_HISTORY_BY_RADIO_QUERY, (str(radio_id), cutoff, int(limit))
+                    ).fetchall()
+                else:
+                    rows = conn.execute(CRC_ERROR_HISTORY_QUERY, (cutoff, int(limit))).fetchall()
+                history = []
+                for row in reversed(rows):
+                    entry = {"timestamp": row["timestamp"], "count": row["count"]}
+                    if resolver.multi:
+                        entry["radio_id"] = resolver.resolve(row["radio_id"])
+                    history.append(entry)
+                return history
         except Exception as e:
             logger.error(f"Failed to get CRC error history: {e}")
             return []
@@ -1284,6 +2425,7 @@ class SQLiteHandler:
         end_timestamp: float,
         bucket_seconds: int = 300,
         severe_attempt_threshold: int = 4,
+        radio_profiles: Optional[list] = None,
     ) -> dict:
         """Return aggregated LBT diagnostics for TX-path packets.
 
@@ -1293,23 +2435,14 @@ class SQLiteHandler:
 
         This method avoids returning raw packet rows and instead returns
         bucketed aggregates + summary metrics for efficient dashboard refreshes.
+
+        On a node with two or more radios the answer also carries ``radios``: the
+        same bucket and summary shape per radio, read from ``packet_egress`` so a
+        packet fanned out across a bridge is counted on each radio it left by.
+        The combined figures above it are unchanged and still count one packet
+        once. There is no per-radio packet-type breakdown: packet type lives on
+        the packet row, and joining to it would cost a heap lookup per egress.
         """
-
-        def _weighted_percentile(attempt_counts: dict, q: float) -> Optional[float]:
-            total = sum(int(v) for v in attempt_counts.values())
-            if total <= 0:
-                return None
-
-            q = max(0.0, min(1.0, float(q)))
-            # Use nearest-rank percentile so p95 on sparse samples doesn't
-            # systematically under-report tail attempts.
-            rank = max(1, int(math.ceil(total * q)))
-            running = 0
-            for attempt in sorted(int(k) for k in attempt_counts.keys()):
-                running += int(attempt_counts.get(attempt, 0))
-                if running >= rank:
-                    return float(attempt)
-            return float(max(int(k) for k in attempt_counts.keys()))
 
         def _packet_type_name(pkt_type: int) -> str:
             try:
@@ -1345,6 +2478,8 @@ class SQLiteHandler:
 
             if end_timestamp < start_timestamp:
                 start_timestamp, end_timestamp = end_timestamp, start_timestamp
+
+            resolver = RadioResolver(radio_profiles)
 
             with self._connect() as conn:
                 conn.row_factory = sqlite3.Row
@@ -1470,202 +2605,27 @@ class SQLiteHandler:
                     ),
                 ).fetchall()
 
-            dist_by_bucket: dict = {}
-            overall_dist: dict = {}
-            for row in dist_rows:
-                bucket_ts = int(row["bucket_ts"])
-                attempt = int(row["attempts_total"])
-                count = int(row["cnt"])
-                bucket_dist = dist_by_bucket.setdefault(bucket_ts, {})
-                bucket_dist[attempt] = bucket_dist.get(attempt, 0) + count
-                overall_dist[attempt] = overall_dist.get(attempt, 0) + count
+                radio_bucket_rows = []
+                radio_dist_rows = []
+                if resolver.multi:
+                    egress_params = (
+                        bucket_seconds,
+                        bucket_seconds,
+                        float(start_timestamp),
+                        float(end_timestamp),
+                    )
+                    radio_bucket_rows = conn.execute(
+                        LBT_EGRESS_BUCKETS_QUERY, egress_params + (severe_attempt_threshold,)
+                    ).fetchall()
+                    radio_dist_rows = conn.execute(
+                        LBT_EGRESS_DISTRIBUTION_QUERY, egress_params
+                    ).fetchall()
 
-            bucket_map: dict = {}
-            start_bucket = int(float(start_timestamp) // bucket_seconds) * bucket_seconds
-            end_bucket = int(float(end_timestamp) // bucket_seconds) * bucket_seconds
-            for bucket_ts in range(start_bucket, end_bucket + 1, bucket_seconds):
-                bucket_map[bucket_ts] = {
-                    "timestamp": bucket_ts,
-                    "transmissions": 0,
-                    "total_attempts": 0,
-                    "attempts_1": 0,
-                    "attempts_2": 0,
-                    "attempts_3": 0,
-                    "attempts_4_plus": 0,
-                    "retry_packets": 0,
-                    "first_attempt_success": 0,
-                    "failed_transmissions": 0,
-                    "busy_channel_events": 0,
-                    "severe_contention_count": 0,
-                    "max_attempts": 0,
-                }
-
-            for row in aggregate_rows:
-                bucket_ts = int(row["bucket_ts"])
-                if bucket_ts not in bucket_map:
-                    bucket_map[bucket_ts] = {
-                        "timestamp": bucket_ts,
-                        "transmissions": 0,
-                        "total_attempts": 0,
-                        "attempts_1": 0,
-                        "attempts_2": 0,
-                        "attempts_3": 0,
-                        "attempts_4_plus": 0,
-                        "retry_packets": 0,
-                        "first_attempt_success": 0,
-                        "failed_transmissions": 0,
-                        "busy_channel_events": 0,
-                        "severe_contention_count": 0,
-                        "max_attempts": 0,
-                    }
-                bucket_map[bucket_ts].update(
-                    {
-                        "transmissions": int(row["transmissions"] or 0),
-                        "total_attempts": int(row["total_attempts"] or 0),
-                        "attempts_1": int(row["attempts_1"] or 0),
-                        "attempts_2": int(row["attempts_2"] or 0),
-                        "attempts_3": int(row["attempts_3"] or 0),
-                        "attempts_4_plus": int(row["attempts_4_plus"] or 0),
-                        "retry_packets": int(row["retry_packets"] or 0),
-                        "first_attempt_success": int(row["first_attempt_success"] or 0),
-                        "failed_transmissions": int(row["failed_transmissions"] or 0),
-                        "busy_channel_events": int(row["busy_channel_events"] or 0),
-                        "severe_contention_count": int(row["severe_contention_count"] or 0),
-                        "max_attempts": int(row["max_attempts"] or 0),
-                    }
-                )
-
-            buckets = []
-            for bucket_ts in sorted(bucket_map.keys()):
-                bucket = bucket_map[bucket_ts]
-                transmissions = int(bucket["transmissions"])
-                total_attempts = int(bucket["total_attempts"])
-                attempts_3_plus = int(bucket["attempts_3"] + bucket["attempts_4_plus"])
-
-                median_attempts = _weighted_percentile(dist_by_bucket.get(bucket_ts, {}), 0.5)
-                p95_attempts = _weighted_percentile(dist_by_bucket.get(bucket_ts, {}), 0.95)
-
-                retry_rate_pct = None
-                first_attempt_success_rate_pct = None
-                avg_attempts = None
-                attempts_3_plus_pct = None
-                attempts_4_plus_pct = None
-                severe_contention_pct = None
-
-                if transmissions > 0:
-                    retry_rate_pct = (bucket["retry_packets"] * 100.0) / transmissions
-                    first_attempt_success_rate_pct = (
-                        bucket["first_attempt_success"] * 100.0
-                    ) / transmissions
-                    avg_attempts = total_attempts / transmissions
-                    attempts_3_plus_pct = (attempts_3_plus * 100.0) / transmissions
-                    attempts_4_plus_pct = (bucket["attempts_4_plus"] * 100.0) / transmissions
-                    severe_contention_pct = (
-                        bucket["severe_contention_count"] * 100.0
-                    ) / transmissions
-
-                buckets.append(
-                    {
-                        "timestamp": bucket_ts,
-                        "transmissions": transmissions,
-                        "total_attempts": total_attempts,
-                        "first_attempt_success": int(bucket["first_attempt_success"]),
-                        "retry_packets": int(bucket["retry_packets"]),
-                        "retry_rate_pct": retry_rate_pct,
-                        "first_attempt_success_rate_pct": first_attempt_success_rate_pct,
-                        "avg_attempts": avg_attempts,
-                        "median_attempts": median_attempts,
-                        "p95_attempts": p95_attempts,
-                        "max_attempts": int(bucket["max_attempts"]),
-                        "attempts_1": int(bucket["attempts_1"]),
-                        "attempts_2": int(bucket["attempts_2"]),
-                        "attempts_3": int(bucket["attempts_3"]),
-                        "attempts_4_plus": int(bucket["attempts_4_plus"]),
-                        "attempts_3_plus": int(attempts_3_plus),
-                        "attempts_3_plus_pct": attempts_3_plus_pct,
-                        "attempts_4_plus_pct": attempts_4_plus_pct,
-                        "failed_transmissions": int(bucket["failed_transmissions"]),
-                        "busy_channel_events": int(bucket["busy_channel_events"]),
-                        "severe_contention_count": int(bucket["severe_contention_count"]),
-                        "severe_contention_pct": severe_contention_pct,
-                    }
-                )
-
-            total_transmissions = int(sum(b["transmissions"] for b in buckets))
-            total_attempts = int(sum(b["total_attempts"] for b in buckets))
-            first_attempt_success = int(sum(b["first_attempt_success"] for b in buckets))
-            retry_packets = int(sum(b["retry_packets"] for b in buckets))
-            attempts_1 = int(sum(b["attempts_1"] for b in buckets))
-            attempts_2 = int(sum(b["attempts_2"] for b in buckets))
-            attempts_3 = int(sum(b["attempts_3"] for b in buckets))
-            attempts_4_plus = int(sum(b["attempts_4_plus"] for b in buckets))
-            attempts_3_plus = int(attempts_3 + attempts_4_plus)
-            failed_transmissions = int(sum(b["failed_transmissions"] for b in buckets))
-            busy_channel_events = int(sum(b["busy_channel_events"] for b in buckets))
-            severe_contention_count = int(sum(b["severe_contention_count"] for b in buckets))
-            max_attempts = int(max([b["max_attempts"] for b in buckets], default=0))
-
-            retry_rate_pct = None
-            first_attempt_success_rate_pct = None
-            avg_attempts = None
-            attempts_3_plus_pct = None
-            attempts_4_plus_pct = None
-            severe_contention_pct = None
-
-            if total_transmissions > 0:
-                retry_rate_pct = (retry_packets * 100.0) / total_transmissions
-                first_attempt_success_rate_pct = (
-                    first_attempt_success * 100.0
-                ) / total_transmissions
-                avg_attempts = total_attempts / total_transmissions
-                attempts_3_plus_pct = (attempts_3_plus * 100.0) / total_transmissions
-                attempts_4_plus_pct = (attempts_4_plus * 100.0) / total_transmissions
-                severe_contention_pct = (severe_contention_count * 100.0) / total_transmissions
-
-            worst_bucket = None
-            scored_buckets = [
-                b
-                for b in buckets
-                if int(b.get("transmissions", 0)) > 0 and b.get("retry_rate_pct") is not None
-            ]
-            if scored_buckets:
-                worst = max(
-                    scored_buckets, key=lambda item: float(item.get("retry_rate_pct") or 0.0)
-                )
-                worst_bucket = {
-                    "timestamp": int(worst["timestamp"]),
-                    "retry_rate_pct": float(worst.get("retry_rate_pct") or 0.0),
-                    "attempts_3_plus_pct": float(worst.get("attempts_3_plus_pct") or 0.0),
-                    "max_attempts": int(worst.get("max_attempts") or 0),
-                    "transmissions": int(worst.get("transmissions") or 0),
-                }
-
-            summary = {
-                "total_transmissions": total_transmissions,
-                "total_attempts": total_attempts,
-                "first_attempt_success": first_attempt_success,
-                "retry_packets": retry_packets,
-                "retry_rate_pct": retry_rate_pct,
-                "first_attempt_success_rate_pct": first_attempt_success_rate_pct,
-                "avg_attempts": avg_attempts,
-                "median_attempts": _weighted_percentile(overall_dist, 0.5),
-                "p95_attempts": _weighted_percentile(overall_dist, 0.95),
-                "max_attempts": max_attempts,
-                "attempts_1": attempts_1,
-                "attempts_2": attempts_2,
-                "attempts_3": attempts_3,
-                "attempts_4_plus": attempts_4_plus,
-                "attempts_3_plus": attempts_3_plus,
-                "attempts_3_plus_pct": attempts_3_plus_pct,
-                "attempts_4_plus_pct": attempts_4_plus_pct,
-                "failed_transmissions": failed_transmissions,
-                "busy_channel_events": busy_channel_events,
-                "severe_contention_count": severe_contention_count,
-                "severe_contention_pct": severe_contention_pct,
-                "severe_attempt_threshold": severe_attempt_threshold,
-                "has_lbt_data": total_transmissions > 0,
-                "worst_bucket": worst_bucket,
-            }
+            dist_by_bucket, overall_dist = _lbt_distributions(dist_rows)
+            buckets = _lbt_bucket_series(
+                aggregate_rows, dist_by_bucket, start_timestamp, end_timestamp, bucket_seconds
+            )
+            summary = _lbt_summary(buckets, overall_dist, severe_attempt_threshold)
 
             packet_type_totals: dict = {}
             packet_type_buckets = []
@@ -1747,7 +2707,7 @@ class SQLiteHandler:
                     }
                 )
 
-            return {
+            diagnostics = {
                 "start_time": int(start_timestamp),
                 "end_time": int(end_timestamp),
                 "bucket_seconds": bucket_seconds,
@@ -1756,6 +2716,19 @@ class SQLiteHandler:
                 "packet_types": packet_types,
                 "packet_type_buckets": packet_type_buckets,
             }
+            if resolver.multi:
+                radios, unattributed = _lbt_radio_series(
+                    radio_bucket_rows,
+                    radio_dist_rows,
+                    resolver,
+                    start_timestamp,
+                    end_timestamp,
+                    bucket_seconds,
+                    severe_attempt_threshold,
+                )
+                diagnostics["radios"] = radios
+                diagnostics["unattributed_transmissions"] = unattributed
+            return diagnostics
 
         except Exception as e:
             logger.error(f"Failed to get LBT diagnostics: {e}")
@@ -1794,10 +2767,19 @@ class SQLiteHandler:
                 "packet_type_buckets": [],
             }
 
-    def get_packet_stats(self, hours: int = 24) -> dict:
+    def get_packet_stats(self, hours: int = 24, radio_profiles: Optional[list] = None) -> dict:
+        """Packet counts and averages over the last ``hours``.
+
+        With two or more radio profiles the answer also carries ``radios``
+        (receptions, duplicates, drops and physical transmissions per radio) and
+        ``unattributed_rx_count`` / ``unattributed_tx_count``, computed in the same
+        pass as the totals. A single-radio node gets exactly the answer it had.
+        """
         try:
             now = time.time()
-            cached = self._packet_stats_cache.get(hours)
+            resolver = RadioResolver(radio_profiles)
+            cache_key = (hours, tuple(resolver.order) if resolver.multi else None)
+            cached = self._packet_stats_cache.get(cache_key)
             if cached and (now - cached["timestamp"]) < self._hot_cache_ttl_sec:
                 return cached["value"]
 
@@ -1806,22 +2788,27 @@ class SQLiteHandler:
             with self._connect() as conn:
                 conn.row_factory = sqlite3.Row
 
-                stats = conn.execute(
-                    """
-                    SELECT
-                        COUNT(*) as total_packets,
-                        SUM(transmitted) as transmitted_packets,
-                        SUM(CASE WHEN transmitted = 0 THEN 1 ELSE 0 END) as dropped_packets,
-                        AVG(rssi) as avg_rssi,
-                        AVG(snr) as avg_snr,
-                        AVG(score) as avg_score,
-                        AVG(payload_length) as avg_payload_length,
-                        AVG(tx_delay_ms) as avg_tx_delay
-                    FROM packets
-                    WHERE timestamp > ?
-                """,
-                    (cutoff,),
-                ).fetchone()
+                radio_stats = None
+                if resolver.multi:
+                    groups = conn.execute(PACKET_STATS_BY_RADIO_QUERY, (cutoff,)).fetchall()
+                    stats, radio_stats = _packet_stats_by_radio(groups, resolver)
+                else:
+                    stats = conn.execute(
+                        """
+                        SELECT
+                            COUNT(*) as total_packets,
+                            SUM(transmitted) as transmitted_packets,
+                            SUM(CASE WHEN transmitted = 0 THEN 1 ELSE 0 END) as dropped_packets,
+                            AVG(rssi) as avg_rssi,
+                            AVG(snr) as avg_snr,
+                            AVG(score) as avg_score,
+                            AVG(payload_length) as avg_payload_length,
+                            AVG(tx_delay_ms) as avg_tx_delay
+                        FROM packets
+                        WHERE timestamp > ?
+                    """,
+                        (cutoff,),
+                    ).fetchone()
 
                 # INDEXED BY forces the timestamp range scan. Without it the
                 # planner picks idx_packets_type / idx_packets_transmitted to get
@@ -1866,8 +2853,10 @@ class SQLiteHandler:
                         for row in drop_reasons
                     ],
                 }
+                if radio_stats is not None:
+                    result.update(radio_stats)
 
-                self._packet_stats_cache[hours] = {"timestamp": now, "value": result}
+                self._packet_stats_cache[cache_key] = {"timestamp": now, "value": result}
                 return result
 
         except Exception as e:
@@ -2091,7 +3080,7 @@ class SQLiteHandler:
                         transmitted, is_duplicate, drop_reason, src_hash, dst_hash, path_hash,
                         upstream_hash, upstream_hash_size,
                         transport_codes, payload, payload_length,
-                        tx_delay_ms, rx_radio_id, tx_radio_id,
+                        tx_delay_ms, rx_radio_id, tx_radio_id, tx_radio_ids,
                         packet_hash, original_path, forwarded_path,
                         lbt_attempts, lbt_channel_busy
                     FROM packets
@@ -2101,7 +3090,7 @@ class SQLiteHandler:
                     (limit,),
                 ).fetchall()
 
-                return [dict(row) for row in packets]
+                return [self._decode_packet_row(dict(row)) for row in packets]
 
         except Exception as e:
             logger.error(f"Failed to get recent packets: {e}")
@@ -2146,7 +3135,7 @@ class SQLiteHandler:
                         transmitted, is_duplicate, drop_reason, src_hash, dst_hash, path_hash,
                         upstream_hash, upstream_hash_size,
                         transport_codes, payload, payload_length,
-                        tx_delay_ms, rx_radio_id, tx_radio_id,
+                        tx_delay_ms, rx_radio_id, tx_radio_id, tx_radio_ids,
                         packet_hash, original_path, forwarded_path,
                         lbt_attempts, lbt_channel_busy
                     FROM packets
@@ -2163,7 +3152,7 @@ class SQLiteHandler:
 
                 packets = conn.execute(query, params).fetchall()
 
-                return [dict(row) for row in packets]
+                return [self._decode_packet_row(dict(row)) for row in packets]
 
         except Exception as e:
             logger.error(f"Failed to get filtered packets: {e}")
@@ -2206,67 +3195,255 @@ class SQLiteHandler:
         bw_hz: int = 62500,
         cr: int = 5,
         preamble: int = 17,
-    ) -> list:
+        radio_profiles: Optional[list] = None,
+    ) -> dict:
         """Return pre-aggregated airtime buckets for chart rendering.
 
-        Applies the Semtech LoRa airtime formula server-side and groups results
-        into time buckets, drastically reducing response size vs raw packet rows.
+        Applies the shared core LoRa time-on-air estimator server-side and groups
+        results into time buckets, drastically reducing response size vs raw
+        packet rows.
+
+        ``radio_profiles`` is the ordered list of active radio air settings (see
+        ``build_radio_profiles``). Each stored packet is attributed to the radios
+        that actually carried it: its ingress ``rx_radio_id`` and every successful
+        egress in ``tx_radio_ids``, so a relayed packet is charged to both sides of
+        a Fabric bridge at that side's own SF. With a single profile every packet
+        belongs to that radio, which keeps pre-Fabric databases (whose radio id
+        columns are NULL) attributed exactly as before. With two or more, a packet
+        whose radio cannot be identified is counted as unattributed rather than
+        guessed onto the default radio.
+
+        The legacy top-level ``buckets``/``rx_total``/``tx_total`` fields remain,
+        carrying the sum across radios for UI builds that predate ``radios``.
         """
-        import math
+        profiles = [p for p in (radio_profiles or []) if isinstance(p, dict)]
+        if not profiles:
+            profiles = [
+                {
+                    "radio_id": "radio0",
+                    "frequency_hz": None,
+                    "bandwidth_hz": int(bw_hz),
+                    "spreading_factor": int(sf),
+                    "coding_rate": int(cr),
+                    "preamble_length": int(preamble),
+                }
+            ]
+        resolver = RadioResolver(profiles)
 
-        bw_khz = bw_hz / 1000
-        t_sym = (2**sf) / bw_khz  # ms per symbol
-        t_preamble = (preamble + 4.25) * t_sym
-        de = 1 if sf >= 11 and bw_hz <= 125000 else 0
+        def _new_bucket(bucket_ts: int) -> dict:
+            return {
+                "timestamp": bucket_ts,
+                "rx_ms": 0.0,
+                "tx_ms": 0.0,
+                "rx_count": 0,
+                "tx_count": 0,
+            }
 
-        def _airtime_ms(length_bytes: int) -> float:
-            length_bytes = max(length_bytes or 32, 1)
-            numerator = max(8 * length_bytes - 4 * sf + 28 + 16, 0)  # CRC=1, H=0
-            denominator = 4 * (sf - 2 * de)
-            n_payload = 8 + math.ceil(numerator / denominator) * cr
-            return t_preamble + n_payload * t_sym
+        # One accumulator per radio, plus the combined legacy series. Airtime is
+        # memoised per (radio, length) because a 24 h window is thousands of rows
+        # over a handful of distinct packet lengths.
+        series: dict = {}
+        order: list = []
+        for profile in profiles:
+            radio_id = str(profile.get("radio_id") or "radio0")
+            if radio_id in series:
+                continue
+            order.append(radio_id)
+            fields = (
+                profile.get("spreading_factor"),
+                profile.get("bandwidth_hz"),
+                profile.get("coding_rate"),
+                profile.get("preamble_length"),
+            )
+            series[radio_id] = {
+                "profile": profile,
+                "params": fields if all(f is not None for f in fields) else None,
+                "buckets": {},
+                "rx_total": 0,
+                "tx_total": 0,
+                "cache": {},
+            }
+
+        def _airtime_ms(radio_id: str, length_bytes) -> float:
+            entry = series[radio_id]
+            if entry["params"] is None:
+                return 0.0
+            length = max(int(length_bytes or 32), 1)
+            cached = entry["cache"].get(length)
+            if cached is None:
+                sf_v, bw_v, cr_v, preamble_v = entry["params"]
+                cached = calculate_lora_airtime_ms(length, sf_v, bw_v, cr_v, preamble_v)
+                entry["cache"][length] = cached
+            return cached
 
         try:
             with self._connect() as conn:
                 conn.row_factory = sqlite3.Row
                 rows = conn.execute(
-                    "SELECT timestamp, length, transmitted FROM packets "
-                    "WHERE timestamp >= ? AND timestamp <= ? ORDER BY timestamp ASC",
-                    (start_timestamp, end_timestamp),
+                    AIRTIME_BUCKETS_QUERY, (start_timestamp, end_timestamp)
                 ).fetchall()
 
-            buckets: dict = {}
+            totals: dict = {}
             rx_total = 0
             tx_total = 0
+            unattributed_rx = 0
+            unattributed_tx = 0
+
+            def _record(kind: str, radio_id, length, bucket_ts: int, total_bucket: dict) -> None:
+                nonlocal rx_total, tx_total, unattributed_rx, unattributed_tx
+                resolved = resolver.resolve(radio_id)
+                ms = _airtime_ms(resolved, length) if resolved else 0.0
+                if resolved:
+                    entry = series[resolved]
+                    bucket = entry["buckets"].get(bucket_ts)
+                    if bucket is None:
+                        bucket = entry["buckets"][bucket_ts] = _new_bucket(bucket_ts)
+                    bucket[kind + "_ms"] += ms
+                    bucket[kind + "_count"] += 1
+                    entry[kind + "_total"] += 1
+                elif kind == "rx":
+                    unattributed_rx += 1
+                else:
+                    unattributed_tx += 1
+                total_bucket[kind + "_ms"] += ms
+                total_bucket[kind + "_count"] += 1
+                if kind == "rx":
+                    rx_total += 1
+                else:
+                    tx_total += 1
+
             for row in rows:
                 bucket_ts = int(row["timestamp"] / bucket_seconds) * bucket_seconds
-                ms = _airtime_ms(row["length"])
-                if bucket_ts not in buckets:
-                    buckets[bucket_ts] = {
-                        "timestamp": bucket_ts,
-                        "rx_ms": 0.0,
-                        "tx_ms": 0.0,
-                        "rx_count": 0,
-                        "tx_count": 0,
+                total_bucket = totals.get(bucket_ts)
+                if total_bucket is None:
+                    total_bucket = totals[bucket_ts] = _new_bucket(bucket_ts)
+                length = row["length"]
+
+                rx_ids, tx_ids = packet_carriers(
+                    row["transmitted"], row["rx_radio_id"], row["tx_radio_id"], row["tx_radio_ids"]
+                )
+                for radio_id in rx_ids:
+                    _record("rx", radio_id, length, bucket_ts, total_bucket)
+                for radio_id in tx_ids:
+                    _record("tx", radio_id, length, bucket_ts, total_bucket)
+
+            radios = []
+            for radio_id in order:
+                entry = series[radio_id]
+                profile = entry["profile"]
+                radios.append(
+                    {
+                        "radio_id": radio_id,
+                        "profile": {
+                            "frequency_hz": profile.get("frequency_hz"),
+                            "bandwidth_hz": profile.get("bandwidth_hz"),
+                            "spreading_factor": profile.get("spreading_factor"),
+                            "coding_rate": profile.get("coding_rate"),
+                            "preamble_length": profile.get("preamble_length"),
+                        },
+                        "buckets": sorted(entry["buckets"].values(), key=lambda b: b["timestamp"]),
+                        "rx_total": entry["rx_total"],
+                        "tx_total": entry["tx_total"],
                     }
-                if row["transmitted"]:
-                    buckets[bucket_ts]["tx_ms"] += ms
-                    buckets[bucket_ts]["tx_count"] += 1
-                    tx_total += 1
-                else:
-                    buckets[bucket_ts]["rx_ms"] += ms
-                    buckets[bucket_ts]["rx_count"] += 1
-                    rx_total += 1
+                )
 
             return {
-                "buckets": sorted(buckets.values(), key=lambda x: x["timestamp"]),
+                "buckets": sorted(totals.values(), key=lambda b: b["timestamp"]),
                 "bucket_seconds": bucket_seconds,
                 "rx_total": rx_total,
                 "tx_total": tx_total,
+                "radios": radios,
+                "unattributed_rx_count": unattributed_rx,
+                "unattributed_tx_count": unattributed_tx,
             }
         except Exception as e:
             logger.error(f"Failed to get airtime buckets: {e}")
-            return {"buckets": [], "bucket_seconds": bucket_seconds, "rx_total": 0, "tx_total": 0}
+            return {
+                "buckets": [],
+                "bucket_seconds": bucket_seconds,
+                "rx_total": 0,
+                "tx_total": 0,
+                "radios": [],
+                "unattributed_rx_count": 0,
+                "unattributed_tx_count": 0,
+            }
+
+    def get_radio_packet_rates(
+        self,
+        start_timestamp: float,
+        end_timestamp: float,
+        bucket_seconds: int = 3600,
+        radio_profiles: Optional[list] = None,
+    ) -> dict:
+        """Receptions and physical transmissions per radio per time bucket.
+
+        Counts follow ``get_airtime_buckets``'s attribution rules, but rows are
+        grouped in SQL on the attribution columns, so a week-long window costs a
+        few rows per bucket instead of one per packet and is read from
+        idx_packets_airtime alone.
+        """
+        resolver = RadioResolver(radio_profiles)
+        bucket_seconds = max(60, int(bucket_seconds))
+        empty = {
+            "bucket_seconds": bucket_seconds,
+            "radios": [],
+            "unattributed_rx_count": 0,
+            "unattributed_tx_count": 0,
+        }
+        series = {
+            radio_id: {"buckets": {}, "rx_total": 0, "tx_total": 0} for radio_id in resolver.order
+        }
+        unattributed = {"rx": 0, "tx": 0}
+        try:
+            with self._connect() as conn:
+                conn.row_factory = sqlite3.Row
+                rows = conn.execute(
+                    RADIO_PACKET_RATES_QUERY,
+                    (bucket_seconds, bucket_seconds, start_timestamp, end_timestamp),
+                ).fetchall()
+
+            for row in rows:
+                n = int(row["n"])
+                bucket_ts = int(row["bucket_ts"])
+                rx_ids, tx_ids = packet_carriers(
+                    row["transmitted"], row["rx_radio_id"], row["tx_radio_id"], row["tx_radio_ids"]
+                )
+                for kind, stored_ids in (("rx", rx_ids), ("tx", tx_ids)):
+                    for stored_id in stored_ids:
+                        radio_id = resolver.resolve(stored_id)
+                        if radio_id is None:
+                            unattributed[kind] += n
+                            continue
+                        entry = series[radio_id]
+                        bucket = entry["buckets"].get(bucket_ts)
+                        if bucket is None:
+                            bucket = entry["buckets"][bucket_ts] = {
+                                "timestamp": bucket_ts,
+                                "rx_count": 0,
+                                "tx_count": 0,
+                            }
+                        bucket[kind + "_count"] += n
+                        entry[kind + "_total"] += n
+
+            return {
+                "bucket_seconds": bucket_seconds,
+                "radios": [
+                    {
+                        "radio_id": radio_id,
+                        "buckets": sorted(
+                            series[radio_id]["buckets"].values(), key=lambda b: b["timestamp"]
+                        ),
+                        "rx_total": series[radio_id]["rx_total"],
+                        "tx_total": series[radio_id]["tx_total"],
+                    }
+                    for radio_id in resolver.order
+                ],
+                "unattributed_rx_count": unattributed["rx"],
+                "unattributed_tx_count": unattributed["tx"],
+            }
+        except Exception as e:
+            logger.error(f"Failed to get radio packet rates: {e}")
+            return empty
 
     def get_packet_by_hash(self, packet_hash: str) -> Optional[dict]:
         try:
@@ -2281,7 +3458,7 @@ class SQLiteHandler:
                         transmitted, is_duplicate, drop_reason, src_hash, dst_hash, path_hash,
                         upstream_hash, upstream_hash_size,
                         header, transport_codes, payload, payload_length,
-                        tx_delay_ms, rx_radio_id, tx_radio_id,
+                        tx_delay_ms, rx_radio_id, tx_radio_id, tx_radio_ids,
                         packet_hash, original_path, forwarded_path, raw_packet,
                         lbt_attempts, lbt_backoff_delays_ms, lbt_channel_busy
                     FROM packets
@@ -2290,7 +3467,7 @@ class SQLiteHandler:
                     (packet_hash,),
                 ).fetchone()
 
-                return dict(packet) if packet else None
+                return self._decode_packet_row(dict(packet)) if packet else None
 
         except Exception as e:
             logger.error(f"Failed to get packet by hash: {e}")
@@ -2309,7 +3486,7 @@ class SQLiteHandler:
                         transmitted, is_duplicate, drop_reason, src_hash, dst_hash, path_hash,
                         upstream_hash, upstream_hash_size,
                         header, transport_codes, payload, payload_length,
-                        tx_delay_ms, rx_radio_id, tx_radio_id,
+                        tx_delay_ms, rx_radio_id, tx_radio_id, tx_radio_ids,
                         packet_hash, original_path, forwarded_path, raw_packet,
                         lbt_attempts, lbt_backoff_delays_ms, lbt_channel_busy
                     FROM packets
@@ -2318,7 +3495,7 @@ class SQLiteHandler:
                     (packet_id,),
                 ).fetchone()
 
-                return dict(packet) if packet else None
+                return self._decode_packet_row(dict(packet)) if packet else None
 
         except Exception as e:
             logger.error(f"Failed to get packet by id: {e}")
@@ -2332,8 +3509,15 @@ class SQLiteHandler:
         hours: int = 24,
         limit: int = 1000,
         bucket_seconds: Optional[int] = None,
+        radio_id: Optional[str] = None,
+        by_radio: bool = False,
     ) -> list:
-        """Observations of one peer, oldest first; ``bucket_seconds`` summarises them instead."""
+        """Observations of one peer, oldest first; ``bucket_seconds`` summarises them instead.
+
+        ``radio_id`` keeps only what that radio heard. Rows carry ``rx_radio_id``
+        when the reception has one. ``by_radio`` splits each bucket per receiving
+        radio, adding ``radio_id`` to every bucket.
+        """
         try:
             normalized_hash = str(peer_hash or "").strip().upper()
             if not normalized_hash:
@@ -2343,34 +3527,25 @@ class SQLiteHandler:
             hours = max(1, int(hours))
             limit = max(1, min(int(limit), 5000))
             cutoff = time.time() - (hours * 3600)
+            radio_id = str(radio_id) if radio_id else None
 
             with self._connect() as conn:
                 conn.row_factory = sqlite3.Row
                 if bucket_seconds is not None:
                     return self._bucket_neighbor_link_history(
-                        conn, normalized_hash, path_hash_size, cutoff, int(bucket_seconds), limit
+                        conn,
+                        normalized_hash,
+                        path_hash_size,
+                        cutoff,
+                        int(bucket_seconds),
+                        limit,
+                        radio_id=radio_id,
+                        by_radio=by_radio,
                     )
 
                 rows = conn.execute(
-                    """
-                    SELECT
-                        timestamp,
-                        rssi,
-                        snr,
-                        score,
-                        is_duplicate,
-                        packet_hash,
-                        type,
-                        route,
-                        original_path
-                    FROM packets INDEXED BY idx_packets_upstream_time
-                    WHERE upstream_hash = ?
-                      AND upstream_hash_size = ?
-                      AND timestamp >= ?
-                    ORDER BY timestamp DESC
-                    LIMIT ?
-                    """,
-                    (normalized_hash, path_hash_size, cutoff, limit),
+                    NEIGHBOR_HISTORY_ROWS_QUERY,
+                    (normalized_hash, path_hash_size, cutoff, radio_id, radio_id, limit),
                 ).fetchall()
 
                 history = []
@@ -2385,19 +3560,20 @@ class SQLiteHandler:
                         except Exception:
                             hop_count = None
 
-                    history.append(
-                        {
-                            "timestamp": row["timestamp"],
-                            "rssi": row["rssi"],
-                            "snr": row["snr"],
-                            "score": row["score"],
-                            "is_duplicate": bool(row["is_duplicate"]),
-                            "packet_hash": row["packet_hash"],
-                            "packet_type": row["type"],
-                            "route_type": row["route"],
-                            "path_hop_count": hop_count,
-                        }
-                    )
+                    entry = {
+                        "timestamp": row["timestamp"],
+                        "rssi": row["rssi"],
+                        "snr": row["snr"],
+                        "score": row["score"],
+                        "is_duplicate": bool(row["is_duplicate"]),
+                        "packet_hash": row["packet_hash"],
+                        "packet_type": row["type"],
+                        "route_type": row["route"],
+                        "path_hop_count": hop_count,
+                    }
+                    if row["rx_radio_id"] is not None:
+                        entry["rx_radio_id"] = row["rx_radio_id"]
+                    history.append(entry)
 
                 history.reverse()
                 return history
@@ -2413,34 +3589,34 @@ class SQLiteHandler:
         cutoff: float,
         bucket_seconds: int,
         limit: int,
+        *,
+        radio_id: Optional[str] = None,
+        by_radio: bool = False,
     ) -> list:
         bucket_seconds = max(1, bucket_seconds)
+        query = (
+            NEIGHBOR_HISTORY_BUCKETS_BY_RADIO_QUERY if by_radio else NEIGHBOR_HISTORY_BUCKETS_QUERY
+        )
         rows = conn.execute(
-            """
-            SELECT
-                CAST(timestamp / ? AS INTEGER) * ? AS bucket_ts,
-                COUNT(*) AS n,
-                SUM(is_duplicate) AS dup,
-                MAX(timestamp) AS last_ts,
-                AVG(score) AS score,
-                AVG(rssi) AS rssi,
-                AVG(snr) AS snr
-            FROM packets INDEXED BY idx_packets_upstream_time
-            WHERE upstream_hash = ?
-              AND upstream_hash_size = ?
-              AND timestamp >= ?
-            GROUP BY bucket_ts
-            ORDER BY bucket_ts DESC
-            LIMIT ?
-            """,
-            (bucket_seconds, bucket_seconds, peer_hash, path_hash_size, cutoff, limit),
+            query,
+            (
+                bucket_seconds,
+                bucket_seconds,
+                peer_hash,
+                path_hash_size,
+                cutoff,
+                radio_id or None,
+                radio_id or None,
+                limit,
+            ),
         ).fetchall()
 
         def mean(value):
             return None if value is None else round(value, 3)
 
-        return [
-            {
+        buckets = []
+        for row in reversed(rows):
+            bucket = {
                 "timestamp": int(row["bucket_ts"]),
                 "last_ts": row["last_ts"],
                 "n": int(row["n"]),
@@ -2449,8 +3625,10 @@ class SQLiteHandler:
                 "rssi": mean(row["rssi"]),
                 "snr": mean(row["snr"]),
             }
-            for row in reversed(rows)
-        ]
+            if by_radio:
+                bucket["radio_id"] = row["rx_radio_id"]
+            buckets.append(bucket)
+        return buckets
 
     def get_packet_type_stats(self, hours: int = 24) -> dict:
         try:
@@ -2550,47 +3728,93 @@ class SQLiteHandler:
             logger.error(f"Failed to get packet type stats from SQLite: {e}")
             return {"error": str(e), "data_source": "error"}
 
-    def get_route_stats(self, hours: int = 24) -> dict:
+    def get_route_stats(self, hours: int = 24, radio_profiles: Optional[list] = None) -> dict:
+        """Packet counts per route type over the last ``hours``.
 
+        With two or more radio profiles the answer also carries ``radios`` (the
+        route mix of each radio's receptions), ``originated`` (packets this node
+        sent itself, which no radio received) and ``unattributed_count``.
+        """
         try:
             cutoff = time.time() - (hours * 3600)
+            resolver = RadioResolver(radio_profiles)
 
             with self._connect() as conn:
                 conn.row_factory = sqlite3.Row
 
-                route_rows = conn.execute(
-                    """
-                    SELECT route, COUNT(*) as count
-                    FROM packets
-                    WHERE timestamp > ?
-                    GROUP BY route
-                """,
-                    (cutoff,),
-                ).fetchall()
+                if not resolver.multi:
+                    route_rows = conn.execute(
+                        """
+                        SELECT route, COUNT(*) as count
+                        FROM packets
+                        WHERE timestamp > ?
+                        GROUP BY route
+                    """,
+                        (cutoff,),
+                    ).fetchall()
+                    grouped = [
+                        (int(row["route"]), None, None, int(row["count"])) for row in route_rows
+                    ]
+                else:
+                    route_rows = conn.execute(
+                        """
+                        SELECT route, rx_radio_id, transmitted, COUNT(*) as count
+                        FROM packets INDEXED BY idx_packets_timestamp
+                        WHERE timestamp > ?
+                        GROUP BY route, rx_radio_id, transmitted
+                    """,
+                        (cutoff,),
+                    ).fetchall()
+                    grouped = [
+                        (
+                            int(row["route"]),
+                            row["rx_radio_id"],
+                            row["transmitted"],
+                            int(row["count"]),
+                        )
+                        for row in route_rows
+                    ]
 
-                route_counts = {}
-                route_names = {0: "Transport Flood", 1: "Flood", 2: "Direct", 3: "Transport Direct"}
-                other_count = 0
+            counts: dict = {}
+            per_radio: dict = {radio_id: {} for radio_id in resolver.order}
+            originated: dict = {}
+            unattributed = 0
+            for route_type, rx_radio_id, transmitted, count in grouped:
+                counts[route_type] = counts.get(route_type, 0) + count
+                if not resolver.multi:
+                    continue
+                if transmitted and rx_radio_id is None:
+                    originated[route_type] = originated.get(route_type, 0) + count
+                    continue
+                radio_id = resolver.resolve(rx_radio_id)
+                if radio_id is None:
+                    unattributed += count
+                    continue
+                per_radio[radio_id][route_type] = per_radio[radio_id].get(route_type, 0) + count
 
-                for row in route_rows:
-                    route_type = int(row["route"])
-                    count = int(row["count"])
-                    if route_type <= 3:
-                        route_name = route_names.get(route_type, f"Route {route_type}")
-                        route_counts[route_name] = count
-                    else:
-                        other_count += count
-
-                if other_count > 0:
-                    route_counts["Other Routes (>3)"] = other_count
-
-                return {
-                    "hours": hours,
-                    "route_totals": route_counts,
-                    "total_packets": sum(route_counts.values()),
-                    "period": f"{hours} hours",
-                    "data_source": "sqlite",
+            route_counts = route_totals(counts)
+            result = {
+                "hours": hours,
+                "route_totals": route_counts,
+                "total_packets": sum(route_counts.values()),
+                "period": f"{hours} hours",
+                "data_source": "sqlite",
+            }
+            if resolver.multi:
+                result["radios"] = [
+                    {
+                        "radio_id": radio_id,
+                        "route_totals": route_totals(per_radio[radio_id]),
+                        "total_packets": sum(per_radio[radio_id].values()),
+                    }
+                    for radio_id in resolver.order
+                ]
+                result["originated"] = {
+                    "route_totals": route_totals(originated),
+                    "total_packets": sum(originated.values()),
                 }
+                result["unattributed_count"] = unattributed
+            return result
 
         except Exception as e:
             logger.error(f"Failed to get route stats from SQLite: {e}")
@@ -2647,7 +3871,21 @@ class SQLiteHandler:
             logger.error(f"Failed to get neighbors: {e}")
             return {}
 
-    def get_noise_floor_history(self, hours: int = 24, limit: int = None, offset: int = 0) -> list:
+    def get_noise_floor_history(
+        self,
+        hours: int = 24,
+        limit: int = None,
+        offset: int = 0,
+        radio_id: Optional[str] = None,
+        radio_profiles: Optional[list] = None,
+    ) -> list:
+        """Return noise floor samples within the window, oldest first.
+
+        ``radio_id`` pages one radio's samples on their own, which is what keeps
+        offset paging stable: interleaved radios would shift a page's contents
+        every time the other radio sampled. Rows carry ``radio_id`` only on a
+        node with two or more radios.
+        """
         try:
             cutoff = time.time() - (hours * 3600)
 
@@ -2656,26 +3894,31 @@ class SQLiteHandler:
             else:
                 limit = max(1, min(1_000_000, int(limit)))
             offset = max(0, int(offset))
+            resolver = RadioResolver(radio_profiles)
 
             with self._connect() as conn:
                 conn.row_factory = sqlite3.Row
 
-                query = """
-                    SELECT timestamp, noise_floor_dbm
-                    FROM noise_floor
-                    WHERE timestamp > ?
-                    ORDER BY timestamp DESC
-                    LIMIT ?
-                    OFFSET ?
-                """
-
-                measurements = conn.execute(query, (cutoff, int(limit), offset)).fetchall()
+                if radio_id:
+                    measurements = conn.execute(
+                        NOISE_FLOOR_HISTORY_BY_RADIO_QUERY,
+                        (str(radio_id), cutoff, int(limit), offset),
+                    ).fetchall()
+                else:
+                    measurements = conn.execute(
+                        NOISE_FLOOR_HISTORY_QUERY, (cutoff, int(limit), offset)
+                    ).fetchall()
 
                 # Reverse to get chronological order (oldest to newest)
-                result = [
-                    {"timestamp": row["timestamp"], "noise_floor_dbm": row["noise_floor_dbm"]}
-                    for row in reversed(measurements)
-                ]
+                result = []
+                for row in reversed(measurements):
+                    entry = {
+                        "timestamp": row["timestamp"],
+                        "noise_floor_dbm": row["noise_floor_dbm"],
+                    }
+                    if resolver.multi:
+                        entry["radio_id"] = resolver.resolve(row["radio_id"])
+                    result.append(entry)
 
                 return result
 
@@ -2683,25 +3926,25 @@ class SQLiteHandler:
             logger.error(f"Failed to get noise floor history: {e}")
             return []
 
-    def get_noise_floor_stats(self, hours: int = 24) -> dict:
+    def get_noise_floor_stats(self, hours: int = 24, radio_id: Optional[str] = None) -> dict:
+        """Summarise the noise floor over the window, optionally for one radio.
+
+        Without ``radio_id`` on a bridge this averages two receivers on two
+        bands, which is a number about nothing in particular; the RF Health page
+        always names a radio there.
+        """
         try:
             cutoff = time.time() - (hours * 3600)
 
             with self._connect() as conn:
                 conn.row_factory = sqlite3.Row
 
-                stats = conn.execute(
-                    """
-                    SELECT
-                        COUNT(*) as measurement_count,
-                        AVG(noise_floor_dbm) as avg_noise_floor,
-                        MIN(noise_floor_dbm) as min_noise_floor,
-                        MAX(noise_floor_dbm) as max_noise_floor
-                    FROM noise_floor
-                    WHERE timestamp > ?
-                """,
-                    (cutoff,),
-                ).fetchone()
+                if radio_id:
+                    stats = conn.execute(
+                        NOISE_FLOOR_STATS_BY_RADIO_QUERY, (str(radio_id), cutoff)
+                    ).fetchone()
+                else:
+                    stats = conn.execute(NOISE_FLOOR_STATS_QUERY, (cutoff,)).fetchone()
 
                 return {
                     "measurement_count": stats["measurement_count"],
@@ -2722,6 +3965,7 @@ class SQLiteHandler:
 
             tables_with_timestamp = [
                 "packets",
+                "packet_egress",
                 "adverts",
                 "noise_floor",
                 "crc_errors",
@@ -2730,6 +3974,9 @@ class SQLiteHandler:
             ]
             stats_queries = {
                 "packets": "SELECT COUNT(*), MIN(timestamp), MAX(timestamp) FROM packets",
+                "packet_egress": (
+                    "SELECT COUNT(*), MIN(timestamp), MAX(timestamp) FROM packet_egress"
+                ),
                 "adverts": "SELECT COUNT(*), MIN(timestamp), MAX(timestamp) FROM adverts",
                 "noise_floor": "SELECT COUNT(*), MIN(timestamp), MAX(timestamp) FROM noise_floor",
                 "crc_errors": "SELECT COUNT(*), MIN(timestamp), MAX(timestamp) FROM crc_errors",
@@ -2768,6 +4015,16 @@ class SQLiteHandler:
                 for table in tables_with_timestamp:
                     if table not in existing:
                         continue
+                    # packet_egress exists on every node but is written only on one
+                    # with two or more radios. Probing first keeps a single-radio
+                    # answer exactly what it was, and keeps the counting scan --
+                    # this table grows faster than packets on a bridge -- off a
+                    # node that has nothing in it.
+                    if (
+                        table == "packet_egress"
+                        and not conn.execute("SELECT 1 FROM packet_egress LIMIT 1").fetchone()
+                    ):
+                        continue
                     row = conn.execute(stats_queries[table]).fetchone()
                     count, oldest, newest = row[0], row[1], row[2]
                     table_info.append(
@@ -2803,6 +4060,7 @@ class SQLiteHandler:
         # Hardcoded allowlist — never allow arbitrary table names
         PURGEABLE = {
             "packets",
+            "packet_egress",
             "adverts",
             "noise_floor",
             "crc_errors",
@@ -2818,6 +4076,7 @@ class SQLiteHandler:
 
         purge_queries = {
             "packets": "DELETE FROM packets",
+            "packet_egress": "DELETE FROM packet_egress",
             "adverts": "DELETE FROM adverts",
             "noise_floor": "DELETE FROM noise_floor",
             "crc_errors": "DELETE FROM crc_errors",
@@ -2832,12 +4091,29 @@ class SQLiteHandler:
         try:
             with self._connect() as conn:
                 result = conn.execute(purge_queries[table_name])
+                if table_name == "packets":
+                    # An egress row is meaningless without the packet it sent.
+                    conn.execute("DELETE FROM packet_egress")
                 if table_name == "adverts":
                     # Purging the neighbour table has to take the scopes with it,
                     # or the UI shows scope counts for repeaters it no longer lists
                     # and presents them as current.
                     conn.execute("DELETE FROM neighbor_scopes")
-                conn.commit()
+                if table_name == "companion_messages":
+                    # The history holds the companion's private messages too.
+                    conn.execute("DELETE FROM companion_message_history")
+                    # Inside the transaction, so a row a companion queued before this
+                    # purge is refused when it is written (companion_record_history).
+                    self.history_generation += 1
+                try:
+                    conn.commit()
+                except Exception:
+                    if table_name == "companion_messages":
+                        # Nothing was purged, so the rows queued before it are still
+                        # wanted. Restored before the rollback releases the write lock,
+                        # so no writer checks against the bumped value.
+                        self.history_generation -= 1
+                    raise
                 logger.info(f"Purged {result.rowcount} rows from {table_name}")
                 return result.rowcount
         except Exception as e:
@@ -2858,10 +4134,8 @@ class SQLiteHandler:
         """Prune retention-bounded tables.
 
         ``companion_events_days`` is forwarded from engine.py
-        (``storage.retention.companion_events_days``, default 31). Accepted here
-        so the periodic cleanup call cannot TypeError and silently skip all
-        SQLite pruning. Companion journal/history pruning is layered on by the
-        companion-api storage work once those tables exist.
+        (``storage.retention.companion_events_days``, default 31) and expires
+        companion_message_history by the time the repeater recorded each message.
         """
         try:
             cutoff = time.time() - (days * 24 * 3600)
@@ -2887,7 +4161,20 @@ class SQLiteHandler:
                 result = conn.execute("DELETE FROM crc_errors WHERE timestamp < ?", (cutoff,))
                 crc_deleted = result.rowcount
 
+                # Egress rows describe packets, so they age out on the same cutoff.
+                # Without this they would outlive every packet they refer to.
+                conn.execute("DELETE FROM packet_egress WHERE timestamp < ?", (cutoff,))
+
                 conn.commit()
+
+                # After the commit, so a database that lacks the table cannot cost
+                # the packet pruning above.
+                if companion_events_days is not None:
+                    conn.execute(
+                        "DELETE FROM companion_message_history WHERE created_at < ?",
+                        (time.time() - companion_events_days * 24 * 3600,),
+                    )
+                    conn.commit()
 
                 if (
                     packets_deleted > 0
@@ -2901,53 +4188,6 @@ class SQLiteHandler:
 
         except Exception as e:
             logger.error(f"Failed to cleanup old data: {e}")
-
-    def get_cumulative_counts(self) -> dict:
-        now = time.time()
-        cached = self._cumulative_counts_cache.get("value")
-        cached_ts = float(self._cumulative_counts_cache.get("timestamp", 0.0))
-        if cached is not None and (now - cached_ts) < self._cumulative_counts_ttl_sec:
-            return cached
-        try:
-            with self._connect() as conn:
-                conn.row_factory = sqlite3.Row
-
-                type_rows = conn.execute(
-                    "SELECT type, COUNT(*) as count FROM packets GROUP BY type"
-                ).fetchall()
-
-                type_counts = {f"type_{i}": 0 for i in range(16)}
-                type_counts["type_other"] = 0
-                for row in type_rows:
-                    pkt_type = int(row["type"])
-                    count = int(row["count"])
-                    if pkt_type <= 15:
-                        type_counts[f"type_{pkt_type}"] = count
-                    else:
-                        type_counts["type_other"] += count
-
-                totals = conn.execute(
-                    """
-                    SELECT
-                        COUNT(*) AS rx_total,
-                        SUM(CASE WHEN transmitted = 1 THEN 1 ELSE 0 END) AS tx_total,
-                        SUM(CASE WHEN transmitted = 0 THEN 1 ELSE 0 END) AS drop_total
-                    FROM packets
-                """
-                ).fetchone()
-
-                result = {
-                    "rx_total": int(totals["rx_total"] or 0),
-                    "tx_total": int(totals["tx_total"] or 0),
-                    "drop_total": int(totals["drop_total"] or 0),
-                    "type_counts": type_counts,
-                }
-                self._cumulative_counts_cache = {"timestamp": now, "value": result}
-                return result
-
-        except Exception as e:
-            logger.error(f"Failed to get cumulative counts: {e}")
-            return {"rx_total": 0, "tx_total": 0, "drop_total": 0, "type_counts": {}}
 
     def get_adverts_by_contact_type(
         self,
@@ -3383,26 +4623,43 @@ class SQLiteHandler:
             logger.error(f"Failed to delete advert: {e}")
             return False
 
-    def delete_neighbors_by_pubkey_prefix(self, pubkey_prefix: Optional[str]) -> int:
-        """Delete neighbor adverts by pubkey prefix (or all when prefix is None)."""
+    def delete_neighbors(self, pubkey_prefix: Optional[str] = None) -> int:
+        """Delete the zero-hop repeaters `get_neighbors` lists as neighbours,
+        those whose pubkey starts with ``pubkey_prefix`` or all of them, with
+        their cached scopes.
+
+        Every other advert stays. One transaction resolved in SQL: all or none,
+        and no read of the whole table first.
+        """
+        # Fixed statements, the prefix bound as a parameter.
+        if pubkey_prefix is None:
+            scope_sql = (
+                "DELETE FROM neighbor_scopes WHERE pubkey IN "
+                "(SELECT lower(pubkey) FROM adverts WHERE is_repeater = 1 AND zero_hop = 1)"
+            )
+            advert_sql = "DELETE FROM adverts WHERE is_repeater = 1 AND zero_hop = 1"
+            params: tuple = ()
+        else:
+            # Compared, not LIKE-matched: a stray % or _ must not widen it.
+            scope_sql = (
+                "DELETE FROM neighbor_scopes WHERE pubkey IN "
+                "(SELECT lower(pubkey) FROM adverts WHERE is_repeater = 1 AND zero_hop = 1 "
+                "AND substr(lower(pubkey), 1, ?) = ?)"
+            )
+            advert_sql = (
+                "DELETE FROM adverts WHERE is_repeater = 1 AND zero_hop = 1 "
+                "AND substr(lower(pubkey), 1, ?) = ?"
+            )
+            prefix = pubkey_prefix.lower()
+            params = (len(prefix), prefix)
         try:
             with self._connect() as conn:
-                if pubkey_prefix is None:
-                    cursor = conn.execute("DELETE FROM adverts")
-                    conn.execute("DELETE FROM neighbor_scopes")
-                else:
-                    cursor = conn.execute(
-                        "DELETE FROM adverts WHERE lower(pubkey) LIKE ?",
-                        (f"{pubkey_prefix.lower()}%",),
-                    )
-                    conn.execute(
-                        "DELETE FROM neighbor_scopes WHERE pubkey LIKE ?",
-                        (f"{pubkey_prefix.lower()}%",),
-                    )
+                conn.execute(scope_sql, params)
+                deleted = conn.execute(advert_sql, params).rowcount
                 self._neighbors_cache = {"timestamp": 0.0, "value": None}
-                return int(cursor.rowcount)
+                return deleted
         except Exception as e:
-            logger.error(f"Failed to delete neighbors by prefix: {e}")
+            logger.error(f"Failed to delete neighbors: {e}")
             raise
 
     # ------------------------------------------------------------------
@@ -3757,6 +5014,247 @@ class SQLiteHandler:
             logger.error(f"Failed to cleanup old messages: {e}")
             return 0
 
+    def lookup_node_names(self, pubkeys: List[str]) -> Dict[str, Dict[str, Optional[str]]]:
+        """Names for full public keys, from adverts heard or companions' contacts.
+
+        Returns ``{pubkey_hex: {"name": ..., "contact_type": ...}}`` for the
+        keys found. An advert the repeater heard wins; a companion's contact
+        (the name another node gave it) is the fallback, for a node never
+        heard directly. Never raises: names are decoration.
+        """
+        keys = sorted({str(k).lower() for k in pubkeys if k})
+        if not keys:
+            return {}
+        found: Dict[str, Dict[str, Optional[str]]] = {}
+        try:
+            with self._connect() as conn:
+                query = (
+                    "SELECT pubkey, node_name, contact_type FROM adverts "
+                    "WHERE node_name IS NOT NULL AND node_name != ''"
+                )
+                query += f" AND pubkey IN ({','.join('?' * len(keys))})"
+                for pubkey, name, contact_type in conn.execute(query, keys):
+                    found[pubkey.lower()] = {"name": name, "contact_type": contact_type}
+                missing = [k for k in keys if k not in found]
+                if missing:
+                    query = (
+                        "SELECT lower(hex(pubkey)), name FROM companion_contacts WHERE name != ''"
+                    )
+                    query += f" AND lower(hex(pubkey)) IN ({','.join('?' * len(missing))})"
+                    query += " ORDER BY lastmod DESC"
+                    for pubkey, name in conn.execute(query, missing):
+                        found.setdefault(pubkey, {"name": name, "contact_type": None})
+        except Exception as e:
+            logger.debug(f"Could not look up node names: {e}")
+        return found
+
+    # ACL persistence methods
+    #
+    # Unlike the other helpers here, these raise on a database error: a caller
+    # that reports "OK" for a grant that was never stored, or treats a failed
+    # read as "no entries", would misstate who can log in.
+    def load_acl_entries(
+        self,
+        identity_pubkey: str,
+        identity_label: Optional[str] = None,
+        adopt_label: Optional[str] = None,
+    ) -> List[Dict]:
+        """Return the stored ACL entries for one local identity.
+
+        With ``identity_label``, only rows under that label are returned: rows
+        at this key under another label belong to another identity (left by
+        a cleanup that failed) and must not grant it access. They are
+        reported in the log and left alone.
+
+        With ``adopt_label``, rows stored under that label for a different
+        public key are taken over when this key has none: the identity was
+        given a new key and its admins keep access, as with firmware's ACL
+        after a new private key. Only an identity that is unique by label
+        should adopt; the repeater does, room servers have their rows moved
+        explicitly (``acl.move_identity_acl``) when their key changes.
+        """
+        identity_pubkey = identity_pubkey.lower()
+        label = identity_label or adopt_label
+
+        def select(conn):
+            query = (
+                "SELECT client_pubkey, permissions, last_login FROM acl_entries "
+                "WHERE identity_pubkey = ?"
+            )
+            args = [identity_pubkey]
+            if label:
+                query += " AND identity_label = ?"
+                args.append(label)
+            return conn.execute(query, args).fetchall()
+
+        with self._connect() as conn:
+            conn.row_factory = sqlite3.Row
+            if label:
+                foreign = conn.execute(
+                    "SELECT identity_label, COUNT(*) AS n FROM acl_entries "
+                    "WHERE identity_pubkey = ? AND identity_label != ? GROUP BY identity_label",
+                    (identity_pubkey, label),
+                ).fetchall()
+                for row in foreign:
+                    logger.warning(
+                        f"ACL for '{label}': ignoring {row['n']} stored entr"
+                        f"{'y' if row['n'] == 1 else 'ies'} at this key that belong to "
+                        f"'{row['identity_label']}'"
+                    )
+            rows = select(conn)
+            if rows or not adopt_label:
+                return [dict(row) for row in rows]
+
+            # This key owns no rows under this label, so moving the label's
+            # rows onto it cannot hit the primary key.
+            moved = conn.execute(
+                "UPDATE acl_entries SET identity_pubkey = ? WHERE identity_label = ? "
+                "AND client_pubkey NOT IN (SELECT client_pubkey FROM acl_entries "
+                "WHERE identity_pubkey = ?)",
+                (identity_pubkey, adopt_label, identity_pubkey),
+            ).rowcount
+            if moved:
+                logger.info(
+                    f"ACL for '{adopt_label}': adopted {moved} entr{'y' if moved == 1 else 'ies'} "
+                    f"stored under a previous key"
+                )
+            return [dict(row) for row in select(conn)]
+
+    def upsert_acl_entry(
+        self,
+        identity_pubkey: str,
+        identity_label: str,
+        client_pubkey: str,
+        permissions: int,
+        last_login: Optional[float] = None,
+    ) -> None:
+        """Store an entry. ``last_login`` None keeps the stored time.
+
+        A row under another label is another identity's leftover, taken over
+        here: its login time is not this entry's, so it is replaced, not kept.
+        """
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO acl_entries (identity_pubkey, identity_label, client_pubkey,
+                                         permissions, updated_at, last_login)
+                VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(identity_pubkey, client_pubkey) DO UPDATE SET
+                    last_login = CASE
+                        WHEN acl_entries.identity_label = excluded.identity_label
+                        THEN COALESCE(excluded.last_login, acl_entries.last_login)
+                        ELSE excluded.last_login
+                    END,
+                    identity_label = excluded.identity_label,
+                    permissions = excluded.permissions,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    identity_pubkey.lower(),
+                    identity_label,
+                    client_pubkey.lower(),
+                    int(permissions),
+                    time.time(),
+                    None if last_login is None else float(last_login),
+                ),
+            )
+
+    def touch_acl_login(self, identity_pubkey: str, client_pubkey: str, last_login: float) -> None:
+        """Record a stored entry's last successful login. A missing entry is left missing."""
+        with self._connect() as conn:
+            conn.execute(
+                "UPDATE acl_entries SET last_login = ? WHERE identity_pubkey = ? AND client_pubkey = ?",
+                (float(last_login), identity_pubkey.lower(), client_pubkey.lower()),
+            )
+
+    def delete_acl_entry(self, identity_pubkey: str, client_pubkey: str) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                "DELETE FROM acl_entries WHERE identity_pubkey = ? AND client_pubkey = ?",
+                (identity_pubkey.lower(), client_pubkey.lower()),
+            )
+
+    def copy_acl_identity(
+        self,
+        old_identity_pubkey: str,
+        new_identity_pubkey: str,
+        old_label: str,
+        new_label: str,
+    ) -> int:
+        """Copy an identity's entries to a new public key and label, in one transaction.
+
+        Only rows under ``old_label`` are copied: others at the old key belong
+        to another identity. The first half of a key change: the old rows stay
+        until the new key is committed, so a failure at any step leaves the
+        committed key with its entries. Raises ValueError when the new key
+        already has entries of another identity: merging would hand its grants
+        over. Entries there under ``new_label`` are a copy left by an earlier
+        attempt whose cleanup failed; they are replaced, so the change can be
+        retried.
+        """
+        old_key = old_identity_pubkey.lower()
+        new_key = new_identity_pubkey.lower()
+        with self._connect() as conn:
+            foreign = conn.execute(
+                "SELECT 1 FROM acl_entries WHERE identity_pubkey = ? AND identity_label != ? "
+                "LIMIT 1",
+                (new_key, new_label),
+            ).fetchone()
+            if foreign:
+                raise ValueError(f"key {new_key[:8]}... already has another identity's ACL entries")
+            conn.execute("DELETE FROM acl_entries WHERE identity_pubkey = ?", (new_key,))
+            return conn.execute(
+                """
+                INSERT INTO acl_entries (identity_pubkey, identity_label, client_pubkey,
+                                         permissions, updated_at, last_login)
+                SELECT ?, ?, client_pubkey, permissions, ?, last_login
+                FROM acl_entries WHERE identity_pubkey = ? AND identity_label = ?
+                """,
+                (new_key, new_label, time.time(), old_key, old_label),
+            ).rowcount
+
+    def relabel_acl_identity(self, identity_pubkey: str, old_label: str, new_label: str) -> None:
+        """Record a renamed identity's new label on its own entries."""
+        with self._connect() as conn:
+            conn.execute(
+                "UPDATE acl_entries SET identity_label = ? "
+                "WHERE identity_pubkey = ? AND identity_label = ?",
+                (new_label, identity_pubkey.lower(), old_label),
+            )
+
+    def delete_acl_label(self, identity_label: str, except_key: Optional[str] = None) -> int:
+        """Drop every entry stored under ``identity_label``, at any key but ``except_key``.
+
+        A room's entries are those under its label at its current key; any
+        others under its label are left by a cleanup that failed, and a room
+        later given that name and key would load them. Used on delete (no
+        exception) and to sweep those leftovers (except the current key).
+        """
+        with self._connect() as conn:
+            if except_key:
+                return conn.execute(
+                    "DELETE FROM acl_entries WHERE identity_label = ? AND identity_pubkey != ?",
+                    (identity_label, except_key.lower()),
+                ).rowcount
+            return conn.execute(
+                "DELETE FROM acl_entries WHERE identity_label = ?", (identity_label,)
+            ).rowcount
+
+    def delete_acl_identity(
+        self, identity_pubkey: str, identity_label: Optional[str] = None
+    ) -> int:
+        """Drop an identity's ACL entries: only those under ``identity_label``, if given."""
+        with self._connect() as conn:
+            if identity_label:
+                return conn.execute(
+                    "DELETE FROM acl_entries WHERE identity_pubkey = ? AND identity_label = ?",
+                    (identity_pubkey.lower(), identity_label),
+                ).rowcount
+            return conn.execute(
+                "DELETE FROM acl_entries WHERE identity_pubkey = ?",
+                (identity_pubkey.lower(),),
+            ).rowcount
+
     # Companion persistence methods
     def companion_count_contacts(self, companion_hash: str) -> int:
         """Return the number of persisted contacts for a companion."""
@@ -3884,6 +5382,20 @@ class SQLiteHandler:
                 return True
         except Exception as e:
             logger.error(f"Failed to upsert companion contact: {e}")
+            return False
+
+    def companion_delete_contact(self, companion_hash: str, pubkey: bytes) -> bool:
+        """Delete a single contact for a companion from storage."""
+        try:
+            with self._connect() as conn:
+                conn.execute(
+                    "DELETE FROM companion_contacts WHERE companion_hash = ? AND pubkey = ?",
+                    (companion_hash, pubkey),
+                )
+                conn.commit()
+                return True
+        except Exception as e:
+            logger.error(f"Failed to delete companion contact: {e}")
             return False
 
     # ``adverts.contact_type`` stores the *display* name written via
@@ -4297,4 +5809,81 @@ class SQLiteHandler:
                 return {k: v for k, v in msg.items() if k != "id"}
         except Exception as e:
             logger.error(f"Failed to pop companion message: {e}")
+            return None
+
+    def companion_record_history(
+        self, public_key: bytes, msg: Dict, generation: Optional[int] = None
+    ) -> None:
+        """Append a message to the companion's history, which syncing never removes.
+
+        ``generation`` is ``history_generation`` as it was when the row was queued:
+        a row queued before a purge that has committed since is not written. A
+        reading the row lacks (``snr``, ``rssi``) is NULL, not 0.
+        """
+        try:
+            with self._connect() as conn:
+                conn.execute(
+                    """
+                    INSERT INTO companion_message_history
+                    (companion_public_key, sender_key, recipient_key, txt_type, timestamp,
+                     text, is_channel, channel_idx, path_len, sender_prefix, snr, rssi,
+                     channel_data_type, channel_data_payload, packet_hash, expected_ack,
+                     created_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        public_key,
+                        msg.get("sender_key", b""),
+                        msg.get("recipient_key", b""),
+                        msg.get("txt_type", 0),
+                        msg.get("timestamp", 0),
+                        msg.get("text", ""),
+                        int(msg.get("is_channel", False)),
+                        msg.get("channel_idx", 0),
+                        msg.get("path_len", 0),
+                        msg.get("sender_prefix", b"").hex(),
+                        msg.get("snr"),
+                        msg.get("rssi"),
+                        int(msg.get("channel_data_type") or 0),
+                        bytes(msg.get("channel_data_payload") or b""),
+                        msg.get("packet_hash") or None,
+                        msg.get("expected_ack"),
+                        time.time(),
+                    ),
+                )
+                # The INSERT holds the write lock, and a purge bumps the generation
+                # inside its own transaction, so a purge that committed after this
+                # row was queued has already bumped it.
+                if generation is not None and generation != self.history_generation:
+                    conn.rollback()
+                    return
+                conn.commit()
+        except Exception as e:
+            logger.error(f"Failed to record companion message history: {e}")
+
+    def companion_load_history(
+        self, public_key: bytes, since_id: int, limit: int
+    ) -> Optional[List[Dict]]:
+        """Load history after ``since_id``, oldest first (``id`` ascending).
+
+        Returns [] when there is none, or None when the read failed — callers
+        must not treat a failed read as "no messages".
+        """
+        try:
+            with self._connect() as conn:
+                conn.row_factory = sqlite3.Row
+                cursor = conn.execute(
+                    """
+                    SELECT id, sender_key, recipient_key, txt_type, timestamp, text, is_channel,
+                           channel_idx, path_len, sender_prefix, snr, rssi, channel_data_type,
+                           channel_data_payload, packet_hash, expected_ack, created_at
+                    FROM companion_message_history
+                    WHERE companion_public_key = ? AND id > ?
+                    ORDER BY id ASC LIMIT ?
+                    """,
+                    (public_key, since_id, limit),
+                )
+                return [dict(row) for row in cursor.fetchall()]
+        except Exception as e:
+            logger.error(f"Failed to load companion message history: {e}")
             return None

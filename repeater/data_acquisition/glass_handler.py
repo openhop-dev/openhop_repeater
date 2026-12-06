@@ -5,7 +5,6 @@ import logging
 import os
 import re
 import ssl
-import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -281,8 +280,8 @@ class GlassHandler:
         uptime_seconds = int(stats.get("uptime_seconds", 0))
         if uptime_seconds <= 0:
             repeater_handler = getattr(self.daemon_instance, "repeater_handler", None)
-            if repeater_handler and getattr(repeater_handler, "start_time", None):
-                uptime_seconds = max(0, int(time.time() - repeater_handler.start_time))
+            if repeater_handler is not None:
+                uptime_seconds = max(0, int(getattr(repeater_handler, "uptime_seconds", 0)))
 
         tx_total = int(stats.get("sent_flood_count", 0)) + int(stats.get("sent_direct_count", 0))
         if tx_total <= 0:
@@ -1133,7 +1132,22 @@ class GlassHandler:
 
         try:
             message = json.dumps(envelope, separators=(",", ":"), sort_keys=True, default=str)
-            self._mqtt_client.publish(topic, message, qos=0, retain=False)
+            result = self._mqtt_client.publish(topic, message, qos=0, retain=False)
+            if getattr(result, "rc", None) == 0:
+                from .network_usage import broker_identity
+
+                handler = getattr(self.daemon_instance, "repeater_handler", None)
+                storage = getattr(handler, "storage", None)
+                usage = getattr(storage, "network_usage", None)
+                if usage is not None:
+                    source = broker_identity(
+                        {
+                            "host": self.mqtt_broker_host,
+                            "port": self.mqtt_broker_port,
+                            "name": "Glass telemetry",
+                        }
+                    )
+                    usage.record_mqtt(source, "Glass telemetry", message)
         except Exception as exc:
             logger.debug("Failed publishing Glass telemetry MQTT message: %s", exc)
 

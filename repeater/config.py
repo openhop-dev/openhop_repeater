@@ -1,13 +1,20 @@
 import base64
+import copy
+import inspect
 import logging
 import os
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Dict, Optional, overload
 
 import yaml
 
 from repeater.exceptions import ConfigurationError
-from repeater.modem_config import normalize_modem_config
+from repeater.modem_config import (
+    LEGACY_MODEM_RADIO_TYPES,
+    normalize_modem_config,
+    redact_modem_tokens_in_place,
+)
 from repeater.policy_engine import default_policy_engine_config
 
 logger = logging.getLogger("Config")
@@ -138,6 +145,52 @@ class BaselineCrcCounterRadio:
             return 0
 
 
+def disconnected_modems(config: dict, radio) -> list[str]:
+    """Return configured USB/TCP modem labels whose live transport is down.
+
+    Core's TCP modem can begin in deferred-connect mode (begin() returns True),
+    so initialization status alone cannot report connectivity. Do not probe the
+    modem here: stats and WebSocket beats must stay cheap and non-invasive.
+    """
+    root = getattr(radio, "_radio", radio)
+    fabric = getattr(root, "fabric", None)
+    radios = getattr(fabric, "radios", None)
+    entries = config.get("radios")
+    if isinstance(entries, list) and entries:
+        configured = [
+            (str(e.get("id") or e.get("radio_id") or ""), e) for e in entries if isinstance(e, dict)
+        ]
+        physicals = radios if isinstance(radios, dict) else {}
+    else:
+        configured = [("", config)]
+        physicals = {
+            "": next(iter(radios.values())) if isinstance(radios, dict) and radios else root
+        }
+
+    down = []
+    for radio_id, entry in configured:
+        kind = entry.get("radio_type", config.get("radio_type"))
+        if kind == "pymc_tcp":
+            kind = "modem_tcp"
+        elif kind == "pymc_usb":
+            kind = "modem_usb"
+        if kind not in ("modem_tcp", "modem_usb"):
+            continue
+        device = physicals.get(radio_id, root if isinstance(root, NullRadio) else None)
+        device = getattr(device, "_radio", device)
+        if isinstance(device, NullRadio):
+            connected = False
+        elif kind == "modem_tcp":
+            sock = getattr(device, "_sock", ...)
+            connected = sock is not None if sock is not ... else None
+        else:
+            event = getattr(device, "_connected_event", None)
+            connected = event.is_set() if event is not None else None
+        if connected is False:
+            down.append(f"{radio_id}: {kind}" if radio_id else kind)
+    return down
+
+
 def resolve_storage_dir(
     config: Dict[str, Any],
     *,
@@ -160,6 +213,11 @@ def resolve_storage_dir(
     return storage_dir
 
 
+def format_radio_config_str(frequency_hz, bandwidth_hz, spreading_factor, coding_rate) -> str:
+    """Air settings as the MC2MQTT status ``radio`` string: MHz,kHz,SF,CR."""
+    return f"{frequency_hz / 1_000_000},{bandwidth_hz / 1_000},{spreading_factor},{coding_rate}"
+
+
 def get_node_info(config: Dict[str, Any]) -> Dict[str, Any]:
     """
     Extract node name, radio configuration, and MQTT settings from config.
@@ -172,14 +230,12 @@ def get_node_info(config: Dict[str, Any]) -> Dict[str, Any]:
     """
     node_name = config.get("repeater", {}).get("node_name", "PyMC-Repeater")
     radio_config = config.get("radio", {})
-    radio_freq = radio_config.get("frequency", 0.0)
-    radio_bw = radio_config.get("bandwidth", 0.0)
-    radio_sf = radio_config.get("spreading_factor", 7)
-    radio_cr = radio_config.get("coding_rate", 5)
-    # Format frequency in MHz and bandwidth in kHz
-    radio_freq_mhz = radio_freq / 1_000_000
-    radio_bw_khz = radio_bw / 1_000
-    radio_config_str = f"{radio_freq_mhz},{radio_bw_khz},{radio_sf},{radio_cr}"
+    radio_config_str = format_radio_config_str(
+        radio_config.get("frequency", 0.0),
+        radio_config.get("bandwidth", 0.0),
+        radio_config.get("spreading_factor", 7),
+        radio_config.get("coding_rate", 5),
+    )
 
     # Handle getting the config from mqtt brokers, falling back to letsmesh if it doesn't exist
     mqtt_config = config.get("mqtt_brokers", config.get("letsmesh", {}))
@@ -297,7 +353,7 @@ def load_config(config_path: Optional[str] = None) -> Dict[str, Any]:
             "Adding secure placeholders — complete setup wizard before login."
         )
         config["repeater"]["security"] = {
-            "max_clients": 1,
+            "max_clients": 32,  # firmware MAX_CLIENTS
             "admin_password": None,
             "guest_password": None,
             "allow_read_only": False,
@@ -449,6 +505,156 @@ def _load_or_create_identity_key(path: Optional[str] = None) -> bytes:
         logger.warning(f"Failed to save identity key: {e}")
 
     return key
+
+
+# Widest interval the host will hand a radio. KISS firmware accepts 0-1020 and
+# rounds down to a multiple of 4; an OpenHop modem accepts 0-3600 in 1-second
+# steps. The radio, not this loader, enforces its own range.
+AGC_RESET_INTERVAL_MAX_SEC = 3600
+
+
+def agc_reset_interval_limits(radio) -> Optional[dict]:
+    """Probe the radio's AGC range and step without changing its settings."""
+    try:
+        normalise = getattr(radio, "effective_agc_reset_interval", None)
+        if not callable(normalise):
+            return None
+
+        # Find the ceiling within the host range without depending on the radio type.
+        low, high = 0, AGC_RESET_INTERVAL_MAX_SEC
+        while low < high:
+            mid = (low + high + 1) // 2
+            if normalise(mid) is None:
+                high = mid - 1
+            else:
+                low = mid
+        step = next((s for s in range(1, low + 1) if normalise(s) == s), 1)
+    except Exception:
+        return None
+    return {"min": 0, "max": low, "step": step}
+
+
+def agc_reset_interval_error(radio, seconds: int) -> Optional[str]:
+    """Report the radio's range using its side-effect-free interval check."""
+    normalise = getattr(radio, "effective_agc_reset_interval", None)
+    if not callable(normalise) or normalise(seconds) is not None:
+        return None
+
+    limits = agc_reset_interval_limits(radio)
+    if limits is None:
+        return None
+    maximum = limits["max"]
+    return f"AGC reset interval {seconds} is outside this radio's range (0-{maximum} seconds)"
+
+
+_FRONTEND_SECTIONS = {
+    "kiss": "kiss",
+    "kiss-modem": "kiss",
+    "modem_tcp": "modem_tcp",
+    "modem_usb": "modem_usb",
+}
+
+
+def frontend_section_name(board_config: dict) -> str:
+    """Config section that holds this radio's AGC/FEM keys."""
+    radio_type = str(board_config.get("radio_type") or "").lower().strip()
+    return _FRONTEND_SECTIONS.get(radio_type, "kiss")
+
+
+def radio_frontend_config(board_config: dict) -> Dict[str, Any]:
+    """Optional AGC/FEM/RX-boost settings for one radio's board config.
+
+    KISS radios read ``kiss:``. OpenHop USB/TCP modems read ``modem_usb:`` or
+    ``modem_tcp:``. A ``kiss:`` value is not copied onto a modem. Returns only
+    the keys the operator set, so an absent key leaves the firmware default
+    alone. ``repeater.agc_reset_interval`` is still read when the radio's own
+    section has no AGC key.
+    """
+    section_name = frontend_section_name(board_config)
+    section = board_config.get(section_name)
+    section = section if isinstance(section, dict) else {}
+    options: Dict[str, Any] = {}
+
+    agc = section.get("agc_reset_interval_seconds")
+    if agc is None:
+        repeater_cfg = board_config.get("repeater")
+        if isinstance(repeater_cfg, dict):
+            agc = repeater_cfg.get("agc_reset_interval")
+    if agc is not None and not isinstance(agc, bool):
+        try:
+            agc_int = int(agc)
+        except (TypeError, ValueError):
+            agc_int = None
+        if agc_int is None or agc_int < 0:
+            # Front-end tuning must never stop the radio from being built.
+            logger.warning("Ignoring invalid AGC reset interval %r", agc)
+        else:
+            options["agc_reset_interval_seconds"] = agc_int
+
+    for key in ("fem_rx_gain", "fem_tx_gain", "rx_boosted_gain"):
+        if section.get(key) is not None:
+            options[key] = bool(section[key])
+    return options
+
+
+def kiss_hardware_config(board_config: dict) -> Dict[str, Any]:
+    """Older name for :func:`radio_frontend_config`."""
+    return radio_frontend_config(board_config)
+
+
+def _modem_frontend_kwargs(radio_class, board_config: dict) -> Dict[str, Any]:
+    options = radio_frontend_config(board_config)
+    if not options:
+        return {}
+    try:
+        params = inspect.signature(radio_class).parameters
+        param = params.get("radio_config")
+        if (param is not None and param.kind is not inspect.Parameter.POSITIONAL_ONLY) or any(
+            p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()
+        ):
+            return {"radio_config": options}
+    except (TypeError, ValueError):
+        pass
+    logger.warning(
+        "Ignoring RF front-end settings for %s: these settings need a newer openhop_core; "
+        "building radio without them",
+        board_config.get("radio_type"),
+    )
+    return {}
+
+
+# MeshCore's private LoRa sync word, as the USB/TCP modem firmware expects it.
+MESHCORE_SYNC_WORD = 0x12
+
+
+def _checked_modem_sync_word(sync_word: int, board_config: dict, radio_type: str) -> int:
+    """The sync word to hand a USB/TCP modem, warning when it is not MeshCore's.
+
+    These are the drivers that actually push the value to the radio, and a
+    modem on another sync word connects, answers pings and transmits, yet hears
+    no MeshCore traffic -- a silent failure. A radios[] entry inherits the
+    top-level ``radio.sync_word``, which the SX1262 driver ignores (SX1262Radio
+    stores it but never calls setSyncWord), so a stray top-level value is
+    harmless until a modem entry picks it up.
+    """
+    if sync_word != MESHCORE_SYNC_WORD:
+        radio_id = board_config.get("_radio_label") or board_config.get("_radio_id")
+        if radio_id:
+            where = f"radios[{radio_id}].radio"
+            if board_config.get("_sync_word_inherited"):
+                where += " (it inherits the top-level radio.sync_word)"
+        else:
+            where = "its radio section"
+        logger.warning(
+            "%s sync_word is 0x%X, not MeshCore's 0x%02X: the modem will not hear "
+            "MeshCore traffic. Set sync_word: 0x%02X in %s.",
+            f"Radio {radio_id!r} ({radio_type})" if radio_id else f"{radio_type} radio",
+            sync_word,
+            MESHCORE_SYNC_WORD,
+            MESHCORE_SYNC_WORD,
+            where,
+        )
+    return sync_word
 
 
 def get_radio_for_board(board_config: dict):
@@ -649,6 +855,9 @@ def get_radio_for_board(board_config: dict):
                 radio_config[_key] = int(kiss_config[_key])
         if kiss_config.get("kiss_full_duplex") is not None:
             radio_config["kiss_full_duplex"] = bool(kiss_config["kiss_full_duplex"])
+        # AGC reset interval / FEM gain: the wrapper probes modem capabilities, applies
+        # what the board supports after radio setup, and re-applies on reconnect.
+        radio_config.update(radio_frontend_config(board_config))
 
         radio = KissModemWrapper(
             port=port,
@@ -696,10 +905,17 @@ def get_radio_for_board(board_config: dict):
             spreading_factor=int(radio_cfg.get("spreading_factor", 8)),
             coding_rate=int(radio_cfg.get("coding_rate", 8)),
             tx_power=int(radio_cfg.get("tx_power", 22)),
-            sync_word=_parse_int(radio_cfg.get("sync_word", 0x12), default=0x12),
+            sync_word=_checked_modem_sync_word(
+                _parse_int(
+                    radio_cfg.get("sync_word", MESHCORE_SYNC_WORD), default=MESHCORE_SYNC_WORD
+                ),
+                board_config,
+                radio_type,
+            ),
             preamble_length=int(radio_cfg.get("preamble_length", 16)),
             lbt_enabled=bool(tcp_cfg.get("lbt_enabled", True)),
             lbt_max_attempts=int(tcp_cfg.get("lbt_max_attempts", 5)),
+            **_modem_frontend_kwargs(TCPLoRaRadio, board_config),
         )
 
         try:
@@ -738,14 +954,22 @@ def get_radio_for_board(board_config: dict):
             spreading_factor=int(radio_cfg.get("spreading_factor", 8)),
             coding_rate=int(radio_cfg.get("coding_rate", 8)),
             tx_power=int(radio_cfg.get("tx_power", 22)),
-            sync_word=_parse_int(radio_cfg.get("sync_word", 0x12), default=0x12),
+            sync_word=_checked_modem_sync_word(
+                _parse_int(
+                    radio_cfg.get("sync_word", MESHCORE_SYNC_WORD), default=MESHCORE_SYNC_WORD
+                ),
+                board_config,
+                radio_type,
+            ),
             preamble_length=int(radio_cfg.get("preamble_length", 16)),
             lbt_enabled=bool(usb_cfg.get("lbt_enabled", True)),
             lbt_max_attempts=int(usb_cfg.get("lbt_max_attempts", 5)),
+            **_modem_frontend_kwargs(USBLoRaRadio, board_config),
         )
 
         try:
-            radio.begin()
+            if radio.begin() is False:
+                raise RuntimeError("USB modem did not connect or accept radio configuration")
         except Exception as e:
             raise RuntimeError(f"Failed to initialize modem_usb radio: {e}") from e
 
@@ -757,11 +981,28 @@ def get_radio_for_board(board_config: dict):
     )
 
 
+# Keys within one section that are alternative spellings of a single setting.
+# Whole-section replacement kept these from meeting; key-by-key overlay lets an
+# inherited spelling sit next to the entry's, and downstream each pair has a
+# fixed winner -- en_pins beats en_pin in SX1262Radio, "address" beats
+# "device_address" and "serial_number" beats "serial" in get_radio_for_board.
+# So an entry naming one spelling drops the other rather than losing to a
+# default it never wrote, which would otherwise fail silently: a radio that
+# never powers up, or one opened on the wrong CH341 adapter.
+_RADIO_SECTION_ALIASES = {
+    "sx1262": (("en_pin", "en_pins"),),
+    "ch341": (("address", "device_address"), ("serial_number", "serial")),
+}
+
+
 def _merge_radio_entry(global_config: dict, entry: dict) -> dict:
     """Build a board_config dict for one radios[] entry.
 
-    Entry may override radio_type and hardware sections; shared top-level
-    ``radio`` air settings are inherited unless the entry supplies its own.
+    Top-level radio and hardware sections act as defaults for multi-radio
+    entries. Mapping sections are overlaid key-by-key, so an entry only needs
+    to specify values that differ from the top-level configuration. Explicit
+    values, including False/None, override inherited values. ``radio_type``
+    is a scalar override.
     """
     if not isinstance(entry, dict):
         raise ValueError("each radios[] entry must be a mapping")
@@ -771,8 +1012,15 @@ def _merge_radio_entry(global_config: dict, entry: dict) -> dict:
         raise ValueError("each radios[] entry requires an 'id'")
 
     merged = dict(global_config)
+
+    # radio_type is scalar: a per-radio value replaces the global value.
+    if "radio_type" in entry:
+        merged["radio_type"] = entry["radio_type"]
+
+    # Configuration sections use shallow overlay semantics. This is
+    # intentionally one level deep: the known sections currently contain
+    # scalar values and simple lists rather than nested configuration trees.
     for key in (
-        "radio_type",
         "radio",
         "sx1262",
         "ch341",
@@ -780,16 +1028,62 @@ def _merge_radio_entry(global_config: dict, entry: dict) -> dict:
         "modem_tcp",
         "modem_usb",
     ):
-        if key in entry:
-            merged[key] = entry[key]
+        if key not in entry:
+            continue
+
+        base = global_config.get(key)
+        override = entry[key]
+
+        if isinstance(base, dict) and isinstance(override, dict):
+            inherited = dict(base)
+            for group in _RADIO_SECTION_ALIASES.get(key, ()):
+                if any(alias in override for alias in group):
+                    for alias in group:
+                        inherited.pop(alias, None)
+            merged[key] = {**inherited, **override}
+        else:
+            merged[key] = override
 
     if "radio_type" not in entry and "radio_type" not in global_config:
         raise ValueError(f"radios[] entry {radio_id!r} missing radio_type")
 
     merged["_radio_id"] = str(radio_id)
+    # build_radio_stack pops _radio_id; this survives it, to name the radio in logs.
+    merged["_radio_label"] = str(radio_id)
+    own_radio = entry.get("radio") if isinstance(entry.get("radio"), dict) else {}
+    merged["_sync_word_inherited"] = "sync_word" not in own_radio
     # Hint for CH341 path: do not install process-global SPI/GPIO defaults.
     merged["_ch341_per_instance"] = True
     return merged
+
+
+@lru_cache(maxsize=32)
+def _names_rx_radio_id(func) -> bool:
+    """Signature check, cached: this runs once per forwarded packet."""
+    try:
+        params = inspect.signature(func).parameters
+    except (TypeError, ValueError):  # pragma: no cover - C callables and stubs
+        return False
+    param = params.get("rx_radio_id")
+    return param is not None and param.kind is not inspect.Parameter.POSITIONAL_ONLY
+
+
+def fabric_selects_by_ingress_radio(fabric) -> bool:
+    """Whether this openhop_core hands a TX selector the frame's ingress radio.
+
+    The keyword is named in ``resolve_tx_radio_id``'s signature from the release
+    that added it, and absent before, so the signature is the version check.
+    Everything downstream of this -- which selector gets registered, and whether
+    the duty-cycle gate can name the egress radio before the send -- follows
+    from the answer, so a node running an older core keeps working exactly as it
+    did rather than failing on a keyword nothing accepts.
+    """
+    resolve = getattr(fabric, "resolve_tx_radio_id", None)
+    if resolve is None:
+        return False
+    # Cached on the underlying function, which is per class rather than per
+    # fabric, so a long-running node does not rebuild a Signature per packet.
+    return _names_rx_radio_id(getattr(resolve, "__func__", resolve))
 
 
 def _apply_fabric_tx_mode(fabric, mode: str) -> None:
@@ -797,40 +1091,89 @@ def _apply_fabric_tx_mode(fabric, mode: str) -> None:
 
     Modes:
     - default: always TX ``default_radio`` (or first registered).
-    - sticky:  TX on the radio that last received (reply on same band).
-    - bridge:  TX on a *different* radio than last RX (dual-freq backhaul).
-               Designed for two radios (local <-> link). With 3+ radios, uses
-               the first other id in registration order. With no prior RX,
-               falls back to default_radio.
+    - sticky:  TX on the radio that received this packet (reply on same band).
+    - bridge:  TX on a *different* radio than the one that received this packet
+               (dual-freq backhaul). Designed for two radios (local <-> link).
+               With 3+ radios, uses the first other id in registration order.
+
+    What "this packet" means depends on the core underneath, and the difference
+    is worth stating plainly.
+
+    A core that passes the ingress radio to the selector gets selectors that
+    route by it: the answer is a function of the packet, so it is the same
+    whenever it is asked, and the repeater can ask before the send to know which
+    channel to charge. A packet this node originated has no ingress radio and
+    goes out on ``default_radio``.
+
+    An older core passes only the frame bytes, so the selector reads the
+    fabric's most recent RX at send time instead -- which, after a retransmit
+    delay on a busy node, may be a different packet's arrival, and for locally
+    originated traffic is whichever radio last heard anything. That is the
+    behaviour these modes have always had; it is kept unchanged rather than
+    approximated, and the duty-cycle gate compensates by holding every radio the
+    fabric could pick to its own budget.
     """
     mode_l = (mode or "default").strip().lower()
     if mode_l in ("", "default"):
         fabric.set_tx_selector(None)
         return
 
-    if mode_l == "sticky":
+    by_ingress = fabric_selects_by_ingress_radio(fabric)
+    if by_ingress:
+        logger.info("fabric.tx_mode=%s routes by each packet's ingress radio", mode_l)
+    else:
+        logger.warning(
+            "fabric.tx_mode=%s routes by the node's most recent RX: this openhop-core "
+            "does not pass a packet's ingress radio to the TX policy. Behaviour is "
+            "unchanged from before, and the duty-cycle gate holds every radio the node "
+            "could pick to its own budget rather than guessing which one will transmit.",
+            mode_l,
+        )
 
-        def _sticky(_data: bytes):
-            rid = getattr(fabric, "_last_rx_radio_id", None)
-            if rid and rid in fabric.radios:
-                return rid
-            return fabric.default_radio_id
+    if mode_l == "sticky":
+        if by_ingress:
+
+            def _sticky(_data: bytes, rx_radio_id):
+                if rx_radio_id and rx_radio_id in fabric.radios:
+                    return rx_radio_id
+                return fabric.default_radio_id
+
+        else:
+
+            def _sticky(_data: bytes):
+                rid = getattr(fabric, "_last_rx_radio_id", None)
+                if rid and rid in fabric.radios:
+                    return rid
+                return fabric.default_radio_id
 
         fabric.set_tx_selector(_sticky)
         return
 
     if mode_l == "bridge":
+        if by_ingress:
 
-        def _bridge(_data: bytes):
-            ids = list(fabric.radios.keys())
-            if len(ids) < 2:
+            def _bridge(_data: bytes, rx_radio_id):
+                ids = list(fabric.radios.keys())
+                if len(ids) < 2:
+                    return fabric.default_radio_id
+                if rx_radio_id and rx_radio_id in fabric.radios:
+                    for rid in ids:
+                        if rid != rx_radio_id:
+                            return rid
                 return fabric.default_radio_id
-            last = getattr(fabric, "_last_rx_radio_id", None)
-            if last and last in fabric.radios:
-                for rid in ids:
-                    if rid != last:
-                        return rid
-            return fabric.default_radio_id
+
+        else:
+
+            def _bridge(_data: bytes):
+                ids = list(fabric.radios.keys())
+                if len(ids) < 2:
+                    return fabric.default_radio_id
+                last = getattr(fabric, "_last_rx_radio_id", None)
+                if last and last in fabric.radios:
+                    for rid in ids:
+                        if rid != last:
+                            return rid
+                return fabric.default_radio_id
 
         fabric.set_tx_selector(_bridge)
         return
@@ -838,12 +1181,506 @@ def _apply_fabric_tx_mode(fabric, mode: str) -> None:
     raise ValueError(f"Unknown fabric.tx_mode={mode!r}. Supported: default, sticky, bridge")
 
 
+FABRIC_TX_MODES = ("default", "sticky", "bridge")
+
+FABRIC_ORIGIN_TX_MODES = ("default", "all")
+
+# ``local_tx_mode`` is the option's original name, still read so configs written
+# before the rename keep their behaviour. ``origin_tx`` wins when both are set.
+_FABRIC_ORIGIN_TX_KEYS = ("origin_tx", "local_tx_mode")
+
+
+def _fabric_origin_tx_entries(fabric_cfg) -> list:
+    """Return ``[(key, raw_value)]`` for each origin_tx spelling that is set."""
+    if not isinstance(fabric_cfg, dict):
+        return []
+    return [
+        (key, fabric_cfg[key]) for key in _FABRIC_ORIGIN_TX_KEYS if fabric_cfg.get(key) is not None
+    ]
+
+
+def _normalise_origin_tx(raw) -> str:
+    return str(raw).strip().lower() or "default"
+
+
+def fabric_origin_tx(fabric_cfg) -> str:
+    """Return the normalised ``fabric.origin_tx`` mode, without validating it."""
+    entries = _fabric_origin_tx_entries(fabric_cfg)
+    return _normalise_origin_tx(entries[0][1]) if entries else "default"
+
+
+def parse_fabric_fanout_options(fabric_cfg) -> tuple:
+    """Return ``(repeat_on_ingress, origin_tx)`` from a ``fabric:`` mapping.
+
+    Both default to the pre-fan-out behaviour (``False`` / ``"default"``).
+    Raises ValueError for values with no defined meaning, and when ``origin_tx``
+    and its old name ``local_tx_mode`` are both set to different modes.
+    """
+    if not isinstance(fabric_cfg, dict):
+        return False, "default"
+
+    repeat_on_ingress = fabric_cfg.get("repeat_on_ingress", False)
+    if repeat_on_ingress is None:
+        repeat_on_ingress = False
+    if not isinstance(repeat_on_ingress, bool):
+        raise ValueError(
+            f"fabric.repeat_on_ingress must be true or false, got {repeat_on_ingress!r}"
+        )
+
+    entries = _fabric_origin_tx_entries(fabric_cfg)
+    for key, raw_mode in entries:
+        if _normalise_origin_tx(raw_mode) not in FABRIC_ORIGIN_TX_MODES:
+            raise ValueError(
+                f"Unknown fabric.{key}={raw_mode!r}. Supported: "
+                + ", ".join(FABRIC_ORIGIN_TX_MODES)
+            )
+    origin_tx = fabric_origin_tx(fabric_cfg)
+    if len(entries) > 1 and _normalise_origin_tx(entries[1][1]) != origin_tx:
+        raise ValueError(
+            f"fabric.origin_tx={entries[0][1]!r} conflicts with "
+            f"fabric.local_tx_mode={entries[1][1]!r}, its former name; set only origin_tx"
+        )
+    return repeat_on_ingress, origin_tx
+
+
+def _validate_fabric_fanout(fabric_cfg, tx_mode: str, radio_count: int) -> tuple:
+    """Reject fan-out options that have no defined meaning for this radio layout.
+
+    Fan-out is defined only for an exactly-two-radio Fabric: ``repeat_on_ingress``
+    extends the deterministic A<->B bridge, and ``origin_tx: all`` sends once
+    per radio. Returns the parsed ``(repeat_on_ingress, origin_tx)``.
+    """
+    repeat_on_ingress, origin_tx = parse_fabric_fanout_options(fabric_cfg)
+    if repeat_on_ingress:
+        mode_l = (tx_mode or "default").strip().lower()
+        if mode_l != "bridge":
+            raise ValueError(
+                f"fabric.repeat_on_ingress requires fabric.tx_mode=bridge (got {tx_mode!r})"
+            )
+        if radio_count != 2:
+            raise ValueError(
+                f"fabric.repeat_on_ingress requires exactly two radios (got {radio_count})"
+            )
+    if origin_tx == "all" and radio_count != 2:
+        key = _fabric_origin_tx_entries(fabric_cfg)[0][0]
+        raise ValueError(f"fabric.{key}=all requires exactly two radios (got {radio_count})")
+    return repeat_on_ingress, origin_tx
+
+
+def validate_fabric_config(config: dict) -> tuple:
+    """Run ``build_radio_stack``'s fabric checks against a whole config mapping.
+
+    Those checks otherwise only run when the daemon starts, so a combination
+    with no defined meaning is accepted by the config API, written to disk, and
+    only refuses to come up at the next restart -- by which time the caller that
+    could have fixed it is long gone. Callers that persist a ``fabric:`` or
+    ``radios:`` edit run this first and report the ValueError instead.
+
+    Returns the parsed ``(repeat_on_ingress, origin_tx)``.
+    """
+    fabric_cfg = config.get("fabric") if isinstance(config.get("fabric"), dict) else {}
+    radios_cfg = config.get("radios")
+
+    tx_mode = str(fabric_cfg.get("tx_mode", "default"))
+
+    # Only reject a tx_mode the daemon would actually try to apply.
+    # build_radio_stack calls _apply_fabric_tx_mode -- the thing that raises on
+    # an unknown mode -- only for a non-empty ``radios:`` list or use_fabric.
+    # A legacy single-radio node carrying a stale or misspelled tx_mode boots
+    # fine today, so refusing its unrelated imports would be this check
+    # inventing a failure rather than reporting one.
+    has_radios = isinstance(radios_cfg, list) and len(radios_cfg) > 0
+    tx_mode_is_applied = has_radios or bool(fabric_cfg.get("use_fabric", False))
+    # An empty tx_mode is "default" to _apply_fabric_tx_mode; accept it here too.
+    if tx_mode_is_applied and (tx_mode.strip().lower() or "default") not in FABRIC_TX_MODES:
+        raise ValueError(
+            f"Unknown fabric.tx_mode={tx_mode!r}. Supported: " + ", ".join(FABRIC_TX_MODES)
+        )
+
+    radio_count = len(radios_cfg) if has_radios else 1
+    return _validate_fabric_fanout(fabric_cfg, tx_mode, radio_count)
+
+
+# Air-setting defaults per radio_type, mirroring ``get_radio_for_board``. The
+# SX1262 paths require every field in the config, so their entries only matter
+# for a malformed config that never reaches hardware.
+# tx_power has no common default: get_radio_for_board applies a different one
+# per radio type, and requires the key outright for sx1262, so a profile for a
+# config that omits it reports the power as unknown rather than inventing one.
+_RADIO_AIR_DEFAULTS = {
+    "sx1262": {"preamble_length": 16},
+    "sx1262_ch341": {"preamble_length": 16},
+    "kiss": {"preamble_length": 32, "tx_power": 14},
+    "modem_tcp": {"preamble_length": 16, "tx_power": 22},
+    "modem_usb": {"preamble_length": 16, "tx_power": 22},
+}
+_RADIO_AIR_COMMON_DEFAULTS = {
+    "frequency": 869618000,
+    "bandwidth": 62500,
+    "spreading_factor": 8,
+    "coding_rate": 8,
+}
+
+
+def _radio_air_profile(board_config: dict, radio_id: str) -> Optional[dict]:
+    """Effective LoRa air settings for one built radio, or None when disabled.
+
+    Mirrors the field reads in ``get_radio_for_board`` so the reported profile
+    is the one the hardware was actually configured with. Reporting-only: a
+    field that cannot be read as an integer is returned as ``None`` rather than
+    guessed, so the UI can say the profile is unavailable instead of drawing a
+    chart from a default that was never on the air.
+    """
+    radio_type_raw = board_config.get("radio_type")
+    radio_type = "none" if radio_type_raw is None else str(radio_type_raw).lower().strip()
+    if radio_type in ("", "none", "null", "disabled", "off", "no_radio"):
+        return None
+    if radio_type == "kiss-modem":
+        radio_type = "kiss"
+    radio_type = LEGACY_MODEM_RADIO_TYPES.get(radio_type, radio_type)
+
+    if radio_type not in _RADIO_AIR_DEFAULTS:
+        # get_radio_for_board rejects this type, so no hardware was built from
+        # it. Reporting a default-backed profile would describe a radio that is
+        # not on the air.
+        logger.warning(
+            "No airtime profile for radio %s: unsupported radio_type=%r", radio_id, radio_type_raw
+        )
+        return None
+
+    radio_cfg = board_config.get("radio")
+    if not isinstance(radio_cfg, dict):
+        radio_cfg = {}
+    defaults = dict(_RADIO_AIR_COMMON_DEFAULTS)
+    defaults.update(_RADIO_AIR_DEFAULTS[radio_type])
+
+    def _field(name: str, required: bool = True) -> Optional[int]:
+        value = radio_cfg.get(name, defaults.get(name))
+        if isinstance(value, bool):
+            # int(True) is 1, which would report a plausible-looking dBm or SF
+            # that nobody configured.
+            value = None
+        if value is None and not required:
+            return None
+        try:
+            return int(value)
+        except (TypeError, ValueError):
+            # Status is published on a timer and this runs per publish, so an
+            # optional field logs once per level rather than for the life of the
+            # node. A field the radio cannot be built without is louder.
+            log = logger.warning if required else logger.debug
+            log(
+                "radio %s: unreadable %s=%r; reporting profile field as unknown",
+                radio_id,
+                name,
+                value,
+            )
+            return None
+
+    return {
+        "radio_id": str(radio_id),
+        "radio_type": radio_type,
+        "frequency_hz": _field("frequency"),
+        "bandwidth_hz": _field("bandwidth"),
+        "spreading_factor": _field("spreading_factor"),
+        "coding_rate": _field("coding_rate"),
+        "preamble_length": _field("preamble_length"),
+        "tx_power": _field("tx_power", required=False),
+    }
+
+
+def build_radio_profiles(config: dict) -> list:
+    """Report the air settings of every configured radio, in configured order.
+
+    Uses the same id and inheritance rules as ``build_radio_stack`` so the
+    profiles line up one-for-one with the radios it builds, without touching
+    hardware. Callers that need current settings (the airtime endpoint) can
+    rebuild from the live config dict rather than reading a boot snapshot.
+    """
+    if not isinstance(config, dict):
+        return []
+
+    try:
+        normalized = normalize_modem_config(config, warn=False)
+    except Exception:  # pragma: no cover - normalisation is defensive here
+        normalized = config
+
+    radios_cfg = normalized.get("radios")
+    fabric_cfg = normalized.get("fabric") if isinstance(normalized.get("fabric"), dict) else {}
+    default_radio = fabric_cfg.get("default_radio") or fabric_cfg.get("default_radio_id")
+
+    profiles = []
+    if isinstance(radios_cfg, list) and len(radios_cfg) > 0:
+        for entry in radios_cfg:
+            try:
+                merged = _merge_radio_entry(normalized, entry)
+            except ValueError as exc:
+                logger.warning("Cannot profile radios[] entry: %s", exc)
+                continue
+            profile = _radio_air_profile(merged, merged["_radio_id"])
+            if profile is not None:
+                profiles.append(profile)
+        if len(profiles) != len(radios_cfg):
+            # A partial list would read as a smaller Fabric, and a one-element
+            # list would claim every packet belongs to that radio. Report
+            # nothing instead and let the caller fall back to what was built.
+            logger.warning(
+                "Profiled %d of %d configured radios; reporting no profiles",
+                len(profiles),
+                len(radios_cfg),
+            )
+            return []
+        return profiles
+
+    rid = str(default_radio) if (default_radio and fabric_cfg.get("use_fabric")) else "radio0"
+    profile = _radio_air_profile(normalized, rid)
+    return [profile] if profile is not None else []
+
+
+def _inherited_air_profile(board_config: dict, radio_id: str) -> dict:
+    """A profile read straight from a board config's ``radio`` block.
+
+    The stand-in for a radio the profiler will not describe -- a disabled one,
+    or a radio_type it does not recognise. ``_merge_radio_entry`` has already
+    laid that entry's own ``radio:`` block over the top-level one, so a disabled
+    radio that still states its frequency and bandwidth is metered on them, and
+    one that states nothing inherits the settings the node would have used
+    anyway. Either way it lands in the same channel budget as any radio that
+    names that channel explicitly, rather than in a budget of its own.
+    """
+    radio_cfg = board_config.get("radio")
+    if not isinstance(radio_cfg, dict):
+        radio_cfg = {}
+
+    def _num(name: str) -> Optional[int]:
+        value = radio_cfg.get(name, _RADIO_AIR_COMMON_DEFAULTS.get(name))
+        try:
+            return int(value)
+        except (TypeError, ValueError):
+            return None
+
+    return {
+        "radio_id": str(radio_id),
+        "radio_type": None,
+        "frequency_hz": _num("frequency"),
+        "bandwidth_hz": _num("bandwidth"),
+        "spreading_factor": _num("spreading_factor"),
+        "coding_rate": _num("coding_rate"),
+        "preamble_length": _num("preamble_length"),
+    }
+
+
+def build_metering_profiles(config: dict) -> list:
+    """Air settings for duty-cycle metering: one entry per configured radio.
+
+    ``build_radio_profiles`` is all-or-nothing on purpose. It feeds the UI,
+    where a partial list would draw a smaller Fabric than the node has and a
+    one-element list would claim every packet belonged to that radio.
+
+    Metering cannot accept that answer. A node whose second radio is
+    ``radio_type: none`` still boots a two-radio fabric -- ``get_radio_for_board``
+    hands back a NullRadio -- so reporting nothing collapses every channel onto
+    the top-level ``radio`` block, and the surviving radio is metered on a
+    modulation and a limit that are not its own. On the 62.5 kHz side of a live
+    bridge that charges 26.7 ms where the truth is 213.5, against 3600 where its
+    own entry says 600.
+
+    So each entry degrades on its own: a radio that cannot be profiled is
+    metered against the top-level block under its own id, and every radio that
+    can be profiled keeps its own modulation and its own band's limit.
+    """
+    if not isinstance(config, dict):
+        return []
+
+    try:
+        normalized = normalize_modem_config(config, warn=False)
+    except Exception:  # pragma: no cover - normalisation is defensive here
+        normalized = config
+
+    radios_cfg = normalized.get("radios")
+    if not isinstance(radios_cfg, list) or len(radios_cfg) == 0:
+        # No radios[] block: one radio, and build_radio_profiles already names
+        # it the way build_radio_stack does.
+        return build_radio_profiles(config)
+
+    profiles = []
+    for index, entry in enumerate(radios_cfg):
+        radio_id = None
+        profile = None
+        merged = None
+        try:
+            merged = _merge_radio_entry(normalized, entry)
+            radio_id = merged["_radio_id"]
+            profile = _radio_air_profile(merged, radio_id)
+        except ValueError as exc:
+            logger.warning("Cannot profile radios[] entry %d for metering: %s", index, exc)
+        if profile is None:
+            if radio_id is None:
+                raw_id = (
+                    entry.get("id") or entry.get("radio_id") if isinstance(entry, dict) else None
+                )
+                radio_id = str(raw_id or f"radio{index}")
+            logger.info(
+                "Radio %s has no air profile; metering it on the air settings it inherits",
+                radio_id,
+            )
+            profile = _inherited_air_profile(merged or normalized, radio_id)
+        profiles.append(profile)
+    return profiles
+
+
+def _default_radio_id(config: dict, radio_ids: list) -> Optional[str]:
+    """The radio a live config save retunes, read from a config mapping.
+
+    Follows build_radio_stack's TX default -- ``fabric.default_radio``, else the
+    first configured radio -- with one deliberate difference: a default naming a
+    radio that is not in ``radio_ids`` falls back to the first instead of being
+    returned as-is. build_radio_stack hands an unknown id straight to FabricRadio
+    and the node fails to start, so that config never reaches a status publish;
+    here the fallback only has to avoid freezing every entry.
+
+    Callers reporting on a *running* node should capture this at boot rather
+    than recompute it: ``fabric.default_radio`` is restart-required, so a live
+    edit changes this answer while the running Fabric keeps its original
+    default. See ``capture_radio_status_baseline``.
+    """
+    fabric_cfg = config.get("fabric") if isinstance(config.get("fabric"), dict) else {}
+    default_radio = fabric_cfg.get("default_radio") or fabric_cfg.get("default_radio_id")
+    if default_radio and str(default_radio) in radio_ids:
+        return str(default_radio)
+    return radio_ids[0] if radio_ids else None
+
+
+def capture_radio_status_baseline(config: dict) -> tuple:
+    """The radio map and default radio id as built, for a reporter to hold.
+
+    Call this once, from boot config, before anything can edit it. Returns
+    ``(applied, default_radio_id)`` to hand back to
+    ``build_radio_status_entries`` on every later build.
+
+    Both halves have to be captured together and early. The map is what
+    non-default radios keep until they are really reconfigured, and the default
+    id is which entry is allowed to move -- and that id is itself restart-required,
+    so reading it from live config would let a pending ``fabric.default_radio``
+    edit refresh the radio that was not retuned while freezing the one that was,
+    reporting both radios wrongly where rebuilding everything got one right.
+
+    Returns ``({}, None)`` if the config cannot be read, which leaves the caller
+    rebuilding from config exactly as it did before.
+    """
+    try:
+        entries = build_radio_status_entries(config)
+    except Exception as exc:  # pragma: no cover - reporting must not break startup
+        logger.debug("Could not capture the radio status baseline: %s", exc)
+        return {}, None
+    applied = {entry["id"]: entry for entry in entries}
+    return applied, _default_radio_id(config, list(applied))
+
+
+def build_radio_status_entries(
+    config: dict, *, applied: Optional[dict] = None, default_radio_id: Optional[str] = None
+) -> list:
+    """Map every radio id to its air settings, for the MQTT status message.
+
+    Observers join this against the ``rx_radio_id`` / ``tx_radio_ids`` fields
+    published on each packet. The ids are operator-chosen and unique only
+    within a node, so a consumer keys on ``(origin_id, id)``. The ``radio``
+    value repeats the ``MHz,kHz,SF,CR`` shape of the top-level status field so
+    no second parser is needed.
+
+    Each entry also carries ``tx_power`` in dBm where it is known. Two radios on
+    one node often run different power -- a wide local radio turned down, a
+    narrow backhaul at full -- and that is not derivable from the air settings.
+    It is omitted rather than guessed when the config does not say, and unlike
+    the air settings it never voids the map: power does not decide which band a
+    packet was on, so an entry without it still attributes the packet correctly.
+
+    These are the settings each radio was actually configured with, not a
+    reading from the hardware -- a driver may still clamp what it was given (an
+    SX1262 holds -9..22 dBm).
+
+    ``applied`` maps radio id to the entry built when that radio was last really
+    configured, and ``default_radio_id`` says which entry a live save is allowed
+    to move. Both come from ``capture_radio_status_baseline`` at boot; passing
+    ``applied`` without ``default_radio_id`` falls back to reading the default
+    from ``config``, which is only right if nothing has edited it yet. Only the
+    default radio is retuned without a restart: a change to any other sits in
+    ``radios[]`` marked restart-required. Because ``radios[]`` entries inherit the top-level
+    ``radio`` block key by key, a save that edits the default radio also moves
+    the *configured* values of every radio whose entry omits that key, so
+    rebuilding all of them from config would publish a bandwidth the hardware
+    was never given and mis-attribute that radio's packets to a band it is not
+    on. Entries other than the default therefore keep their applied values until
+    the service restarts. ``AirtimeBudgets._effective_air`` holds the same line
+    for duty-cycle metering.
+
+    Passing no ``applied`` map rebuilds every entry from config, which is what a
+    fresh start wants.
+
+    Returns an empty list when any radio's settings are unreadable: a partial
+    map would silently attribute a packet to the wrong band, which is worse
+    than an observer knowing the map is unavailable.
+    """
+    profiles = build_radio_profiles(config)
+    entries = []
+    for profile in profiles:
+        fields = (
+            profile.get("frequency_hz"),
+            profile.get("bandwidth_hz"),
+            profile.get("spreading_factor"),
+            profile.get("coding_rate"),
+        )
+        if any(value is None for value in fields):
+            logger.warning(
+                "Radio %s has unreadable air settings; omitting the status radio map",
+                profile.get("radio_id"),
+            )
+            return []
+        entry = {"id": profile["radio_id"], "radio": format_radio_config_str(*fields)}
+        tx_power = profile.get("tx_power")
+        if tx_power is not None:
+            entry["tx_power"] = tx_power
+        entries.append(entry)
+
+    if applied:
+        default_id = default_radio_id
+        if default_id is None:
+            default_id = _default_radio_id(config, [entry["id"] for entry in entries])
+        entries = [
+            entry if entry["id"] == default_id else applied.get(entry["id"], entry)
+            for entry in entries
+        ]
+    return entries
+
+
+_RADIO_LOG_SECTIONS = ("radio", "sx1262", "ch341", "kiss", "modem_tcp", "modem_usb")
+
+
+def _describe_radio_config(board_config: dict) -> str:
+    """Render a resolved board_config for debug logging, tokens redacted.
+
+    What a radio inherited is otherwise invisible: the config file shows the
+    entry, not the merge, and a wrong answer surfaces as a radio that does not
+    transmit. ``modem_tcp.token`` is the one credential these sections carry,
+    and ``redact_modem_tokens_in_place`` runs over a copy so the live config is
+    untouched.
+    """
+    snapshot = {
+        key: copy.deepcopy(board_config[key]) for key in _RADIO_LOG_SECTIONS if key in board_config
+    }
+    redact_modem_tokens_in_place(snapshot, replacement="***")
+    parts = [f"type={board_config.get('radio_type')!r}"]
+    parts.extend(f"{key}={snapshot[key]!r}" for key in _RADIO_LOG_SECTIONS if key in snapshot)
+    return " ".join(parts)
+
+
 def build_radio_stack(config: dict):
     """Build single- or multi-radio stack for the repeater.
 
     - No ``radios:`` -> legacy ``get_radio_for_board(config)``.
     - ``radios:`` list -> FabricRadio over N physical radios.
-    - ``fabric:`` knobs: default_radio, tx_mode (default|sticky|bridge), use_fabric.
+    - ``fabric:`` knobs: default_radio, tx_mode (default|sticky|bridge), use_fabric,
+      repeat_on_ingress, origin_tx (default|all; formerly local_tx_mode).
 
     Returns (radio, meta).
     """
@@ -853,12 +1690,22 @@ def build_radio_stack(config: dict):
     tx_mode = str(fabric_cfg.get("tx_mode", "default"))
     default_radio = fabric_cfg.get("default_radio") or fabric_cfg.get("default_radio_id")
 
+    # Validate before opening any hardware so a bad combination fails fast.
+    radio_count = len(radios_cfg) if isinstance(radios_cfg, list) and radios_cfg else 1
+    repeat_on_ingress, origin_tx = _validate_fabric_fanout(fabric_cfg, tx_mode, radio_count)
+
     meta = {
         "mode": "single",
         "radio_ids": [],
         "default_radio": None,
         "tx_mode": tx_mode,
+        "repeat_on_ingress": repeat_on_ingress,
+        "origin_tx": origin_tx,
         "fabric": False,
+        # Air settings per built radio, in configured order. Reporting consumers
+        # (airtime attribution, /stats) read these instead of assuming the
+        # top-level ``radio`` section applies to every radio in a Fabric.
+        "radio_profiles": [],
     }
 
     if isinstance(radios_cfg, list) and len(radios_cfg) > 0:
@@ -871,11 +1718,17 @@ def build_radio_stack(config: dict):
             ) from exc
 
         pairs = []
+        profiles = []
         for entry in radios_cfg:
             merged = _merge_radio_entry(config, entry)
             rid = merged.pop("_radio_id")
+            if logger.isEnabledFor(logging.DEBUG):
+                logger.debug("Resolved radio %r: %s", rid, _describe_radio_config(merged))
             physical = get_radio_for_board(merged)
             pairs.append((physical, rid))
+            profile = _radio_air_profile(merged, rid)
+            if profile is not None:
+                profiles.append(profile)
 
         default_id = str(default_radio) if default_radio else pairs[0][1]
         radio = FabricRadio(radios=pairs, default_radio_id=default_id)
@@ -887,6 +1740,7 @@ def build_radio_stack(config: dict):
                 "radio_ids": [rid for _, rid in pairs],
                 "default_radio": default_id,
                 "fabric": True,
+                "radio_profiles": profiles,
             }
         )
         return radio, meta
@@ -894,6 +1748,8 @@ def build_radio_stack(config: dict):
     physical = get_radio_for_board(config)
     meta["radio_ids"] = ["radio0"]
     meta["default_radio"] = "radio0"
+    single_profile = _radio_air_profile(normalize_modem_config(config, warn=False), "radio0")
+    meta["radio_profiles"] = [single_profile] if single_profile is not None else []
 
     if use_fabric:
         try:
@@ -905,12 +1761,15 @@ def build_radio_stack(config: dict):
         rid = str(default_radio or "radio0")
         radio = FabricRadio(radio=physical, radio_id=rid, default_radio_id=rid)
         _apply_fabric_tx_mode(radio.fabric, tx_mode)
+        if single_profile is not None:
+            single_profile = dict(single_profile, radio_id=rid)
         meta.update(
             {
                 "mode": "single_fabric",
                 "radio_ids": [rid],
                 "default_radio": rid,
                 "fabric": True,
+                "radio_profiles": [single_profile] if single_profile is not None else [],
             }
         )
         return radio, meta

@@ -1,7 +1,6 @@
 import asyncio
 import functools
 import logging
-import math
 import os
 import signal
 import socket
@@ -25,6 +24,7 @@ from repeater.companion.utils import (
 from repeater.config import (
     NullRadio,
     build_radio_stack,
+    disconnected_modems,
     load_config,
     resolve_storage_dir,
     save_config,
@@ -50,6 +50,7 @@ from repeater.neighbors_publisher import NeighborsPublisher
 from repeater.packet_router import PacketRouter
 from repeater.region_map_builder import build_region_map, resolve_default_scope_key
 from repeater.sensors import SensorManager
+from repeater.sensors.voltage import battery_voltage_mv
 from repeater.utils_packet import create_scoped_advert_packet
 from repeater.web.http_server import HTTPStatsServer, _log_buffer
 
@@ -340,17 +341,6 @@ class RepeaterDaemon:
 
         logger.info(f"Initializing repeater: {self.config['repeater']['node_name']}")
 
-        try:
-            from repeater.service_utils import ensure_plugin_manager_service
-
-            ok, msg = ensure_plugin_manager_service()
-            if ok:
-                logger.info("Plugin-manager bootstrap: %s", msg)
-            else:
-                logger.warning("Plugin-manager bootstrap: %s", msg)
-        except Exception as exc:  # pragma: no cover - defensive safeguard
-            logger.warning("Plugin-manager bootstrap check raised an exception: %s", exc)
-
         # -----------------------------------------------
         # Get the actual Network IP Address
         try:
@@ -391,11 +381,14 @@ class RepeaterDaemon:
                 meta = getattr(self, "radio_stack_meta", {}) or {}
                 if meta.get("fabric"):
                     logger.info(
-                        "RF fabric active: mode=%s radios=%s default=%s tx_mode=%s",
+                        "RF fabric active: mode=%s radios=%s default=%s tx_mode=%s "
+                        "repeat_on_ingress=%s origin_tx=%s",
                         meta.get("mode"),
                         meta.get("radio_ids"),
                         meta.get("default_radio"),
                         meta.get("tx_mode"),
+                        meta.get("repeat_on_ingress"),
+                        meta.get("origin_tx"),
                     )
 
                 # Physical radios for per-device setup (CAD, event loop).
@@ -597,6 +590,9 @@ class RepeaterDaemon:
             if self.repeater_handler and self.repeater_handler.storage:
                 self.repeater_handler.storage.advert_stats_getter = (
                     self.advert_helper.get_rate_limit_stats
+                )
+                self.repeater_handler.storage.modem_status_getter = lambda: disconnected_modems(
+                    self.config, self.radio
                 )
 
             # Set up discovery handler if enabled
@@ -855,6 +851,11 @@ class RepeaterDaemon:
             else self.config.get("radio", {})
         )
         settings = dict(config) if isinstance(config, dict) else {}
+        # The handler's live snapshot omits deployment-specific power limits.
+        limit_keys = ("max_tx_power_dbm", "max_tx_power")
+        configured = self.config.get("radio", {})
+        if isinstance(configured, dict) and not any(key in settings for key in limit_keys):
+            settings.update({key: configured[key] for key in limit_keys if key in configured})
         radio = self.radio
         if radio is None:
             return settings
@@ -869,6 +870,10 @@ class RepeaterDaemon:
             value = getattr(radio, attr, None)
             if value is not None:
                 settings[config_key] = value
+        actual_power = getattr(radio, "tx_power_actual", None)
+        if isinstance(actual_power, int):
+            settings["tx_power_requested"] = settings.get("tx_power")
+            settings["tx_power"] = actual_power
         return settings
 
     def _get_companion_max_tx_power_dbm(self):
@@ -1129,6 +1134,42 @@ class RepeaterDaemon:
             len(channel_rows),
             channel_count,
         )
+
+    async def remove_companion(self, public_key: str) -> bool:
+        """Stop a deleted companion's runtime; its stored contacts and messages stay.
+
+        The reverse of add_companion_from_config, in the shutdown's order: its
+        frame servers, its flood-copy feed, its bridge, then its name and hash
+        slot, so a companion re-created with the same name or key loads live
+        rather than after a restart. Returns whether a bridge was running for
+        this key; with none, the config may hold a key the runtime never loaded.
+        """
+        key = bytes.fromhex(public_key)
+        companion_hash = key[0]
+        bridge = self.companion_bridges.get(companion_hash)
+        if bridge is not None:
+            if bridge.get_public_key() != key:
+                raise ValueError("Companion bridge public key does not match")
+            # Unlisted before the awaits below yield, so the router and the raw
+            # RX push stop handing it packets while it closes.
+            del self.companion_bridges[companion_hash]
+            for server in list(self.companion_frame_servers):
+                if server.bridge is bridge:
+                    self.companion_frame_servers.remove(server)
+                    await server.stop()
+            if self.dispatcher:
+                self.dispatcher.remove_raw_packet_subscriber(bridge.note_flood_copy)
+            # retire() rather than stop(): it also ends the bridge's history writer.
+            retire = getattr(bridge, "retire", None)
+            await (retire() if callable(retire) else bridge.stop())
+
+        if self.identity_manager:
+            for name, (identity, _cfg, identity_type) in list(
+                self.identity_manager.named_identities.items()
+            ):
+                if identity_type == "companion" and identity.get_public_key() == key:
+                    self.identity_manager.unregister_identity(name)
+        return bridge is not None
 
     async def add_companion_from_config(self, comp_config: dict) -> None:
         """
@@ -1414,8 +1455,28 @@ class RepeaterDaemon:
             except Exception as e:
                 logger.debug("Push trace data to companion: %s", e)
 
+    def _unregister_identity_everywhere(self, identity) -> None:
+        """Stop every packet helper answering for ``identity``.
+
+        For a deleted room, or a room's old key after a key change: without
+        this the old key keeps answering logins and requests until a restart.
+        """
+        for helper in (self.login_helper, self.text_helper, self.protocol_request_helper):
+            if helper is not None and hasattr(helper, "unregister_identity"):
+                try:
+                    helper.unregister_identity(identity)
+                except Exception as e:
+                    logger.error(
+                        f"Failed to unregister an identity from {type(helper).__name__}: {e}"
+                    )
+
     def _register_identity_everywhere(
-        self, name: str, identity, config: dict, identity_type: str
+        self,
+        name: str,
+        identity,
+        config: dict,
+        identity_type: str,
+        previous_name: str | None = None,
     ) -> bool:
         """
         Register an identity with the manager and all helpers in one place.
@@ -1441,6 +1502,7 @@ class RepeaterDaemon:
                 identity=identity,
                 identity_type=identity_type,
                 radio_config=self.config.get("radio", {}),
+                previous_name=previous_name,
             )
 
         if self.protocol_request_helper:
@@ -1502,6 +1564,7 @@ class RepeaterDaemon:
             stats["sensors"] = self.sensor_manager.get_summary()
 
         stats["radio_status"] = self.radio_status
+        stats["modem_disconnected"] = disconnected_modems(self.config, self.radio)
         if self.radio_error:
             stats["radio_error"] = self.radio_error
 
@@ -1525,8 +1588,8 @@ class RepeaterDaemon:
         MeshCore companion clients show the battery of the device they are
         connected to. A Python repeater has no battery of its own, but a sensor
         plug-in often reports one -- an attached UPS HAT, or the battery of an
-        openHop modem the repeater is driving -- so surface the first sensor
-        publishing a usable voltage instead of always reporting 0.
+        openHop modem the repeater is driving. Prefer a usable battery reading,
+        then fall back to a sensor's bus voltage, as remote status does.
 
         Returns 0 when nothing is available, which is what clients already
         expect for a mains-powered node.
@@ -1539,34 +1602,7 @@ class RepeaterDaemon:
             logger.debug("companion battery lookup failed", exc_info=True)
             return 0
 
-        for reading in readings:
-            if not isinstance(reading, dict) or not reading.get("ok"):
-                continue
-            data = reading.get("data")
-            if not isinstance(data, dict):
-                continue
-
-            millivolts = data.get("battery_voltage_mv")
-            if millivolts is None:
-                volts = data.get("battery_voltage_v")
-                if volts is None:
-                    continue
-                try:
-                    millivolts = float(volts) * 1000.0
-                except (TypeError, ValueError):
-                    continue
-            try:
-                millivolts = float(millivolts)
-            except (TypeError, ValueError, OverflowError):
-                continue
-            if not math.isfinite(millivolts):
-                continue
-            millivolts = round(millivolts)
-
-            # The core-stats frame packs battery_mv as an unsigned 16-bit int.
-            if 0 < millivolts <= 0xFFFF:
-                return millivolts
-        return 0
+        return battery_voltage_mv(readings)
 
     async def _get_companion_stats(self, stats_type: int) -> dict:
         """Return stats dict for companion CMD_GET_STATS (format expected by frame_server + meshcore_py)."""
@@ -1579,8 +1615,11 @@ class RepeaterDaemon:
         if not self.repeater_handler:
             return {}
         engine = self.repeater_handler
-        airtime = engine.airtime_mgr.get_stats()
-        uptime_secs = int(time.time() - engine.start_time)
+        # The node's airtime, not the default radio's channel: a bridge reports
+        # the time it spent on air, however many radios it spent it on.
+        airtime_stats = getattr(engine, "airtime_stats", None)
+        airtime = airtime_stats() if callable(airtime_stats) else engine.airtime_mgr.get_stats()
+        uptime_secs = int(engine.uptime_seconds)
         queue_len = 0
         for bridge in getattr(self, "companion_bridges", {}).values():
             queue_len += getattr(getattr(bridge, "message_queue", None), "count", 0) or 0

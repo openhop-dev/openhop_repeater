@@ -13,10 +13,13 @@ from openhop_core.node.handlers.protocol_request import ProtocolRequestHandler
 from openhop_core.node.handlers.protocol_response import ProtocolResponseHandler
 from openhop_core.node.handlers.text import TextMessageHandler
 from openhop_core.node.handlers.trace import TraceHandler
+from openhop_core.protocol import Packet
 from openhop_core.protocol.constants import (
     PAYLOAD_TYPE_GRP_DATA,
     PAYLOAD_TYPE_GRP_TXT,
     PH_ROUTE_MASK,
+    PH_TYPE_MASK,
+    PH_TYPE_SHIFT,
     ROUTE_TYPE_DIRECT,
     ROUTE_TYPE_TRANSPORT_DIRECT,
 )
@@ -60,6 +63,35 @@ def _is_direct_intermediate_hop(packet) -> bool:
     return route in (ROUTE_TYPE_DIRECT, ROUTE_TYPE_TRANSPORT_DIRECT) and not _is_direct_final_hop(
         packet
     )
+
+
+def _unwrap_multipart_ack(packet):
+    """Return the ACK carried by a MULTIPART ACK wrapper as its own packet, or None.
+
+    Mirrors MeshCore Mesh.cpp's PAYLOAD_TYPE_MULTIPART case: the inner packet keeps
+    the wrapper's route and path and drops the 1-byte remaining/type prefix. The
+    header's payload type is rewritten to ACK so companion bridges dispatch it to
+    their ACK handler; firmware skips that step only because it calls onAckRecv
+    directly.
+    """
+    payload = bytes(getattr(packet, "payload", b"") or b"")
+    if len(payload) < 5 or (payload[0] & 0x0F) != AckHandler.payload_type():
+        return None
+    inner = Packet()
+    inner.header = (packet.header & ~(PH_TYPE_MASK << PH_TYPE_SHIFT)) | (
+        AckHandler.payload_type() << PH_TYPE_SHIFT
+    )
+    inner.path_len = packet.path_len
+    inner.path = bytearray(packet.path)
+    inner.payload = bytearray(payload[1:])
+    inner.payload_len = len(inner.payload)
+    inner.transport_codes = list(packet.transport_codes)
+    inner._snr = getattr(packet, "_snr", 0)
+    inner._rssi = getattr(packet, "_rssi", 0)
+    inner._rx_radio_id = getattr(packet, "_rx_radio_id", None)
+    inner._injected_for_tx = getattr(packet, "_injected_for_tx", False)
+    inner._injected_origin_hash = getattr(packet, "_injected_origin_hash", None)
+    return inner
 
 
 def _is_expected_drop_reason(reason) -> bool:
@@ -310,7 +342,10 @@ class PacketRouter:
         """
         delivered = False
         authenticated = False
-        for bridge in bridges.values():
+        # A snapshot: ``bridges`` can be the daemon's live dict, and a companion
+        # added or deleted during the await below would otherwise end the loop
+        # with "dictionary changed size during iteration".
+        for bridge in list(bridges.values()):
             try:
                 result = await bridge.process_received_packet(packet)
             except Exception as e:
@@ -399,6 +434,9 @@ class PacketRouter:
         origin_hash=None,
         ack_timeout_s: float = 5.0,
     ):
+        dispatcher = getattr(self.daemon, "dispatcher", None)
+        wait_crc = None
+        ack_reservation = None
         try:
             metadata = {
                 "rssi": getattr(packet, "rssi", 0) or getattr(packet, "_rssi", 0),
@@ -417,13 +455,34 @@ class PacketRouter:
             # matching Packet slot fails before transmitting rather than after.
             packet._injected_origin_hash = origin_hash
 
+            ptype = getattr(packet, "get_payload_type", lambda: None)()
+            if (
+                wait_for_ack
+                and ptype not in {AckHandler.payload_type(), AdvertHandler.payload_type()}
+                and dispatcher is not None
+                and hasattr(dispatcher, "wait_for_ack")
+            ):
+                wait_crc = expected_crc if expected_crc is not None else packet.get_crc()
+                ack_reservation = self._reserve_ack(dispatcher, wait_crc)
+
             # Serialize injects so one local TX completes before the next runs
             # (avoids duty-cycle or dispatcher races where a later packet goes out first)
             async with self._inject_lock:
                 # Use local_transmission=True to bypass forwarding logic
                 sent = await self.daemon.repeater_handler(packet, metadata, local_transmission=True)
             if not sent:
-                logger.warning("Injected packet failed local transmission")
+                mode = (self.daemon.config.get("repeater") or {}).get("mode", "forward")
+                if mode == "no_tx":
+                    # The engine refuses every local TX in no_tx mode. Say so, otherwise the
+                    # only symptom is a generic warning and companions that silently stop
+                    # reaching the mesh (the mode is persisted, so it survives restarts).
+                    logger.warning(
+                        "Injected packet not transmitted: repeater mode is 'no_tx' "
+                        "(all TX disabled, companions included). Set mode to "
+                        "'forward' or 'monitor' to transmit again."
+                    )
+                else:
+                    logger.warning("Injected packet failed local transmission")
                 return False
 
             # Mark so when this packet is dequeued we don't pass to engine again (avoid double-send / double-count)
@@ -459,41 +518,32 @@ class PacketRouter:
             # is enforced once in _companion_bridges_for_packet via the tag set above.
             await self.enqueue(packet)
 
-            if wait_for_ack:
-                ptype = getattr(packet, "get_payload_type", lambda: None)()
-                if ptype not in {
-                    AckHandler.payload_type(),
-                    AdvertHandler.payload_type(),
-                }:
-                    dispatcher = getattr(self.daemon, "dispatcher", None)
-                    if dispatcher and hasattr(dispatcher, "wait_for_ack"):
-                        try:
-                            wait_crc = (
-                                expected_crc if expected_crc is not None else packet.get_crc()
-                            )
-                            wait_timeout = (
-                                float(ack_timeout_s)
-                                if isinstance(ack_timeout_s, (int, float)) and ack_timeout_s > 0
-                                else 5.0
-                            )
-                            ack_ok = await dispatcher.wait_for_ack(wait_crc, timeout=wait_timeout)
-                            if not ack_ok:
-                                logger.warning(
-                                    "Injected packet ACK timeout (crc=%08X, timeout=%.1fs)",
-                                    wait_crc,
-                                    wait_timeout,
-                                )
-                                return False
-                        except Exception as e:
-                            logger.warning("Injected packet ACK wait failed: %s", e)
-                            return False
+            if wait_crc is not None:
+                try:
+                    wait_timeout = (
+                        float(ack_timeout_s)
+                        if isinstance(ack_timeout_s, (int, float)) and ack_timeout_s > 0
+                        else 5.0
+                    )
+                    ack_ok = await self._await_injected_ack(
+                        dispatcher, wait_crc, ack_reservation, wait_timeout
+                    )
+                    if not ack_ok:
+                        logger.warning(
+                            "Injected packet ACK timeout (crc=%08X, timeout=%.1fs)",
+                            wait_crc,
+                            wait_timeout,
+                        )
+                        return False
+                except Exception as e:
+                    logger.warning("Injected packet ACK wait failed: %s", e)
+                    return False
 
             packet_len = len(packet.payload) if packet.payload else 0
             logger.debug(
                 f"Injected packet processed by engine as local transmission ({packet_len} bytes)"
             )
             # Log protocol REQ (e.g. status/telemetry) so we can confirm target node
-            ptype = getattr(packet, "get_payload_type", lambda: None)()
             if (
                 ptype == ProtocolRequestHandler.payload_type()
                 and packet.payload
@@ -509,11 +559,49 @@ class PacketRouter:
         except Exception as e:
             logger.error(f"Error injecting packet through engine: {e}")
             return False
+        finally:
+            if ack_reservation is not None:
+                self._release_ack_reservation(dispatcher, wait_crc, ack_reservation)
+
+    @staticmethod
+    def _reserve_ack(dispatcher, crc):
+        """Register the send's one ACK waiter before its first physical TX.
+
+        With Fabric fan-out the reply can arrive on one radio while another is
+        still transmitting or waiting out a link outage, which can outlast the
+        dispatcher's cache of unclaimed ACKs (5 s). A waiter registered up
+        front catches the ACK however long the remaining sends take.
+        """
+        expect = getattr(dispatcher, "expect_ack", None)
+        release = getattr(dispatcher, "_discard_ack_waiter", None)
+        if not (callable(expect) and callable(release)):
+            return None
+        return expect(crc)
+
+    @staticmethod
+    def _release_ack_reservation(dispatcher, crc, reservation) -> None:
+        """Drop a reservation; a no-op once the ACK path has already claimed it."""
+        release = getattr(dispatcher, "_discard_ack_waiter", None)
+        if callable(release):
+            release(crc, reservation)
+
+    async def _await_injected_ack(self, dispatcher, crc, reservation, timeout: float) -> bool:
+        """Wait for the injected send's single logical ACK, from any radio."""
+        if reservation is not None:
+            # The ACK may already have arrived while the send was in progress.
+            if reservation.is_set() is True:
+                return True
+            # Hand over to the timed wait with no await in between, so exactly one
+            # waiter is registered for the CRC at any moment and nothing slips
+            # through the gap.
+            self._release_ack_reservation(dispatcher, crc, reservation)
+        return await dispatcher.wait_for_ack(crc, timeout=timeout)
 
     async def _process_queue(self):
         while self.running:
             try:
-                packet = await asyncio.wait_for(self.queue.get(), timeout=0.1)
+                # stop() cancels this task, so an idle router can simply wait.
+                packet = await self.queue.get()
                 # Drop early if the in-flight cap is reached.  This is a last-resort
                 # safety valve — under normal operation LoRa airtime and the duty-cycle
                 # gate keep _in_flight well below _max_in_flight.
@@ -531,8 +619,6 @@ class PacketRouter:
                 task = asyncio.create_task(self._route_packet(packet))
                 self._route_tasks.add(task)
                 task.add_done_callback(self._on_route_done)
-            except asyncio.TimeoutError:
-                continue
             except Exception as e:
                 logger.error(f"Router error: {e}", exc_info=True)
 
@@ -566,6 +652,12 @@ class PacketRouter:
                 if len(getattr(packet, "payload", b"")) >= 4:
                     ack_crc = int.from_bytes(packet.payload[:4], "little")
                     await self._register_ack_with_dispatcher(ack_crc, "ACK")
+                    # Firmware calls onAckRecv here before checking whether this
+                    # node is the next hop, so a co-hosted companion that sent the
+                    # message is confirmed by the ACK it overhears on the way back.
+                    # Engine forwarding is unaffected.
+                    companion_bridges = self._companion_bridges_for_packet(packet, metadata)
+                    await self._fan_out_to_bridges(packet, companion_bridges, context="ACK")
 
         # Route to specific handlers for parsing only
         elif payload_type == TraceHandler.payload_type():
@@ -652,12 +744,14 @@ class PacketRouter:
 
         elif payload_type == MultipartAckHandler.payload_type():
             # MULTIPART ACK wrapper: low nibble of first byte is embedded payload type.
-            if (
-                len(getattr(packet, "payload", b"")) >= 5
-                and (packet.payload[0] & 0x0F) == AckHandler.payload_type()
-            ):
-                ack_crc = int.from_bytes(packet.payload[1:5], "little")
+            # Bridges have no MULTIPART handler, so hand them the unwrapped ACK.
+            # Policy and origin exclusion are decided on the received wrapper.
+            inner_ack = _unwrap_multipart_ack(packet)
+            if inner_ack is not None:
+                ack_crc = int.from_bytes(inner_ack.payload[:4], "little")
                 await self._register_ack_with_dispatcher(ack_crc, "multi-ACK")
+                companion_bridges = self._companion_bridges_for_packet(packet, metadata)
+                await self._fan_out_to_bridges(inner_ack, companion_bridges, context="multi-ACK")
 
         elif payload_type == TextMessageHandler.payload_type():
             # Same one-byte dest-hash collision handling as the login path above:

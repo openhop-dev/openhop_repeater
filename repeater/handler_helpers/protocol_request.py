@@ -29,6 +29,8 @@ from openhop_core.protocol.cayenne_lpp import (
 )
 from openhop_core.protocol.constants import TELEM_PERM_ENVIRONMENT
 
+from repeater.sensors.voltage import battery_voltage_mv
+
 logger = logging.getLogger("ProtocolRequestHelper")
 
 
@@ -100,6 +102,15 @@ class ProtocolRequestHelper:
 
         logger.info(f"Registered protocol request handler for '{name}': hash=0x{hash_byte:02X}")
 
+    def unregister_identity(self, identity) -> bool:
+        """Stop answering requests for ``identity`` (deleted, or given a new key)."""
+        pubkey = identity.get_public_key()
+        entry = self.handlers.get(pubkey[0])
+        if entry is not None and entry["identity"].get_public_key() == pubkey:
+            del self.handlers[pubkey[0]]
+            return True
+        return False
+
     def _create_acl_contacts_wrapper(self, acl):
         """Create contacts wrapper from ACL."""
 
@@ -170,15 +181,11 @@ class ProtocolRequestHelper:
         # uint16 err_events, int16 last_snr (×4), uint16 n_direct_dups, n_flood_dups,
         # uint32 total_rx_air_time_secs, n_recv_errors  → 56 bytes
 
-        # Battery Readings: uses first configured sensor that reports bus/pack voltage.
+        # Use the same battery-first, bus-fallback selection as companion status.
         readings = self._get_sensor_readings()
-        batt = int(min(max(self._battery_voltage(readings) * 1000, 0), 0xFFFF))
+        batt = battery_voltage_mv(readings)
 
-        # Uptime: use engine start_time when available (fixes wrong "20521 days" from time.time())
-        if self.engine and hasattr(self.engine, "start_time"):
-            total_up_time_secs = int(time.time() - self.engine.start_time)
-        else:
-            total_up_time_secs = 0
+        total_up_time_secs = int(getattr(self.engine, "uptime_seconds", 0))
 
         # Radio: noise floor, last RSSI, last SNR (firmware stores SNR × 4)
         if self.radio:
@@ -211,12 +218,26 @@ class ProtocolRequestHelper:
         total_air_time_secs = 0
         total_rx_air_time_secs = 0
         if self.engine:
-            am = getattr(self.engine, "airtime_mgr", None) or getattr(
-                self.engine, "airtime_manager", None
-            )
-            if am is not None:
-                total_air_time_secs = int(getattr(am, "total_airtime_ms", 0) or 0) // 1000
-                total_rx_air_time_secs = int(getattr(am, "total_rx_airtime_ms", 0) or 0) // 1000
+            # The whole node's airtime, not the default radio's channel: this is
+            # the MeshCore wire field other nodes read, and a bridge that
+            # reported one of its two radios would be under-stating itself.
+            stats = None
+            node_stats = getattr(self.engine, "airtime_stats", None)
+            if callable(node_stats):
+                try:
+                    stats = node_stats()
+                except Exception:
+                    stats = None
+            if stats:
+                total_air_time_secs = int(stats.get("total_airtime_ms", 0) or 0) // 1000
+                total_rx_air_time_secs = int(stats.get("total_rx_airtime_ms", 0) or 0) // 1000
+            else:
+                am = getattr(self.engine, "airtime_mgr", None) or getattr(
+                    self.engine, "airtime_manager", None
+                )
+                if am is not None:
+                    total_air_time_secs = int(getattr(am, "total_airtime_ms", 0) or 0) // 1000
+                    total_rx_air_time_secs = int(getattr(am, "total_rx_airtime_ms", 0) or 0) // 1000
 
         # Routing stats (flood/direct and dups - from engine when available)
         n_sent_flood = getattr(self.engine, "sent_flood_count", 0) if self.engine else 0
@@ -225,7 +246,15 @@ class ProtocolRequestHelper:
         n_recv_direct = getattr(self.engine, "recv_direct_count", 0) if self.engine else 0
         n_direct_dups = getattr(self.engine, "direct_dup_count", 0) if self.engine else 0
         n_flood_dups = getattr(self.engine, "flood_dup_count", 0) if self.engine else 0
-        n_recv_errors = int(getattr(self.radio, "crc_error_count", 0) or 0) if self.radio else 0
+        # Via the engine, so this reports the whole node: on a bridge, reading
+        # self.radio answers for the default endpoint only and a deaf backhaul
+        # never reaches the client asking for status.
+        n_recv_errors = 0
+        node_crc_errors = getattr(self.engine, "get_crc_error_count", None) if self.engine else None
+        if callable(node_crc_errors):
+            n_recv_errors = int(node_crc_errors() or 0)
+        elif self.radio:
+            n_recv_errors = int(getattr(self.radio, "crc_error_count", 0) or 0)
 
         # Pack 56-byte RepeaterStats (layout matches firmware)
         stats = struct.pack(
@@ -319,18 +348,8 @@ class ProtocolRequestHelper:
 
     @staticmethod
     def _battery_voltage(readings) -> float:
-        """First configured sensor's pack/bus voltage, else 0.0 V."""
-        for reading in readings:
-            if not reading.get("ok"):
-                continue
-            data = reading.get("data") or {}
-            voltage = data.get("bus_voltage_v")
-            if voltage is not None:
-                try:
-                    return float(voltage)
-                except (TypeError, ValueError):
-                    continue
-        return 0.0
+        """Use the same battery/bus selection as companion status, in volts."""
+        return battery_voltage_mv(readings) / 1000.0
 
     @staticmethod
     def _encode_power_reading(channel: int, reading) -> bytes:

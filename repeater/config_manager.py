@@ -1,4 +1,5 @@
 import copy
+import errno
 import logging
 import os
 import stat
@@ -35,13 +36,16 @@ class ConfigManager:
 
     def _get_live_radio_snapshot(self) -> Dict[str, Any]:
         radio_cfg = self.config.get("radio", {}) or {}
-        return {
+        snapshot = {
             "frequency": int(radio_cfg.get("frequency", 0) or 0),
             "bandwidth": int(radio_cfg.get("bandwidth", 0) or 0),
             "spreading_factor": int(radio_cfg.get("spreading_factor", 0) or 0),
             "coding_rate": int(radio_cfg.get("coding_rate", 0) or 0),
             "tx_power": int(radio_cfg.get("tx_power", 0) or 0),
         }
+        if "preamble_length" in radio_cfg:
+            snapshot["preamble_length"] = int(radio_cfg["preamble_length"])
+        return snapshot
 
     def _sync_repeater_handler_radio_config(self, radio_cfg: Dict[str, Any]) -> None:
         repeater_handler = getattr(self.daemon, "repeater_handler", None)
@@ -81,6 +85,301 @@ class ConfigManager:
 
         return False
 
+    def default_physical_radio(self):
+        """The default radio's hardware object, unwrapped from Fabric/adapters.
+
+        Mesh CLI hardware commands act on this radio only: a multi-radio node can
+        mix boards with different front ends, so one global setting is ill-defined.
+        """
+        radio = getattr(self.daemon, "radio", None)
+        root = getattr(radio, "_radio", radio)
+        fabric = getattr(root, "fabric", None)
+        radios = getattr(fabric, "radios", None)
+        if radios:
+            return radios.get(getattr(fabric, "default_radio_id", None))
+        return root
+
+    def _default_radio_entry(self) -> Optional[dict]:
+        radios_cfg = self.config.get("radios")
+        if not isinstance(radios_cfg, list) or not radios_cfg:
+            return None
+        fabric_cfg = (
+            self.config.get("fabric") if isinstance(self.config.get("fabric"), dict) else {}
+        )
+        default_id = fabric_cfg.get("default_radio") or fabric_cfg.get("default_radio_id")
+        for entry in radios_cfg:
+            if isinstance(entry, dict) and default_id is not None:
+                if str(entry.get("id") or entry.get("radio_id")) == str(default_id):
+                    return entry
+        return radios_cfg[0] if isinstance(radios_cfg[0], dict) else None
+
+    def _radio_section(self, name: str) -> dict:
+        """The named transport mapping the default radio is built from, for writing.
+
+        A ``radios[]`` entry that inherits the top-level section gets its own copy
+        first, so a CLI change to the default radio does not leak into other
+        radios that share that section on the next restart.
+        """
+        top = self.config.get(name)
+        if not isinstance(top, dict):
+            top = self.config[name] = {}
+        entry = self._default_radio_entry()
+        if entry is None:
+            return top
+        if not isinstance(entry.get(name), dict):
+            entry[name] = dict(top)
+        return entry[name]
+
+    def default_kiss_section(self) -> dict:
+        """The ``kiss`` mapping the default radio is built from, for writing."""
+        return self._radio_section("kiss")
+
+    def default_frontend_section(self) -> dict:
+        """The kiss, modem_tcp, or modem_usb mapping the default radio reads."""
+        from repeater.config import frontend_section_name
+
+        return self._radio_section(frontend_section_name(self._default_radio_board_config()))
+
+    def _default_radio_board_config(self) -> dict:
+        entry = self._default_radio_entry()
+        if entry is None:
+            return self.config
+        from repeater.config import _merge_radio_entry
+
+        return _merge_radio_entry(self.config, entry)
+
+    # KISS front-end config key -> KissModemWrapper capability check
+    KISS_FRONTEND_CONTROLS = {
+        "agc_reset_interval_seconds": "supports_agc_reset_control",
+        "fem_rx_gain": "supports_fem_rx_gain",
+        "fem_tx_gain": "supports_fem_tx_gain",
+        "rx_boosted_gain": "supports_rx_boosted_gain",
+    }
+
+    @staticmethod
+    def _radio_supports(radio, check: str) -> bool:
+        # An openhop-core that predates a control has no method for it.
+        method = getattr(radio, check, None)
+        return bool(method()) if callable(method) else False
+
+    def _kiss_frontend_radio(self):
+        radio = self.default_physical_radio()
+        return radio if callable(getattr(radio, "set_agc_reset_interval", None)) else None
+
+    _FRONTEND_SNAPSHOT_KEYS = ("kiss", "modem_tcp", "modem_usb", "radios")
+
+    def persist_default_kiss_settings(self, updates: Dict[str, Any]) -> bool:
+        """Save settings the modem has already applied into the default radio's section.
+
+        KISS radios write ``kiss:``. OpenHop modems write ``modem_tcp:`` or
+        ``modem_usb:``. On a failed save the in-memory config is restored, so a
+        later unrelated save cannot persist them. The modem keeps running the
+        values until restart.
+        """
+        with _CONFIG_WRITE_LOCK:
+            snapshot = {
+                k: copy.deepcopy(self.config[k])
+                for k in self._FRONTEND_SNAPSHOT_KEYS
+                if k in self.config
+            }
+            repeater_cfg = self.config.get("repeater")
+            repeater_cfg = repeater_cfg if isinstance(repeater_cfg, dict) else {}
+            legacy = repeater_cfg.get("agc_reset_interval")
+
+            self.default_frontend_section().update(updates)
+            if "agc_reset_interval_seconds" in updates:
+                repeater_cfg.pop("agc_reset_interval", None)  # legacy location
+            if self.save_to_file():
+                return True
+
+            for k in self._FRONTEND_SNAPSHOT_KEYS:
+                if k in snapshot:
+                    self.config[k] = snapshot[k]
+                else:
+                    self.config.pop(k, None)
+            if legacy is not None:
+                repeater_cfg["agc_reset_interval"] = legacy
+            return False
+
+    def kiss_frontend_status(self) -> Dict[str, Any]:
+        """Front-end controls of the default radio, read from the modem.
+
+        ``configured`` is what the config asks for (absent = board default);
+        ``running`` is what the modem reports now.
+        """
+        from repeater.config import agc_reset_interval_limits, radio_frontend_config
+
+        board_config = self._default_radio_board_config()
+        radio_type = board_config.get("radio_type")
+        radio = self._kiss_frontend_radio()
+        supports = {key: False for key in self.KISS_FRONTEND_CONTROLS}
+        running: Dict[str, Any] = {}
+        limits: Dict[str, Any] = {}
+        if radio is not None:
+            for key, check in self.KISS_FRONTEND_CONTROLS.items():
+                supports[key] = self._radio_supports(radio, check)
+            if supports["agc_reset_interval_seconds"]:
+                agc_limits = agc_reset_interval_limits(radio)
+                if agc_limits is not None:
+                    limits["agc_reset_interval_seconds"] = agc_limits
+                interval = radio.get_agc_reset_interval()
+                if interval is not None:
+                    running["agc_reset_interval_seconds"] = interval
+            if supports["fem_rx_gain"] or supports["fem_tx_gain"]:
+                state = radio.get_fem_state() or {}
+                for key in ("rx_gain", "tx_gain"):
+                    if state.get(key) is not None:
+                        running[f"fem_{key}"] = state[key]
+            if supports["rx_boosted_gain"]:
+                boosted = radio.get_rx_boosted_gain()
+                if boosted is not None:
+                    running["rx_boosted_gain"] = boosted
+        return {
+            "available": radio is not None,
+            "radio_type": str(radio_type).lower().strip() if radio_type is not None else None,
+            "limits": limits,
+            "supports": supports,
+            "running": running,
+            "configured": radio_frontend_config(board_config),
+        }
+
+    def apply_kiss_frontend(self, updates: Dict[str, Any]) -> Dict[str, Any]:
+        """Apply front-end settings to the default radio, then persist what it confirmed.
+
+        ``updates`` must already be validated (AGC 0-3600 int, gains bools). The
+        radio may still reject a value outside its own range. Returns
+        ``{"applied": {...}, "errors": {key: reason}}``; a failed save is reported
+        under the ``"save"`` error key.
+        """
+        from repeater.config import agc_reset_interval_error
+
+        radio = self._kiss_frontend_radio()
+        applied: Dict[str, Any] = {}
+        errors: Dict[str, str] = {}
+        for key in updates:
+            check = self.KISS_FRONTEND_CONTROLS[key]
+            if radio is None or not self._radio_supports(radio, check):
+                errors[key] = "unsupported"
+
+        agc = updates.get("agc_reset_interval_seconds")
+        if agc is not None and "agc_reset_interval_seconds" not in errors:
+            error = agc_reset_interval_error(radio, agc)
+            if error:
+                errors["agc_reset_interval_seconds"] = error
+            else:
+                try:
+                    effective = radio.set_agc_reset_interval(agc)
+                except ValueError:
+                    effective = None
+                if effective is None:
+                    errors["agc_reset_interval_seconds"] = "radio did not apply setting"
+                else:
+                    applied["agc_reset_interval_seconds"] = effective
+
+        fem = {
+            key[4:]: updates[key]
+            for key in ("fem_rx_gain", "fem_tx_gain")
+            if key in updates and key not in errors
+        }
+        if fem:
+            state = radio.set_fem_state(**fem) or {}
+            for key, value in fem.items():
+                if state.get(key) == value:
+                    applied[f"fem_{key}"] = value
+                else:
+                    errors[f"fem_{key}"] = "radio did not apply setting"
+
+        boosted = updates.get("rx_boosted_gain")
+        if boosted is not None and "rx_boosted_gain" not in errors:
+            if radio.set_rx_boosted_gain(boosted) == boosted:
+                applied["rx_boosted_gain"] = boosted
+            else:
+                # Refused while a packet was on air, or the radio read back otherwise.
+                errors["rx_boosted_gain"] = "radio did not apply setting"
+
+        if applied and not self.persist_default_kiss_settings(applied):
+            errors["save"] = "applied to radio but failed to save config"
+        return {"applied": applied, "errors": errors}
+
+    def _apply_live_kiss_hardware_config(self) -> bool:
+        """Push changed AGC/FEM/boosted-gain settings to the default radio.
+
+        Compares against what the modem has confirmed on this link, so an
+        unrelated section update does not resend settings (which would also
+        restart the modem's AGC countdown) while a setting that failed or was
+        unsupported at startup is still retried. The radio's own effective
+        interval is the match, so a KISS value of 10 already running as 8 is
+        not sent again and an OpenHop modem value of 30 is not treated as 28.
+        Returns False when a configured setting could not be applied.
+        """
+        from repeater.config import agc_reset_interval_error, radio_frontend_config
+
+        desired = radio_frontend_config(self._default_radio_board_config())
+        if not desired:
+            return True
+        radio = self.default_physical_radio()
+        if not callable(getattr(radio, "set_agc_reset_interval", None)):
+            # Not a modem (or an openhop-core without the controls): nothing to
+            # apply, as at build time. The legacy repeater key made this common.
+            logger.debug("Default radio has no AGC/FEM controls; skipping %s", desired)
+            return True
+        applied = getattr(radio, "applied_hardware_config", None)
+        applied = applied if isinstance(applied, dict) else {}
+        ok = True
+
+        agc = desired.get("agc_reset_interval_seconds")
+        if agc is not None:
+            normalize = getattr(radio, "effective_agc_reset_interval", None)
+            try:
+                expected = normalize(agc) if callable(normalize) else agc
+            except (TypeError, ValueError):
+                expected = None
+            if expected is None:
+                logger.warning(
+                    "%s",
+                    agc_reset_interval_error(radio, agc)
+                    or f"Invalid AGC reset interval {agc} for this radio",
+                )
+                ok = False
+            elif applied.get("agc_reset_interval_seconds") != expected:
+                if not radio.supports_agc_reset_control():
+                    logger.warning("Modem does not support AGC reset interval control")
+                    ok = False
+                else:
+                    try:
+                        result = radio.set_agc_reset_interval(agc)
+                    except ValueError:
+                        result = None
+                    if result is None:
+                        logger.warning("Failed to apply AGC reset interval %ss", agc)
+                        ok = False
+
+        fem = {}
+        for key in ("fem_rx_gain", "fem_tx_gain"):
+            value = desired.get(key)
+            if value is None or applied.get(key) == value:
+                continue
+            if not self._radio_supports(radio, self.KISS_FRONTEND_CONTROLS[key]):
+                logger.warning("Modem does not support %s", key)
+                ok = False
+                continue
+            fem[key[4:]] = value  # rx_gain / tx_gain
+        if fem:
+            state = radio.set_fem_state(**fem)
+            if state is None or any(state.get(k) != v for k, v in fem.items()):
+                logger.warning("Failed to apply FEM state %s (modem reports %s)", fem, state)
+                ok = False
+
+        boosted = desired.get("rx_boosted_gain")
+        if boosted is not None and applied.get("rx_boosted_gain") != boosted:
+            if not self._radio_supports(radio, "supports_rx_boosted_gain"):
+                logger.warning("Modem does not support RX boosted gain control")
+                ok = False
+            elif radio.set_rx_boosted_gain(boosted) != boosted:
+                logger.warning("Failed to apply RX boosted gain %s", boosted)
+                ok = False
+        return ok
+
     def _apply_live_radio_config(self) -> bool:
         radio = getattr(self.daemon, "radio", None)
         if radio is None:
@@ -90,6 +389,21 @@ class ConfigManager:
         radio_cfg = self._get_live_radio_snapshot()
 
         try:
+            preamble = radio_cfg.get("preamble_length")
+            physical = self.default_physical_radio()
+            physical = getattr(physical, "_radio", physical)
+            previous_preamble = getattr(physical, "preamble_length", None)
+            if preamble is not None and preamble != previous_preamble:
+                setter = getattr(physical, "set_preamble_length", None)
+                if not callable(setter):
+                    logger.info("Preamble change requires a radio restart")
+                    return False
+                if not setter(preamble):
+                    # Modem setters update their cache before sending. Retain the
+                    # old value on rejection so a later apply retries the change.
+                    physical.preamble_length = previous_preamble
+                    return False
+
             if hasattr(radio, "configure_radio"):
                 if hasattr(radio, "radio_config") and isinstance(radio.radio_config, dict):
                     radio.radio_config.update(radio_cfg)
@@ -150,20 +464,43 @@ class ConfigManager:
                         return False
 
             self._sync_repeater_handler_radio_config(radio_cfg)
-            self._refresh_airtime_radio_params()
+            self._refresh_airtime_radio_params(default_radio_applied=True)
             logger.info("Applied live radio configuration to running daemon")
             return True
         except Exception as e:
             logger.error(f"Failed to apply live radio config: {e}", exc_info=True)
             return False
 
-    def _refresh_airtime_radio_params(self) -> None:
+    def _refresh_airtime_radio_params(self, *, default_radio_applied: bool = False) -> None:
+        """Rebuild the duty-cycle budgets after a config change.
+
+        ``default_radio_applied`` says the default radio was just retuned for
+        real. Only that radio can be: a change to any other sits in ``radios[]``
+        marked restart-required. Metering adopts a new modulation only for the
+        radios that actually got one, so an unrelated duty-cycle save cannot
+        quietly start charging a radio at a bandwidth its hardware has not been
+        given yet -- eight times under the truth, on the 62.5 kHz side.
+        """
         repeater_handler = getattr(self.daemon, "repeater_handler", None)
-        airtime_mgr = getattr(repeater_handler, "airtime_mgr", None) if repeater_handler else None
+        if repeater_handler is None:
+            return
+
+        budgets = getattr(repeater_handler, "airtime_budgets", None)
+        if budgets is not None:
+            # Rebuild the container even on a legacy single-radio node because
+            # it owns both the cached modulation and the cached duty-cycle limit.
+            adopt = set()
+            if default_radio_applied:
+                default_id = getattr(budgets, "default_radio_id", None)
+                adopt = {default_id}
+            budgets.refresh(adopt_air_for=adopt)
+            repeater_handler.airtime_mgr = budgets.default
+            return
+
+        airtime_mgr = getattr(repeater_handler, "airtime_mgr", None)
         if airtime_mgr is None or not hasattr(airtime_mgr, "refresh_radio_params"):
             return
-        # Use the full radio section so preamble_length is included; the live
-        # hardware snapshot intentionally omits fields the radio API does not set.
+        # Use the full radio section when refreshing airtime estimates.
         airtime_mgr.refresh_radio_params(self.config.get("radio", {}) or {})
 
     @staticmethod
@@ -255,11 +592,12 @@ class ConfigManager:
                 logger.exception("Failed to save config to %s", self.config_path)
                 return False
 
-    def _persist_config(self, config: dict) -> bool:
+    def _persist_config(self, config: dict, *, normalize_modem: bool = True) -> bool:
         """Write a private candidate; the atomic replace is the commit point."""
         temporary_path = None
         try:
-            normalize_modem_config_in_place(config)
+            if normalize_modem:
+                normalize_modem_config_in_place(config)
             # Follow existing symlinks rather than replacing the link itself.
             path = os.path.realpath(self.config_path)
             directory = os.path.dirname(path)
@@ -283,10 +621,32 @@ class ConfigManager:
                 )
                 f.flush()
                 if previous is not None:
+                    # A new inode can inherit the directory's default ACL. Remove
+                    # attributes absent from the original before restoring mode;
+                    # otherwise chmod may make an inherited named reader effective.
+                    attributes = ()
+                    if all(
+                        hasattr(os, name)
+                        for name in ("listxattr", "getxattr", "setxattr", "removexattr")
+                    ):
+                        try:
+                            attributes = os.listxattr(path)
+                        except OSError as exc:
+                            if exc.errno not in (errno.ENOTSUP, errno.EOPNOTSUPP):
+                                raise
+                            # Filesystem has no xattrs to preserve.
+                        for name in os.listxattr(f.fileno()):
+                            if name not in attributes:
+                                os.removexattr(f.fileno(), name)
                     current = os.fstat(f.fileno())
                     if (current.st_uid, current.st_gid) != (previous.st_uid, previous.st_gid):
                         os.fchown(f.fileno(), previous.st_uid, previous.st_gid)
                     os.fchmod(f.fileno(), stat.S_IMODE(previous.st_mode))
+                    # Ownership and chmod can clear ACL masks/security attributes.
+                    # Apply original xattrs last, before fsync and the commit point;
+                    # any unreadable/unwritable attribute aborts the replacement.
+                    for name in attributes:
+                        os.setxattr(f.fileno(), name, os.getxattr(path, name))
                 os.fsync(f.fileno())
             os.replace(temporary_path, path)
             temporary_path = None
@@ -411,11 +771,20 @@ class ConfigManager:
                 logger.info("radio_type change detected; service restart required")
                 live_update_ok = False
 
+            if "radios" in sections:
+                logger.info("Non-default radio change detected; service restart required")
+                live_update_ok = False
+
             if "kiss" in sections and self._kiss_transport_restart_required():
                 live_update_ok = False
+            elif set(sections) & {"kiss", "modem_tcp", "modem_usb", "repeater"}:
+                # "repeater" carries the legacy agc_reset_interval key.
+                live_update_ok = self._apply_live_kiss_hardware_config() and live_update_ok
 
             if "radio" in sections:
                 live_update_ok = self._apply_live_radio_config() and live_update_ok
+            elif "duty_cycle" in sections:
+                self._refresh_airtime_radio_params()
 
             if "http" in sections:
                 live_update_ok = self._apply_live_http_config() and live_update_ok

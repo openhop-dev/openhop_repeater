@@ -50,7 +50,7 @@ class _DummyDaemon:
     def __init__(self):
         self.local_identity = _DummyIdentity()
         self.repeater_handler = type(
-            "RH", (), {"start_time": time.time() - 60, "policy_engine": None}
+            "RH", (), {"start_time": time.time() - 60, "uptime_seconds": 60, "policy_engine": None}
         )()
         self.sensor_manager = None
 
@@ -237,6 +237,21 @@ def test_build_inform_payload_contains_expected_fields():
     assert payload["settings"]["repeater"]["identity_key"] == "<redacted>"
     assert payload["settings"]["glass"]["mqtt_password"] == "<redacted>"
     assert payload["command_results"][0]["command_id"] == "cmd-1"
+
+
+@pytest.mark.parametrize("elapsed", [0.25, 120.25])
+def test_inform_uptime_fallback_ignores_wall_clock_correction(monkeypatch, elapsed):
+    daemon = _DummyDaemon()
+    daemon.repeater_handler.start_time = 1000
+    daemon.repeater_handler.uptime_seconds = elapsed
+    stats = daemon.get_stats()
+    stats["uptime_seconds"] = 0
+    daemon.get_stats = lambda: stats
+    monkeypatch.setattr(time, "time", lambda: 1_700_000_000)
+    handler = GlassHandler(config=_make_config(), daemon_instance=daemon)
+
+    payload = asyncio.run(handler._build_inform_payload())
+    assert payload["uptime_seconds"] == int(elapsed)
 
 
 def test_build_inform_payload_includes_sensors_when_manager_exists():

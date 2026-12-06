@@ -5,7 +5,7 @@ import threading
 import types
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import MagicMock, patch
+from unittest.mock import ANY, MagicMock, patch
 
 from repeater.data_acquisition.storage_collector import StorageCollector
 
@@ -50,7 +50,7 @@ def _make_collector() -> StorageCollector:
     collector.websocket_broadcast_packet = MagicMock()
     collector.websocket_broadcast_stats = MagicMock()
     collector.websocket_has_connected_clients = MagicMock(return_value=True)
-    collector.repeater_handler = SimpleNamespace(start_time=100.0)
+    collector.repeater_handler = SimpleNamespace(uptime_seconds=60.0)
     return collector
 
 
@@ -77,12 +77,28 @@ def test_broadcast_stats_once_queries_and_broadcasts():
 
     collector._broadcast_stats_once()
 
-    collector.sqlite_handler.get_packet_stats.assert_called_once_with(hours=24)
+    collector.sqlite_handler.get_packet_stats.assert_called_once_with(hours=24, radio_profiles=ANY)
     assert collector.websocket_broadcast_stats.call_count == 1
     payload = collector.websocket_broadcast_stats.call_args.args[0]
     assert payload["packet_stats"] == {"total_packets": 1}
     assert "uptime_seconds" in payload["system_stats"]
     assert payload["system_stats"]["mode"] == "forward"
+
+
+def test_modem_status_is_in_every_vitals_beat_and_clears_on_reconnect():
+    collector = _make_collector()
+    down = ["modem_tcp"]
+    collector.modem_status_getter = lambda: list(down)
+    collector._broadcast_stats_once()
+    assert collector.websocket_broadcast_stats.call_args.args[0]["system_stats"][
+        "modem_disconnected"
+    ] == ["modem_tcp"]
+    down.clear()
+    collector._broadcast_stats_once()
+    assert (
+        collector.websocket_broadcast_stats.call_args.args[0]["system_stats"]["modem_disconnected"]
+        == []
+    )
 
 
 def test_broadcast_decimates_the_packet_stats_aggregate():
@@ -104,7 +120,7 @@ def test_broadcast_decimates_the_packet_stats_aggregate():
 def test_broadcast_carries_the_sidebar_vitals():
     collector = _make_collector()
     collector.repeater_handler = SimpleNamespace(
-        start_time=0.0,
+        uptime_seconds=60.0,
         airtime_mgr=SimpleNamespace(get_stats=lambda: {"utilization_percent": 20.0}),
     )
     collector._last_noise_floor_dbm = -107.1
@@ -201,14 +217,24 @@ def test_record_packet_skips_rrd_work_when_disabled():
     collector.rrd_enabled = False
     collector.rrd_handler = None
     collector.sqlite_handler.store_packet.return_value = 123
-    collector.sqlite_handler.get_cumulative_counts = MagicMock()
     collector._publish_packet_sync = MagicMock()
 
     collector._record_packet_blocking({"type": 1, "transmitted": False}, skip_mqtt=False)
 
     collector.sqlite_handler.store_packet.assert_called_once()
-    collector.sqlite_handler.get_cumulative_counts.assert_not_called()
     collector._publish_packet_sync.assert_called_once()
+
+
+def test_record_packet_gives_rrd_the_record_alone():
+    collector = _make_collector()
+    collector.rrd_handler = MagicMock()
+    collector.sqlite_handler.store_packet.return_value = 123
+    collector._publish_packet_sync = MagicMock()
+    record = {"type": 1, "transmitted": False}
+
+    collector._record_packet_blocking(record, skip_mqtt=False)
+
+    collector.rrd_handler.update_packet_metrics.assert_called_once_with(record)
 
 
 def test_requested_but_unavailable_rrd_falls_back_to_sqlite():

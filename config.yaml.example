@@ -119,18 +119,23 @@ repeater:
       busy_max: 0.50          # Below this = BUSY tier (0.5x capacity)
       # Above busy_max = CONGESTED tier (0.25x capacity)
 
-  # Security settings for login/authentication (shared across all identities)
+  # Login security for the repeater identity. Each room server has its own
+  # passwords and max_clients in its identity's settings (default 50).
   security:
-    # Maximum number of authenticated clients (across all identities)
-    max_clients: 5
+    # Maximum ACL entries for the repeater (firmware MAX_CLIENTS is 32).
+    # Admins are kept across restarts, and only a new admin login or
+    # setperm evicts one (the least recently seen), so a small table fills
+    # up with them and then refuses other newcomers.
+    max_clients: 32
 
     # Admin password for full access
     admin_password: "admin123"
 
-    # Guest password for limited access
+    # Guest password for limited access. Left empty, a blank password logs
+    # in as a guest, as in firmware.
     guest_password: "guest123"
 
-    # Allow read-only access for clients without password/not in ACL
+    # Allow a blank-password guest login even when guest_password is set
     allow_read_only: false
 
     # JWT secret key for signing tokens (auto-generated if not provided)
@@ -262,6 +267,17 @@ sensors:
       name: system-health
       enabled: true
 
+    # Read-only Victron VE.Direct USB telemetry; see docs/victron_vedirect.md.
+    # Standard dependency checks at initialization; auto-install disabled below.
+    # Stop cat/other serial readers before enabling. Unique name per device.
+    # - type: victron_vedirect
+    #   name: solar-charger
+    #   enabled: true
+    #   auto_install_packages: false
+    #   settings:
+    #     serial_device: "/dev/serial/by-id/REPLACE_WITH_YOUR_ADAPTER"
+    #     read_timeout_seconds: 1.5  # 0.05–2.0; each poll opens/reads/closes
+
     # Example INA219 sensor (commented out by default)
     # - type: ina219
     #   name: power-monitor
@@ -301,6 +317,18 @@ sensors:
     #     i2c_address: 0x76     # 0x77 when SDO is tied high
     #     bus_number: 1         # I2C bus number (1 for Raspberry Pi default)
 
+    # Example BME680 temperature/pressure/humidity/gas sensor (commented out by default)
+    # - type: bme680
+    #   name: env
+    #   enabled: true
+    #   auto_install_packages: false
+    #   settings:
+    #     i2c_address: 0x76     # 0x77 when SDO is tied high
+    #     bus_number: 1         # I2C bus number (1 for Raspberry Pi default)
+    #     gas: true             # heat the gas plate each reading (raw resistance, not IAQ)
+    #     heater_temp_c: 320
+    #     heater_ms: 150
+
     # Example Waveshare UPS D Hat 
     # - type: waveshare_ups_d
     #   name: battery
@@ -335,6 +363,10 @@ sensors:
     #     password: ""              # modem HTTP password; may match modem_tcp.token
     #     poll_interval_seconds: 60.0  # avoid contending with modem traffic
     #     timeout_seconds: 2.0
+    #     discovery_include_paths: ""  # optional reviewed exact JSON Pointers, comma-separated
+    #     discovery_exclude_paths: ""  # e.g. "/environment/experimental"
+    # Numeric/boolean stats under approved measurement sections are discovered
+    # automatically; metadata/values are API diagnostics only, not RF or RRD history.
 
 
 
@@ -417,17 +449,63 @@ identities:
 # Multi-radio / LoRa backhaul (optional)
 # ---------------------------------------------------------------------------
 # Leave ``radios:`` unset to keep the legacy single-radio config below.
-# When present, each entry is built with the same fields as the top-level
-# single-radio config (radio_type + radio air settings + hardware section).
-# Different entries may use different frequency / SF / modem type.
+# When present, each entry defines one physical radio.
+#
+# Top-level radio/hardware sections act as defaults for each entry.
+# Mapping sections under radios[] overlay those defaults key-by-key:
+# omitted values are inherited, while values explicitly present in an
+# entry override the top-level setting.
+#
+# This allows board-specific settings such as use_dio3_tcxo,
+# use_dio2_rf, dio3_tcxo_voltage, en_pin/en_pins, GPIO settings, etc.
+# to remain in the top-level hardware configuration unless a particular
+# radio needs a different value.
+#
+# radio_type may also be overridden per entry, so different transport
+# types can be mixed in the same fabric. Different entries may use
+# different frequency / SF / modem type.
 #
 # fabric:
 #   default_radio: local          # TX default (first entry if omitted)
 #   tx_mode: bridge               # default | sticky | bridge
 #     # default: always TX default_radio
-#     # sticky:  TX on the radio that last received (same-band reply)
+#     # sticky:  TX on the radio that received this packet (same-band reply)
 #     # bridge:  TX on the *other* radio (dual-freq LoRa backhaul)
 #     #          RX local -> TX link, RX link -> TX local
+#     #
+#     # sticky and bridge route by the radio the packet in hand arrived on.
+#     # Packets this node originates arrived nowhere, so they go out on
+#     # default_radio (or on every radio, with origin_tx: all below).
+#     #
+#     # Against an openhop-core older than the release that passes the ingress
+#     # radio down to the TX policy, these modes fall back to what they did
+#     # before: they read whichever radio received most recently, at the moment
+#     # of the send. That is a different packet's arrival on a busy node, and
+#     # whichever radio last heard anything for locally originated traffic. The
+#     # duty-cycle gate compensates by holding every radio the node could pick
+#     # to its own budget, so nothing transmits past a limit either way.
+#
+#   # Optional RF relay fan-out. Requires tx_mode: bridge and exactly two radios.
+#   #   false: RX local -> TX link,         RX link -> TX local
+#   #   true:  RX local -> TX link + local, RX link -> TX local + link
+#   # The bridge (other) radio is always attempted first.
+#   repeat_on_ingress: false
+#
+#   # Packets this node originates (companions, repeater identity, room servers,
+#   # protocol/discovery replies):
+#   #   default: existing Fabric TX selection (default_radio / tx_mode)
+#   #   all:     transmit once on every Fabric radio, default_radio first
+#   #            (requires exactly two radios)
+#   # Formerly local_tx_mode, which is still accepted.
+#   origin_tx: default
+#
+#   # Fan-out never runs MeshCore forwarding twice: each packet is validated,
+#   # deduplicated and path-updated once, then the same bytes are sent through
+#   # each selected radio. Those physical sends are serialised, never simultaneous,
+#   # and each passes the duty-cycle gate on its own, so a later radio can be
+#   # refused after an earlier one sent. The packet counts as forwarded when at
+#   # least one radio transmits it; a directed companion message still waits for
+#   # one ACK, accepted from either radio.
 #
 # Dual CH341 USB adapters example (different USB bus/address per radio):
 # radios:
@@ -481,7 +559,29 @@ identities:
 #       txen_pin: -1
 #       rxen_pin: -1
 #
-# Radio hardware type (legacy single-radio; ignored for construction when radios: is set)
+# Entries only need the values that differ. The sx1262: section further down
+# holds board-wide properties such as TCXO / RF-switch control and enable
+# pins; those are inherited by every entry that does not override them:
+#
+# radios:
+#   - id: local
+#     radio:
+#       frequency: 910525000
+#     sx1262:
+#       cs_id: 0
+#
+#   - id: link
+#     radio:
+#       frequency: 914500000
+#     sx1262:
+#       cs_id: 1
+#       reset_pin: 27
+#       irq_pin: 18
+#
+# Default radio hardware type.
+# In legacy single-radio mode this selects the physical radio directly.
+# With radios: configured, entries inherit this value unless they specify
+# their own radio_type.
 # Supported:
 #   - sx1262        (Linux spidev + system GPIO)
 #   - sx1262_ch341  (CH341 USB-to-SPI + CH341 GPIO 0-7)
@@ -523,6 +623,11 @@ radio:
   # Preamble length in symbols
   preamble_length: 32
 
+  # LoRa sync word, used by modem_tcp/modem_usb radios (the SX1262 driver
+  # ignores it). MeshCore uses 0x12; a modem on any other value hears nothing.
+  # radios[] entries inherit this value unless they set their own.
+  # sync_word: 0x12
+
   # Use implicit header mode
   implicit_header: false
 
@@ -543,6 +648,18 @@ radio:
 #   tx_delay_ms: 50              # key-up delay; LoRa needs ~none. Firmware default 500.
 #   # kiss_txtail_ms: 0          # tail after TX (rarely needed)
 #   # kiss_full_duplex: false    # disable carrier-sense/CSMA entirely (not recommended)
+#   # Optional RF front-end controls (MeshCore KISS firmware v2+). Omit to keep the
+#   # firmware/board default. The modem reports which controls its board supports;
+#   # anything unsupported is logged and skipped. Re-applied after every reconnect.
+#   # Out-of-range AGC values are skipped with a warning naming the radio's range.
+#   # Mesh CLI: agc.reset.interval, radio.fem.rxgain, radio.fem.txgain, radio.rxgain
+#   # (default radio only).
+#   # agc_reset_interval_seconds: 32  # KISS: 0-1020, 4 s steps, 0 = off. Firmware default 32.
+#   #                                 # Replaces repeater.agc_reset_interval (still read).
+#   # fem_rx_gain: true           # external LNA, on boards that expose it
+#   # fem_tx_gain: false          # external PA high-gain, on boards that expose it
+#   # rx_boosted_gain: true       # radio chip's own boosted RX gain (SX126x/LR11x0/LR2021);
+#   #                             # separate from fem_rx_gain. Default: the firmware build's.
 
 # openHop Modem over Wi-Fi/Ethernet TCP (when radio_type: modem_tcp).
 # Requires openhop-core with the TCPLoRaRadio driver
@@ -553,6 +670,17 @@ radio:
 #   connect_timeout: 5.0        # seconds; deferred-connect retries with backoff on failure
 #   lbt_enabled: true           # Listen-Before-Talk via firmware CAD
 #   lbt_max_attempts: 5
+#   # Optional RF front-end controls (OpenHop modem firmware with the RF frame
+#   # commands). Same keys as kiss:, but AGC is 0-3600 in 1-second steps and is
+#   # not stored on the modem: the repeater sends it again after every connect.
+#   # Needs openhop_core with RF front-end support; older versions warn and skip
+#   # these settings while still starting the radio.
+#   # A kiss: value is not copied onto this radio. The HTTP modem stats sensor
+#   # stays read-only.
+#   # agc_reset_interval_seconds: 32  # 0-3600, 1 s steps, 0 = off
+#   # fem_rx_gain: true
+#   # fem_tx_gain: false
+#   # rx_boosted_gain: true
 
 # openHop Modem over USB-CDC (when radio_type: modem_usb).
 # Requires openhop-core with the USBLoRaRadio driver
@@ -561,6 +689,13 @@ radio:
 #   baudrate: 921600            # must match firmware monitor_speed
 #   lbt_enabled: true
 #   lbt_max_attempts: 5
+#   # Same front-end keys as modem_tcp. AGC is 0-3600 in 1-second steps, runtime
+#   # only, and is sent again after every reconnect. A kiss: value is not used.
+#   # Older openhop_core versions warn and skip these settings at startup.
+#   # agc_reset_interval_seconds: 32
+#   # fem_rx_gain: true
+#   # fem_tx_gain: false
+#   # rx_boosted_gain: true
 
 # SX1262 Hardware Configuration
 # NOTE:
@@ -613,6 +748,29 @@ duty_cycle:
 
   # Maximum airtime per minute in milliseconds
   max_airtime_per_minute: 3600
+
+  # MULTI-RADIO NODES (see `radios:` above) read this as a limit PER CHANNEL,
+  # which is what a duty cycle is. Each radio is metered against its own budget
+  # at its own modulation, so a bridge on two frequencies may transmit up to
+  # this much on each of them - more total airtime than the same node allowed
+  # before, and correct, because the two bands are separate allowances. Two
+  # radios tuned to the same frequency and bandwidth share one budget, since
+  # they contend for the same spectrum.
+  #
+  # Bands differ: 868.0-868.6 MHz allows 1% where 869.4-869.65 allows 10%. Give
+  # a radio its own limit by putting a duty_cycle block in its radios[] entry:
+  #
+  #   radios:
+  #     - id: local
+  #       duty_cycle:
+  #         max_airtime_per_minute: 600   # 1% band
+  #     - id: link
+  #       duty_cycle:
+  #         max_airtime_per_minute: 6000  # 10% band
+  #
+  # To go back to one budget shared across every radio - more conservative than
+  # the regulations require, and what this node did before per-channel metering:
+  # shared_budget: true
 
 # Storage Configuration
 storage:
@@ -701,6 +859,19 @@ mqtt_brokers:
   #   enabled: true|false # Enable TLS. If the endpoint's certificate is self-signed, the Root CA should be added to the OS's certificate store. 
   #   insecure: true|false # Validate TLS certificates
 
+  # Multi-radio nodes (see `radios:` above) additionally publish:
+  #   - `rx_radio_id` and `tx_radio_ids` on each packet: the radio that heard
+  #     it, and every radio that retransmitted it (a bridge repeating on both
+  #     sides lists both). `tx_radio_ids` is always a list; it is absent when
+  #     the packet was not repeated.
+  #   - `radios` in the status message: `[{id, radio, tx_power}]` mapping each
+  #     radio id to its `MHz,kHz,SF,CR` settings and its power in dBm, so a
+  #     consumer can resolve those ids to frequencies. `tx_power` is omitted
+  #     when the config does not set it and the radio type has no default. Ids
+  #     are unique only within a node - key on (origin_id, id). The top-level
+  #     `radio` field then reports the default radio.
+  # Single-radio nodes publish neither, exactly as before.
+
   # Block specific packet types from being published to the MQTT endpoint
   # If not specified or empty list, all types are published
   # Available types: REQ, RESPONSE, TXT_MSG, ACK, ADVERT, GRP_TXT,
@@ -731,8 +902,8 @@ mqtt_brokers:
   #
   # brokers:
   #   - preset: waev
-  #   - name: waev-b
-  #     enabled: false
+  #   - name: Waev
+  #     host: mqtt-a.waev.app
   #
   # Mix presets with fully custom brokers in the same list:
   #

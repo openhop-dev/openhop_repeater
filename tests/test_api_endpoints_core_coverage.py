@@ -1,12 +1,17 @@
 import asyncio
+import copy
 from concurrent.futures import TimeoutError as FutureTimeoutError
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock, mock_open, patch
+from unittest.mock import ANY, AsyncMock, MagicMock, mock_open, patch
 
 import cherrypy
 import pytest
+import yaml
+from openhop_core.hardware.tcp_radio import TCPLoRaRadio
 
+from repeater.airtime import AirtimeManager
+from repeater.config_manager import ConfigManager
 from repeater.handler_helpers.acl import (
     PERM_ACL_ADMIN,
     PERM_ACL_GUEST,
@@ -29,6 +34,34 @@ def _make_api(config=None):
 
 def _attach_storage(api, storage):
     api.daemon_instance = SimpleNamespace(repeater_handler=SimpleNamespace(storage=storage))
+
+
+@pytest.mark.parametrize("stop_fails", [False, True])
+@pytest.mark.parametrize("name", ["deleted", ""])
+def test_delete_companion_tears_down_runtime_after_save(cherrypy_ctx, stop_fails, name):
+    request, _ = cherrypy_ctx
+    request.method = "DELETE"
+    api = _make_api({"identities": {"companions": [{"name": name, "identity_key": "11" * 32}]}})
+    remove = AsyncMock(
+        side_effect=RuntimeError("stop failed") if stop_fails else None, return_value=True
+    )
+    api.daemon_instance = SimpleNamespace(remove_companion=remove)
+    api.event_loop = object()
+
+    def submit(coro, loop):
+        api.config_manager.save_to_file.assert_called_once()
+        assert api.config["identities"]["companions"] == []
+        assert loop is api.event_loop
+        return SimpleNamespace(result=lambda timeout: asyncio.run(coro))
+
+    with patch("asyncio.run_coroutine_threadsafe", side_effect=submit):
+        result = api.delete_identity(name=name, lookup_identity_key="11" * 32, type="companion")
+
+    from repeater.companion.identity_resolve import derive_companion_public_key_hex
+
+    remove.assert_awaited_once_with(derive_companion_public_key_hex("11" * 32))
+    assert result["success"] is True
+    assert ("Restart required" in result["message"]) is stop_fails
 
 
 class _FakeDiscoveryHelper:
@@ -651,6 +684,7 @@ def test_config_export_redacts_secrets_and_identity_keys(cherrypy_ctx):
                 "companions": [{"name": "c1", "identity_key": bytes.fromhex("0102")}],
                 "room_servers": [{"name": "r1", "identity_key": bytes.fromhex("0304")}],
             },
+            "mqtt_brokers": {"brokers": [{"name": "lan", "password": "mqtt-pw"}]},
             "misc": {"blob": b"\x0a\x0b"},
         }
     )
@@ -666,6 +700,7 @@ def test_config_export_redacts_secrets_and_identity_keys(cherrypy_ctx):
     assert "identity_key" not in exported["repeater"]
     assert exported["identities"]["companions"][0]["identity_key"] == "*** REDACTED ***"
     assert exported["misc"]["blob"] == "0a0b"
+    assert exported["mqtt_brokers"]["brokers"][0]["password"] == "*** REDACTED ***"
     assert result["data"]["meta"]["includes_secrets"] is False
 
 
@@ -716,6 +751,18 @@ def test_stats_omits_top_level_and_multi_radio_modem_tokens(cherrypy_ctx):
     assert config["radios"][0]["modem_tcp"]["token"] == "nested-secret"
 
 
+def test_stats_replaces_mqtt_broker_passwords_with_the_sentinel(cherrypy_ctx):
+    del cherrypy_ctx
+    mqtt_brokers = {"brokers": [{"name": "lan", "username": "u", "password": "mqtt-pw"}]}
+    api = _make_api({"mqtt_brokers": mqtt_brokers})
+    api.stats_getter = lambda: {"config": {"mqtt_brokers": mqtt_brokers}}
+
+    result = api.stats()
+
+    assert result["config"]["mqtt_brokers"]["brokers"][0]["password"] == "*** REDACTED ***"
+    assert mqtt_brokers["brokers"][0]["password"] == "mqtt-pw"
+
+
 def test_config_export_canonicalizes_modem_keys_and_redacts_token(cherrypy_ctx):
     request, _ = cherrypy_ctx
     request.method = "GET"
@@ -745,6 +792,26 @@ def test_config_export_canonicalizes_modem_keys_and_redacts_token(cherrypy_ctx):
     assert redacted["radios"][1]["modem_tcp"]["token"] == "*** REDACTED ***"
     assert full["modem_tcp"]["token"] == "tcp-secret"
     assert full["radios"][1]["modem_tcp"]["token"] == "nested-secret"
+
+
+def test_config_import_keeps_mqtt_broker_passwords_the_export_redacted(cherrypy_ctx):
+    request, _ = cherrypy_ctx
+    request.method = "POST"
+    request.user = {"username": "admin", "auth_type": "jwt"}
+    api = _make_api({"mqtt_brokers": {"brokers": [{"name": "lan", "password": "mqtt-pw"}]}})
+    request.json = {
+        "config": {"mqtt_brokers": {"brokers": [{"name": "lan", "password": "*** REDACTED ***"}]}}
+    }
+
+    assert api.config_import()["success"] is True
+    assert api.config["mqtt_brokers"]["brokers"][0]["password"] == "mqtt-pw"
+
+    api.config["mqtt_brokers"]["brokers"].append({"name": "lan", "password": "other-pw"})
+    request.json = {
+        "config": {"mqtt_brokers": {"brokers": [{"name": "lan", "password": "*** REDACTED ***"}]}}
+    }
+    assert api.config_import()["success"] is True
+    assert api.config["mqtt_brokers"]["brokers"][0]["password"] == ""
 
 
 def test_config_import_rejects_missing_config_object(cherrypy_ctx):
@@ -929,6 +996,110 @@ def test_config_import_preserves_omitted_modem_tokens_but_accepts_replacements(c
     assert api.config["radios"][1]["modem_tcp"]["token"] == "new-secret"
 
 
+@pytest.mark.parametrize(
+    ("incoming_tcp", "expected_token"),
+    [
+        ({}, "stored-secret"),
+        ({"token": "*** REDACTED ***"}, "stored-secret"),
+        ({"token": "new-secret"}, "new-secret"),
+        ({"token": ""}, ""),
+        ({"token": None}, None),
+    ],
+    ids=["omitted", "redacted", "replacement", "empty", "null"],
+)
+@pytest.mark.parametrize("multi_radio", [False, True], ids=["top-level", "radios"])
+def test_config_import_modem_token_values(cherrypy_ctx, incoming_tcp, expected_token, multi_radio):
+    request, _ = cherrypy_ctx
+    request.method = "POST"
+    request.user = {"username": "admin", "auth_type": "jwt"}
+    stored = {
+        "id": "tcp",
+        "radio_type": "modem_tcp",
+        "modem_tcp": {"host": "old.local", "port": 5055, "token": "stored-secret"},
+    }
+    incoming = {
+        "id": "tcp",
+        "radio_type": "modem_tcp",
+        "modem_tcp": {"host": "new.local", **incoming_tcp},
+    }
+    api = _make_api({"radios": [stored]} if multi_radio else stored)
+    request.json = {"config": {"radios": [incoming]} if multi_radio else incoming}
+
+    result = api.config_import()
+
+    assert result["success"] is True
+    saved = api.config["radios"][0] if multi_radio else api.config
+    assert saved["modem_tcp"]["token"] == expected_token
+    assert saved["modem_tcp"]["host"] == "new.local"
+    assert ("port" in saved["modem_tcp"]) is not multi_radio
+    api.config_manager.save_to_file.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    ("radio_id", "radio_type"),
+    [("tcp", "modem_usb"), ("new", "modem_tcp"), (None, "modem_tcp")],
+    ids=["changed-type", "new-id", "missing-id"],
+)
+@pytest.mark.parametrize("incoming_tcp", [{}, {"token": "*** REDACTED ***"}])
+def test_config_import_radio_token_requires_matching_id_and_type(
+    cherrypy_ctx, radio_id, radio_type, incoming_tcp
+):
+    request, _ = cherrypy_ctx
+    request.method = "POST"
+    request.user = {"username": "admin", "auth_type": "jwt"}
+    api = _make_api(
+        {
+            "radios": [
+                {
+                    "id": "tcp",
+                    "radio_type": "modem_tcp",
+                    "modem_tcp": {"host": "old.local", "token": "stored-secret"},
+                }
+            ]
+        }
+    )
+    incoming = {"radio_type": radio_type, "modem_tcp": {"host": "new.local", **incoming_tcp}}
+    if radio_id is not None:
+        incoming["id"] = radio_id
+    request.json = {"config": {"radios": [incoming]}}
+
+    result = api.config_import()
+
+    assert result["success"] is True
+    assert "token" not in api.config["radios"][0]["modem_tcp"]
+
+
+def test_config_import_radio_tokens_follow_ids_when_sections_are_omitted(cherrypy_ctx):
+    request, _ = cherrypy_ctx
+    request.method = "POST"
+    request.user = {"username": "admin", "auth_type": "jwt"}
+    api = _make_api(
+        {
+            "radios": [
+                {
+                    "id": radio_id,
+                    "radio_type": "modem_tcp",
+                    "modem_tcp": {"host": f"{radio_id}.local", "token": f"{radio_id}-secret"},
+                }
+                for radio_id in ("first", "second")
+            ]
+        }
+    )
+    request.json = {
+        "config": {
+            "radios": [
+                {"id": radio_id, "radio_type": "modem_tcp"} for radio_id in ("second", "first")
+            ]
+        }
+    }
+
+    assert api.config_import()["success"] is True
+    assert api.config["radios"] == [
+        {"id": radio_id, "radio_type": "modem_tcp", "modem_tcp": {"token": f"{radio_id}-secret"}}
+        for radio_id in ("second", "first")
+    ]
+
+
 def test_openapi_success_sets_content_type(cherrypy_ctx):
     _, response = cherrypy_ctx
     api = _make_api()
@@ -976,9 +1147,9 @@ def test_packet_and_route_stats_endpoints(cherrypy_ctx):
     assert api.packet_type_stats("12") == {"success": True, "data": {"types": {1: 3}}}
     assert api.route_stats("6") == {"success": True, "data": {"routes": {2: 5}}}
 
-    storage.get_packet_stats.assert_called_once_with(hours=24)
+    storage.get_packet_stats.assert_called_once_with(hours=24, radio_profiles=ANY)
     storage.get_packet_type_stats.assert_called_once_with(hours=12)
-    storage.get_route_stats.assert_called_once_with(hours=6)
+    storage.get_route_stats.assert_called_once_with(hours=6, radio_profiles=ANY)
 
 
 def test_neighbor_links_endpoint_returns_snapshot(cherrypy_ctx):
@@ -1002,7 +1173,7 @@ def test_neighbor_links_endpoint_returns_snapshot(cherrypy_ctx):
     assert result["data"]["active_within_seconds"] == 120.0
     assert result["data"]["limit"] == 1
     assert result["data"]["links"][0]["peer_hash"] == "AB"
-    tracker.snapshot.assert_called_once_with(active_within_seconds=120.0)
+    tracker.snapshot.assert_called_once_with(active_within_seconds=120.0, radio_ids=ANY)
 
 
 def test_neighbor_link_history_endpoint_filters_by_hash_and_size(cherrypy_ctx):
@@ -1026,6 +1197,8 @@ def test_neighbor_link_history_endpoint_filters_by_hash_and_size(cherrypy_ctx):
         hours=12,
         limit=50,
         bucket_seconds=None,
+        radio_id=None,
+        by_radio=False,
     )
 
 
@@ -1042,6 +1215,56 @@ def test_neighbor_link_history_endpoint_buckets(cherrypy_ctx):
     assert "rows" not in data
     assert (data["bucket_seconds"], data["buckets"], data["count"]) == (60, buckets, 2)
     assert storage.get_neighbor_link_history.call_args.kwargs["bucket_seconds"] == 60
+
+
+def test_neighbor_link_history_endpoint_passes_radio_filter_and_split(cherrypy_ctx):
+    del cherrypy_ctx
+    api = _make_api()
+    storage = SimpleNamespace(get_neighbor_link_history=MagicMock(return_value=[]))
+    _attach_storage(api, storage)
+
+    data = api.neighbor_link_history(
+        peer_hash="ab", path_hash_size="1", bucket_seconds="600", radio_id="link", by_radio="true"
+    )["data"]
+
+    assert (data["radio_id"], data["by_radio"]) == ("link", True)
+    kwargs = storage.get_neighbor_link_history.call_args.kwargs
+    assert (kwargs["radio_id"], kwargs["by_radio"]) == ("link", True)
+
+
+def test_neighbor_links_endpoint_passes_configured_radio_ids(cherrypy_ctx):
+    del cherrypy_ctx
+    api = _make_api()
+    tracker = SimpleNamespace(snapshot=MagicMock(return_value=[]))
+    api.daemon_instance = SimpleNamespace(
+        repeater_handler=SimpleNamespace(neighbour_link_tracker=tracker)
+    )
+    profiles = [{"radio_id": "local"}, {"radio_id": "link"}]
+
+    with patch.object(api, "_active_radio_profiles", return_value=profiles):
+        api.neighbor_links()
+
+    assert tracker.snapshot.call_args.kwargs["radio_ids"] == ["local", "link"]
+
+
+def test_radio_packet_rates_endpoint_clamps_window_and_uses_active_profiles(cherrypy_ctx):
+    del cherrypy_ctx
+    api = _make_api()
+    storage = SimpleNamespace(
+        get_radio_packet_rates=MagicMock(return_value={"bucket_seconds": 3600, "radios": []})
+    )
+    _attach_storage(api, storage)
+    profiles = [{"radio_id": "local"}, {"radio_id": "link"}]
+
+    with patch.object(api, "_active_radio_profiles", return_value=profiles):
+        result = api.radio_packet_rates(hours="500")
+
+    assert result["success"] is True
+    assert result["data"]["hours"] == 168
+    kwargs = storage.get_radio_packet_rates.call_args.kwargs
+    assert kwargs["bucket_seconds"] == 3600
+    assert kwargs["radio_profiles"] == profiles
+    assert kwargs["end_timestamp"] - kwargs["start_timestamp"] == 168 * 3600
 
 
 def test_recent_packets_and_bulk_packets(cherrypy_ctx):
@@ -1732,6 +1955,83 @@ def test_config_import_web_only_no_restart_required(cherrypy_ctx):
     assert api.config["web"]["cors_enabled"] is True
 
 
+@pytest.mark.parametrize(
+    "imported,requires_restart,expected_key",
+    [
+        ({"repeater": {"identity_key": "22" * 32}}, True, b"\x22" * 32),
+        ({"repeater": {"identity_key": "11" * 32}}, False, b"\x11" * 32),
+        ({"repeater": {"identity_key": "*** REDACTED ***"}}, False, b"\x11" * 32),
+        ({"repeater": {"identity_key": "NOTHEX"}}, False, b"\x11" * 32),
+        ({"repeater": {"node_name": "restored-name"}}, False, b"\x11" * 32),
+        (
+            {
+                "identities": {
+                    "room_servers": [{"name": "restored-room", "identity_key": "33" * 32}]
+                }
+            },
+            True,
+            b"\x11" * 32,
+        ),
+        (
+            {
+                "identities": {
+                    "companions": [{"name": "restored-companion", "identity_key": "44" * 32}]
+                }
+            },
+            True,
+            b"\x11" * 32,
+        ),
+        ({"identities": {"companions": []}}, True, b"\x11" * 32),
+    ],
+    ids=[
+        "changed-key",
+        "same-key",
+        "redacted-key",
+        "invalid-key",
+        "name-only",
+        "rooms",
+        "companions",
+        "remove-companions",
+    ],
+)
+def test_config_import_reports_identity_restart_without_rebuilding_runtime(
+    cherrypy_ctx, tmp_path, imported, requires_restart, expected_key
+):
+    request, _ = cherrypy_ctx
+    request.method = "POST"
+    request.user = {"username": "admin", "auth_type": "jwt"}
+    api = _make_api(
+        {
+            "repeater": {"node_name": "existing", "identity_key": b"\x11" * 32},
+            "identities": {
+                "companions": [{"name": "existing-companion", "identity_key": "55" * 32}]
+            },
+        }
+    )
+    path = tmp_path / "config.yaml"
+    path.write_text(yaml.safe_dump(api.config))
+    api._config_path = str(path)
+    identity = object()
+    identity_manager = object()
+    daemon = SimpleNamespace(
+        config=copy.deepcopy(api.config), local_identity=identity, identity_manager=identity_manager
+    )
+    api.config_manager = ConfigManager(str(path), api.config, daemon)
+    request.json = {"config": imported}
+
+    result = api.config_import()
+
+    assert result["success"] is True
+    assert result["saved"] is True
+    assert result["restart_required"] is requires_restart
+    saved = yaml.safe_load(path.read_text())
+    assert saved["repeater"]["identity_key"] == expected_key
+    for kind, entries in imported.get("identities", {}).items():
+        assert saved["identities"][kind] == entries
+    assert daemon.local_identity is identity
+    assert daemon.identity_manager is identity_manager
+
+
 def test_config_import_identity_redaction_preserves_by_name_for_room_servers(cherrypy_ctx):
     request, _ = cherrypy_ctx
     request.method = "POST"
@@ -1828,11 +2128,13 @@ def test_check_pymc_console_and_mqtt_status_and_broker_presets(cherrypy_ctx):
         is_connected=lambda: True,
         has_pending_reconnect=lambda: False,
         format="json",
+        sent={"messages": 2, "payload_bytes": 1200},
     )
     _attach_storage(api, SimpleNamespace(mqtt_handler=SimpleNamespace(connections=[conn])))
     status2 = api.mqtt_status()
     assert status2["success"] is True
     assert status2["data"]["brokers"][0]["name"] == "main"
+    assert status2["data"]["brokers"][0]["sent"] == {"messages": 2, "payload_bytes": 1200}
 
     with (
         patch("repeater.presets.list_presets", return_value=["waev"]),
@@ -2557,6 +2859,76 @@ def test_transport_keys_and_transport_key_and_unscoped_policy(cherrypy_ctx):
     assert api.config["mesh"]["unscoped_flood_allow"] is True
 
 
+@pytest.mark.parametrize("preamble", [1, 255])
+def test_update_radio_preamble_saves_and_applies_live(cherrypy_ctx, tmp_path, preamble):
+    request, _ = cherrypy_ctx
+    request.method = "POST"
+    request.json = {"preamble_length": preamble}
+    config = {
+        "radio": {
+            "frequency": 869618000,
+            "bandwidth": 62500,
+            "spreading_factor": 8,
+            "coding_rate": 8,
+            "tx_power": 22,
+            "preamble_length": 32,
+        }
+    }
+    # Construction does not connect: exercise the real modem setter without I/O.
+    radio = TCPLoRaRadio("127.0.0.1", preamble_length=32)
+    handler = SimpleNamespace(
+        radio_config=dict(config["radio"]), airtime_mgr=AirtimeManager(config)
+    )
+    daemon = SimpleNamespace(config={}, radio=radio, repeater_handler=handler)
+    api = _make_api(config)
+    path = tmp_path / "config.yaml"
+    api.config_manager = ConfigManager(str(path), config, daemon)
+
+    out = api.update_radio_config()
+
+    assert out["success"] is True
+    assert out["data"]["live_update"] is True
+    assert radio.preamble_length == preamble
+    assert handler.radio_config["preamble_length"] == preamble
+    assert handler.airtime_mgr.preamble_length == preamble
+    assert yaml.safe_load(path.read_text())["radio"]["preamble_length"] == preamble
+
+
+@pytest.mark.parametrize("preamble", [0, 256, 1.5])
+def test_update_radio_rejects_invalid_preamble(cherrypy_ctx, tmp_path, preamble):
+    request, _ = cherrypy_ctx
+    request.method = "POST"
+    request.json = {"preamble_length": preamble, "frequency": 869618000}
+    api = _make_api({"radio": {"preamble_length": 32}})
+    path = tmp_path / "config.yaml"
+    api.config_manager = ConfigManager(str(path), api.config)
+
+    out = api.update_radio_config()
+
+    assert out["success"] is False
+    assert api.config["radio"]["preamble_length"] == 32
+    assert not path.exists()
+
+
+@pytest.mark.parametrize(
+    "frequency, expected", [(869618000.25, 869618000), (869618000.75, 869618001)]
+)
+def test_update_radio_frequency_persists_rounded_hertz(cherrypy_ctx, tmp_path, frequency, expected):
+    request, _ = cherrypy_ctx
+    request.method = "POST"
+    request.json = {"frequency": frequency}
+    api = _make_api({"radio": {"frequency": 869618000}})
+    path = tmp_path / "config.yaml"
+    api.config_manager = ConfigManager(str(path), api.config)
+
+    out = api.update_radio_config()
+
+    assert out["success"] is True
+    saved = yaml.safe_load(path.read_text())["radio"]["frequency"]
+    assert saved == expected
+    assert type(saved) is int
+
+
 def test_update_radio_config_owner_info_and_mesh_fields(cherrypy_ctx):
     request, _ = cherrypy_ctx
     request.method = "POST"
@@ -2580,6 +2952,69 @@ def test_update_radio_config_owner_info_and_mesh_fields(cherrypy_ctx):
     assert api.config["mesh"]["path_hash_mode"] == 2
     assert api.config["mesh"]["loop_detect"] == "strict"
     assert "owner.info" in out["data"].get("applied", [])
+
+
+def test_update_non_default_radio_requires_restart(cherrypy_ctx):
+    request, _ = cherrypy_ctx
+    request.method = "POST"
+    request.json = {"radio_id": "link", "bandwidth": 500000}
+    api = _make_api(
+        {
+            "radio": {"bandwidth": 62500},
+            "radios": [
+                {"id": "local", "radio": {"bandwidth": 62500}},
+                {"id": "link", "radio": {"bandwidth": 62500}},
+            ],
+            "fabric": {"default_radio": "local"},
+            "repeater": {},
+            "delays": {},
+        }
+    )
+    api.config_manager.update_and_save.return_value = {
+        "success": True,
+        "saved": True,
+        "live_updated": False,
+    }
+
+    out = api.update_radio_config()
+
+    assert out["success"] is True
+    assert out["data"]["restart_required"] is True
+    sections = api.config_manager.update_and_save.call_args.kwargs["live_update_sections"]
+    assert "radios" in sections
+    assert "radio" not in sections
+
+
+def test_update_radio_without_id_keeps_the_fabric_default_entry_in_sync(cherrypy_ctx):
+    request, _ = cherrypy_ctx
+    request.method = "POST"
+    request.json = {"bandwidth": 500000}
+    api = _make_api(
+        {
+            "radio": {"bandwidth": 62500},
+            "radios": [
+                {"id": "local", "radio": {"bandwidth": 62500}},
+                {"id": "link", "radio": {"bandwidth": 62500}},
+            ],
+            "fabric": {"default_radio": "local"},
+            "repeater": {},
+            "delays": {},
+        }
+    )
+    api.config_manager.update_and_save.return_value = {
+        "success": True,
+        "saved": True,
+        "live_updated": True,
+    }
+
+    out = api.update_radio_config()
+
+    assert out["success"] is True
+    assert api.config["radio"]["bandwidth"] == 500000
+    assert api.config["radios"][0]["radio"]["bandwidth"] == 500000
+    sections = api.config_manager.update_and_save.call_args.kwargs["live_update_sections"]
+    assert "radio" in sections
+    assert "radios" not in sections
 
 
 class _FakeIdentityObj:
@@ -2612,6 +3047,10 @@ class _FakeACL:
         self.admin_password = admin_password
         self.guest_password = guest_password
         self.allow_read_only = True
+        self.load_error = None
+
+    def is_persisted(self, pubkey):
+        return False
 
     def get_num_clients(self):
         return len(self._clients)
@@ -2723,7 +3162,7 @@ def test_identity_endpoints_paths(cherrypy_ctx):
     api.daemon_instance = SimpleNamespace(identity_manager=id_mgr)
     d2 = api.delete_identity(name="comp1", type="companion")
     assert d2["success"] is True
-    assert "comp1" not in id_mgr.named_identities
+    assert "Restart required" in d2["message"]
     assert response.status in (200, 405)
 
 
@@ -2746,7 +3185,11 @@ def test_acl_endpoints_paths(cherrypy_ctx):
         _FakeClient("cc" * 32, PERM_ACL_GUEST),
     ]
     acl = _FakeACL(clients)
-    login_helper = SimpleNamespace(get_acl_dict=lambda: {0x42: acl, 0x51: _FakeACL([])})
+    by_name = {"repeater": acl, "room1": acl}
+    login_helper = SimpleNamespace(
+        get_acl_dict=lambda: {0x42: acl, 0x51: _FakeACL([])},
+        get_acl_by_name=by_name.get,
+    )
     id_mgr = SimpleNamespace(
         get_identities_by_type=lambda t: (
             [("room1", _FakeIdentityObj(0x42), {})]
@@ -2902,6 +3345,80 @@ def test_update_mqtt_config_validation_and_success(cherrypy_ctx):
     out2 = api.update_mqtt_config()
     assert out2["success"] is False
     assert "save failed" in out2["error"]
+
+
+def test_update_mqtt_config_keeps_a_password_posted_back_as_the_sentinel(cherrypy_ctx):
+    request, _ = cherrypy_ctx
+    api = _make_api({"mqtt_brokers": {"brokers": [{"name": "lan", "password": "mqtt-pw"}]}})
+    api.config_manager.update_and_save.return_value = {"success": True, "saved": True}
+    request.method = "POST"
+    broker = {
+        "name": "lan",
+        "host": "h",
+        "port": 1883,
+        "format": "mqtt",
+        "transport": "tcp",
+        "username": "u",
+        "password": "*** REDACTED ***",
+    }
+
+    request.json = {"brokers": [broker]}
+    assert api.update_mqtt_config()["success"] is True
+    updates = api.config_manager.update_and_save.call_args.kwargs["updates"]["mqtt_brokers"]
+    assert updates["brokers"][0]["password"] == "mqtt-pw"
+
+    request.json = {"brokers": [{**broker, "name": "renamed"}]}
+    assert "password" in api.update_mqtt_config()["error"]
+
+    api.config["mqtt_brokers"]["brokers"].append({"name": "lan", "password": "other-pw"})
+    request.json = {"brokers": [broker]}
+    assert "password" in api.update_mqtt_config()["error"]
+
+
+def test_update_mqtt_config_renamed_broker_keeps_password_via_previous_name(cherrypy_ctx):
+    request, _ = cherrypy_ctx
+    api = _make_api({"mqtt_brokers": {"brokers": [{"name": "lan", "password": "mqtt-pw"}]}})
+    api.config_manager.update_and_save.return_value = {"success": True, "saved": True}
+    request.method = "POST"
+    request.json = {
+        "brokers": [
+            {
+                "name": "renamed",
+                "previous_name": "lan",
+                "host": "h",
+                "port": 1883,
+                "format": "mqtt",
+                "username": "u",
+                "password": "*** REDACTED ***",
+            }
+        ]
+    }
+
+    assert api.update_mqtt_config()["success"] is True
+    saved = api.config_manager.update_and_save.call_args.kwargs["updates"]["mqtt_brokers"]
+    assert saved["brokers"][0]["name"] == "renamed"
+    assert saved["brokers"][0]["password"] == "mqtt-pw"
+    assert "previous_name" not in saved["brokers"][0]
+
+
+def test_update_mqtt_config_rejects_text_typed_after_the_sentinel(cherrypy_ctx):
+    request, _ = cherrypy_ctx
+    api = _make_api({"mqtt_brokers": {"brokers": [{"name": "lan", "password": "mqtt-pw"}]}})
+    request.method = "POST"
+    request.json = {
+        "brokers": [
+            {
+                "name": "lan",
+                "host": "h",
+                "port": 1883,
+                "format": "mqtt",
+                "password": "*** REDACTED ***newpw",
+            }
+        ]
+    }
+
+    assert "clear the password field" in api.update_mqtt_config()["error"]
+    api.config_manager.update_and_save.assert_not_called()
 
 
 def test_restart_service_options_method_and_result_paths(cherrypy_ctx):

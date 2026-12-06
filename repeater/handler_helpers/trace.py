@@ -105,18 +105,50 @@ class TraceHelper:
                     )
                     return  # wait for a valid response or let timeout handle it
                 ping_info = self.pending_pings[trace_tag]
-                # Store response data (legacy path list + structured hops)
-                ping_info["result"] = {
-                    "path": legacy_trace_path,
-                    "trace_hops": trace_hops,
-                    "trace_path_bytes": trace_bytes,
-                    "snr": packet.get_snr(),
-                    "rssi": rssi_val,
-                    "received_at": time.time(),
-                }
-                # Signal the waiting coroutine
-                ping_info["event"].set()
-                logger.info(f"Ping response received for tag {trace_tag}")
+                expected = ping_info.get("expected_trace")
+                if expected is not None:
+                    # The final receiver has not appended its SNR yet. Ignore
+                    # overheard intermediate transmissions, but still allow
+                    # normal forwarding when this node occurs mid-route.
+                    complete = (
+                        flags == expected["flags"]
+                        and trace_bytes == expected["path"]
+                        and len(packet.path) == num_hops - 1
+                        and trace_hops[-1] == expected["local_hash"]
+                    )
+                    if complete:
+                        snr_byte = max(-128, min(127, int(packet.get_snr() * 4))) & 0xFF
+                        ping_info["result"] = {
+                            "path": legacy_trace_path,
+                            "trace_hops": trace_hops,
+                            "trace_path_bytes": trace_bytes,
+                            "path_snrs": [*packet.path, snr_byte],
+                            "snr": packet.get_snr(),
+                            "rssi": rssi_val,
+                            "received_at": time.time(),
+                        }
+                        ping_info["event"].set()
+                        if self.repeater_handler:
+                            self.repeater_handler.log_trace_record(
+                                self._create_trace_record(packet, parsed_data)
+                            )
+                        # Consume at the originating repeater; do not transmit
+                        # another copy after the closed route has returned.
+                        return
+                else:
+                    # Store response data (legacy path list + structured hops)
+                    ping_info["result"] = {
+                        "path": legacy_trace_path,
+                        "trace_hops": trace_hops,
+                        "trace_path_bytes": trace_bytes,
+                        "path_snrs": list(packet.path),
+                        "snr": packet.get_snr(),
+                        "rssi": rssi_val,
+                        "received_at": time.time(),
+                    }
+                    # Signal the waiting coroutine
+                    ping_info["event"].set()
+                    logger.info(f"Ping response received for tag {trace_tag}")
 
             # Record the trace packet for dashboard/statistics
             if self.repeater_handler:
@@ -225,7 +257,11 @@ class TraceHelper:
             ),
             "type": packet.get_payload_type(),  # 0x09 for trace
             "route": packet.get_route_type(),  # Should be direct (1)
-            "length": len(packet.payload or b""),
+            "length": (
+                packet.get_raw_length()
+                if hasattr(packet, "get_raw_length")
+                else len(packet.payload or b"")
+            ),
             "rssi": getattr(packet, "rssi", 0),
             "snr": getattr(packet, "snr", 0.0),
             "score": (
@@ -238,6 +274,15 @@ class TraceHelper:
                 else 0.0
             ),
             "tx_delay_ms": 0,
+            # TRACE builds its own record instead of going through
+            # _build_packet_record, so the ingress radio has to be read off the
+            # packet here or a multi-radio node publishes an unattributed trace.
+            # There is no egress counterpart: a forwarded trace is injected into
+            # the router later and only mutates this record in memory, so the
+            # record that reaches the brokers is always the reception.
+            "rx_radio_id": (
+                getattr(packet, "_rx_radio_id", None) or getattr(packet, "rx_radio_id", None)
+            ),
             "transmitted": False,
             "is_duplicate": False,
             "packet_hash": packet.calculate_packet_hash().hex().upper()[:16],
@@ -398,6 +443,23 @@ class TraceHelper:
 
         logger.info("Trace: not forwarded (internal)")
 
+    def register_trace(self, tag: int, path: bytes, flags: int, timeout: int) -> asyncio.Event:
+        """Wait for a closed route's final RF reception, not an overheard hop."""
+        width = PathUtils.trace_payload_hash_width(flags)
+        local_hash = self._pubkey_prefix(width)
+        if not local_hash and width == 1:
+            local_hash = bytes([self.local_hash & 0xFF])
+        if len(path) < 2 * width or len(path) % width or path[-width:] != local_hash:
+            raise ValueError("Trace wire path must contain a remote hop and end locally")
+        event = self.register_ping(tag, int.from_bytes(local_hash, "big"))
+        self.pending_pings[tag]["expected_trace"] = {
+            "path": bytes(path),
+            "flags": flags,
+            "local_hash": local_hash,
+        }
+        self.pending_pings[tag]["timeout"] = timeout
+        return event
+
     def register_ping(self, tag: int, target_hash: int) -> asyncio.Event:
         """Register a ping request and return an event to wait on.
 
@@ -428,7 +490,7 @@ class TraceHelper:
         stale_tags = [
             tag
             for tag, info in self.pending_pings.items()
-            if current_time - info["sent_at"] > max_age_seconds
+            if current_time - info["sent_at"] > max(max_age_seconds, info.get("timeout", 0) + 1)
         ]
         for tag in stale_tags:
             self.pending_pings.pop(tag)

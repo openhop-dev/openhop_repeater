@@ -40,6 +40,26 @@ def b64url(x: bytes) -> str:
     return base64.urlsafe_b64encode(x).rstrip(b"=").decode()
 
 
+def _payload_packet_type(payload: dict) -> Optional[int]:
+    """MeshCore payload-type code of a published payload, or None.
+
+    ``type`` is the message class the MC2MQTT schema puts on the wire - the
+    literal string "PACKET" - not the packet's type. The code lives in
+    ``packet_type``, serialised as a decimal string by PacketRecord, and must
+    be read as an int to match ``disallowed_packet_types`` (which resolves
+    configured names through PAYLOAD_TYPES). Status and diagnostic payloads
+    have no packet type and are never filtered.
+    """
+    value = payload.get("packet_type")
+    if value is None:
+        return None
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        logger.debug(f"Unreadable packet_type in payload: {value!r}")
+        return None
+
+
 def _summarize_payload_for_log(payload: Any, message: Optional[str] = None) -> str:
     """Return a compact single-line payload summary for debug logging."""
     if message is None:
@@ -175,7 +195,12 @@ class _BrokerConnection:
         node_name: str,
         on_connect_callback: Optional[Callable] = None,
         on_disconnect_callback: Optional[Callable] = None,
+        usage_recorder: Callable | None = None,
     ):
+        from .network_usage import broker_identity
+
+        self._usage_recorder = usage_recorder
+        self._usage_source = broker_identity(broker)
         self.broker = broker
         self.local_identity = local_identity
         self.public_key = public_key.upper()
@@ -245,6 +270,10 @@ class _BrokerConnection:
         # below for the same hazard. This is the openhop equivalent of the
         # firmware's packets-only MeshRank exclusion.
         self.neighbors_enabled = bool(broker.get("neighbors", False))
+        # Payload bytes paho accepted since the service started; topic, protocol overhead,
+        # keepalives and resends are not counted. Callers of publish() hold the pusher's _lock.
+        self._sent_lock = threading.Lock()
+        self._sent = {"messages": 0, "payload_bytes": 0}
 
         self._tls_verified = False
 
@@ -544,12 +573,21 @@ class _BrokerConnection:
             qos = 1 if self.retain_status else 0
 
         full_topic = f"{self.base_topic}/{subtopic}"
+        size = len(payload.encode("utf-8"))
         _trace(
-            f"Publishing topic='{_truncate_middle(full_topic)}', bytes={len(payload.encode('utf-8'))}, "
+            f"Publishing topic='{_truncate_middle(full_topic)}', bytes={size}, "
             f"running={self._running}, retain={retain}, qos={qos}"
         )
         if self._running:
             result = self.client.publish(full_topic, payload, retain=retain, qos=qos)
+            if getattr(result, "rc", None) == mqtt.MQTT_ERR_SUCCESS:
+                with self._sent_lock:
+                    self._sent["messages"] += 1
+                    self._sent["payload_bytes"] += size
+                if self._usage_recorder:
+                    self._usage_recorder(
+                        self._usage_source, self.broker.get("name", "MQTT"), payload
+                    )
             return result
         else:
             logger.warning(f"Cannot publish to {self.broker['name']} - not connected")
@@ -558,6 +596,12 @@ class _BrokerConnection:
     def is_enabled(self) -> bool:
         """Check if connection is enabled"""
         return self.enabled
+
+    @property
+    def sent(self) -> dict:
+        """Consistent session counters; callers cannot mutate internal accounting."""
+        with self._sent_lock:
+            return dict(self._sent)
 
     def is_connected(self) -> bool:
         """Check if connection is active"""
@@ -622,6 +666,8 @@ class MeshCoreToMqttPusher:
         config: dict,
         jwt_expiry_minutes: int = 10,
         stats_provider: Optional[Callable[[], dict]] = None,
+        radio_stats_provider: Optional[Callable[[], dict]] = None,
+        usage_recorder: Callable | None = None,
     ):
         self.config = config
         # Store local identity and get public key
@@ -644,11 +690,22 @@ class MeshCoreToMqttPusher:
         self.app_version = __version__
         self.radio_config = node_info["radio_config"]
         self.stats_provider = stats_provider
+        self.radio_stats_provider = radio_stats_provider
         self._status_task = None
         self._running = False
         self._shutdown_requested = False
         self._lock = threading.Lock()
         self._connect_timers: List[threading.Timer] = []
+        # The radio map and default radio id as the daemon built them, captured
+        # here rather than on the first publish: that publish waits for a broker
+        # to connect, and a node whose MQTT is briefly unreachable can take a
+        # live radio save first, which would bake the pending settings in as
+        # though they were what the hardware got. See _radio_map.
+        from ..config import capture_radio_status_baseline
+
+        self._applied_radio_map, self._applied_default_radio_id = capture_radio_status_baseline(
+            config
+        )
 
         # Initialize brokers list
         mqtt_brokers_config = config.get("mqtt_brokers", {})
@@ -726,6 +783,7 @@ class MeshCoreToMqttPusher:
                 node_name=self.node_name,
                 on_connect_callback=self._on_broker_connected,
                 on_disconnect_callback=self._on_broker_disconnected,
+                usage_recorder=usage_recorder,
             )
             self.connections.append(conn)
 
@@ -985,13 +1043,91 @@ class MeshCoreToMqttPusher:
             "radio": radio_config or self.radio_config,
             "client_version": f"openhop_repeater/{self.app_version}",
             "repeat": repeat_state,
-            "stats": {**live_stats, "errors": 0, "queue_len": 0, **(extra_stats or {})},
+            # Defaults first: a provider that reports real figures must win over
+            # them. Spread after live_stats, as they were, they pinned errors to
+            # 0 no matter what the node had counted.
+            "stats": {"errors": 0, "queue_len": 0, **live_stats, **(extra_stats or {})},
         }
+
+        radios = self._radio_map()
+        if radios:
+            status["radios"] = radios
+            # On a Fabric node the top-level ``radio:`` block is the base that
+            # entries inherit from, so it can describe a band no radio is
+            # actually on. Report the default radio instead, which is the one
+            # an observer that ignores ``radios`` should assume.
+            status["radio"] = self._default_radio_str(radios) or status["radio"]
 
         if location:
             status["location"] = location
 
         return self.publish("status", status, retain=True, qos=1)
+
+    def _default_radio_str(self, entries: list) -> Optional[str]:
+        """Air settings of the radio Fabric transmits on by default.
+
+        Mirrors build_radio_stack's rule: ``fabric.default_radio`` when set,
+        otherwise the first configured radio.
+        """
+        fabric = self.config.get("fabric")
+        fabric = fabric if isinstance(fabric, dict) else {}
+        default_id = fabric.get("default_radio") or fabric.get("default_radio_id")
+        if default_id:
+            for entry in entries:
+                if entry["id"] == str(default_id):
+                    return entry["radio"]
+        return entries[0]["radio"] if entries else None
+
+    def _radio_map(self) -> list:
+        """Per-radio air settings for multi-radio nodes, else an empty list.
+
+        This is what makes the ``rx_radio_id`` / ``tx_radio_ids`` on published
+        packets mean something: on its own a radio id is an operator-chosen
+        label, and only this map says which frequency it was. A node runs one
+        radio in the overwhelming majority of deployments, where the existing
+        ``radio`` field already says everything, so the map is published only
+        when there is genuinely more than one band to tell apart.
+
+        Rebuilt per status publish rather than cached whole, because the default
+        radio's air settings can be changed from the web UI while the node runs.
+        Only that radio is retuned by such a save, though, and radios[] entries
+        inherit the top-level ``radio`` block key by key -- so a rebuild that
+        took every entry from the current config would report a new bandwidth
+        for radios still transmitting on the old one, and observers would
+        attribute their packets to a band they are not on. The baseline captured
+        at construction is handed back in, so every non-default radio keeps what
+        it was really configured with until the service restarts.
+
+        The default radio id comes from that same baseline. ``fabric.default_radio``
+        is itself restart-required, so reading it from the live config would let
+        a pending change refresh the radio that was not retuned and freeze the
+        one that was.
+        """
+        from ..config import build_radio_status_entries
+
+        try:
+            entries = build_radio_status_entries(
+                self.config,
+                applied=self._applied_radio_map,
+                default_radio_id=self._applied_default_radio_id,
+            )
+        except Exception as exc:  # pragma: no cover - reporting must not break status
+            logger.debug(f"Could not build radio map for status: {exc}")
+            return []
+        if len(entries) <= 1:
+            return []
+        telemetry = self._radio_telemetry()
+        return [{**entry, **telemetry.get(entry["id"], {})} for entry in entries]
+
+    def _radio_telemetry(self) -> dict:
+        """``{radio_id: {...}}`` from the provider, or empty when there is none."""
+        if not self.radio_stats_provider:
+            return {}
+        try:
+            return self.radio_stats_provider() or {}
+        except Exception as exc:  # pragma: no cover - reporting must not break status
+            logger.debug(f"Could not read per-radio telemetry for status: {exc}")
+            return {}
 
     def publish(self, subtopic: str, payload: dict, retain: bool = False, qos: int = 0):
         """Publish message to all connected brokers"""
@@ -1002,14 +1138,27 @@ class MeshCoreToMqttPusher:
             f"Publishing topic='{subtopic}', {_summarize_payload_for_log(payload, message)}"
         )
 
-        packet_type = payload.get("type")
+        packet_type = _payload_packet_type(payload)
 
         results = []
         with self._lock:
             for conn in self.connections:
                 if conn.enabled and conn.is_connected():
-                    if packet_type in conn.disallowed_types:
+                    if packet_type is not None and packet_type in conn.disallowed_types:
                         _trace(f"Skipped publishing packet type 0x{packet_type:02X} (disallowed)")
+                        # Record the deliberate skip. The warning below reads an
+                        # empty results list as "no broker was reachable", so a
+                        # bare continue made a node whose brokers all filter this
+                        # type warn about its connections on every such packet --
+                        # loudest for exactly the common type someone chose to
+                        # filter. publish_mqtt already records its own intentional
+                        # skips for this reason.
+                        results.append(
+                            (
+                                conn.broker["name"],
+                                f"Skipped: packet type 0x{packet_type:02X} disallowed",
+                            )
+                        )
                         continue
                     result = conn.publish(subtopic, message, retain=retain, qos=qos)
                     results.append((conn.broker["name"], result))

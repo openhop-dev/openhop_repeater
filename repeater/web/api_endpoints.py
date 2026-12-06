@@ -1,3 +1,4 @@
+import copy
 import json
 import logging
 import os
@@ -13,6 +14,7 @@ from typing import Callable, Optional
 import cherrypy
 import yaml
 from openhop_core.protocol import CryptoUtils
+from openhop_core.protocol.constants import MAX_PACKET_PAYLOAD, MAX_PATH_SIZE
 
 from repeater import __version__
 from repeater.companion.identity_resolve import (
@@ -27,7 +29,7 @@ from repeater.companion.utils import (
     trim_companion_contacts_to_fit,
     validate_companion_config_capacity,
 )
-from repeater.config import resolve_storage_dir
+from repeater.config import resolve_storage_dir, validate_fabric_config
 from repeater.handler_helpers.acl import role_name as acl_role_name
 from repeater.modem_config import (
     LEGACY_MODEM_RADIO_TYPES,
@@ -47,6 +49,16 @@ from .update_endpoints import UpdateAPIEndpoints
 
 logger = logging.getLogger("HTTPServer")
 REDACTED_CONFIG_VALUE = "*** REDACTED ***"
+
+
+def _redact_mqtt_broker_passwords(mqtt_brokers):
+    """Copy of an mqtt_brokers section with each broker password replaced by the sentinel."""
+    redacted = copy.deepcopy(mqtt_brokers)
+    for broker in redacted.get("brokers") or []:
+        if isinstance(broker, dict) and broker.get("password"):
+            broker["password"] = REDACTED_CONFIG_VALUE
+    return redacted
+
 
 POLICY_GROUP_KINDS = {
     "channel_hash": "channel_hashes",
@@ -135,6 +147,8 @@ POLICY_GROUP_KINDS = {
 # GET    /api/unscoped_flood_policy - Get unscoped flood policy
 # POST   /api/unscoped_flood_policy - Update unscoped flood policy
 # POST   /api/ping_neighbor - Ping a neighbor node
+# POST   /api/trace - Trace an explicit direct multi-hop path
+# GET    /api/trace_info - Return local identity hashes usable by TRACE
 # POST   /api/discover_neighbors_start - Start a live repeater discovery session
 # GET    /api/discover_neighbors_stream?session_id=X - Stream repeater discovery results over SSE
 # POST   /api/add_discovered_neighbor - Persist a discovered node into the neighbors/adverts table
@@ -149,8 +163,9 @@ POLICY_GROUP_KINDS = {
 
 # ACL (Access Control List)
 # GET    /api/acl_info - Get ACL configuration and stats for all identities
-# GET    /api/acl_clients?identity_hash=0x42&identity_name=repeater - List authenticated clients
-# POST   /api/acl_remove_client {"public_key": "...", "identity_hash": "0x42"} - Remove client from ACL
+# GET    /api/acl_clients?identity_hash=0x42&identity_name=repeater - List ACL entries
+# POST   /api/acl_remove_client {"client_pubkey": "...", "identity_name": "repeater"} - Remove client from ACL
+# POST   /api/acl_set_permissions {"identity_name": "repeater", "client_pubkey": "...", "permissions": 3} - Add/change an ACL entry
 # GET    /api/acl_stats - Overall ACL statistics
 
 # Room Server
@@ -387,6 +402,11 @@ class APIEndpoints:
 
         return None
 
+    def _hash_byte_count(self) -> int:
+        """Bytes in a node hash under the configured path_hash_mode."""
+        mode = self.config.get("mesh", {}).get("path_hash_mode", 0)
+        return {0: 1, 1: 2, 2: 3}.get(mode, 1)
+
     def _fmt_hash(self, pubkey: bytes) -> str:
         """Format a node hash as a hex string respecting the configured path_hash_mode.
 
@@ -394,8 +414,7 @@ class APIEndpoints:
         path_hash_mode 1           → 2-byte  "0x1927"
         path_hash_mode 2           → 3-byte  "0x192722"
         """
-        mode = self.config.get("mesh", {}).get("path_hash_mode", 0)
-        byte_count = {0: 1, 1: 2, 2: 3}.get(mode, 1)
+        byte_count = self._hash_byte_count()
         hex_chars = byte_count * 2
         value = int.from_bytes(bytes(pubkey[:byte_count]), "big")
         return f"0x{value:0{hex_chars}X}"
@@ -1834,6 +1853,12 @@ class APIEndpoints:
     def stats(self):
         try:
             stats = self.stats_getter() if self.stats_getter else {}
+            if isinstance(stats.get("config", {}).get("mqtt_brokers"), dict):
+                # The engine embeds the live section. Send broker passwords as the
+                # sentinel, which update_mqtt_config turns back into the stored one.
+                stats["config"]["mqtt_brokers"] = _redact_mqtt_broker_passwords(
+                    stats["config"]["mqtt_brokers"]
+                )
             runtime_config = normalize_modem_config(self.config, warn=False)
             redact_modem_tokens_in_place(runtime_config)
             # Include active radio configuration in stats so UI can hydrate
@@ -1851,12 +1876,15 @@ class APIEndpoints:
             if daemon is not None:
                 meta = getattr(daemon, "radio_stack_meta", None) or {}
             stats["radio_stack"] = meta
+            # Authoritative per-radio air settings, so clients never have to infer
+            # which profile applies to which radio of a Fabric.
+            stats["radio_profiles"] = self._active_radio_profiles()
             stats["site_name"] = self.config.get("web", {}).get("site_name", "")
             stats["version"] = __version__
             try:
                 import openhop_core
 
-                stats["core_version"] = openhop_core.__version__
+                stats["core_version"] = getattr(openhop_core, "__version__", "unknown")
             except ImportError:
                 stats["core_version"] = "unknown"
             image_info = get_buildroot_image_info()
@@ -2115,6 +2143,65 @@ class APIEndpoints:
         except Exception as e:
             logger.error(f"Error setting duty cycle: {e}", exc_info=True)
             return self._error(e)
+
+    @cherrypy.expose
+    @cherrypy.tools.json_out()
+    @cherrypy.tools.json_in(force=False)
+    def radio_frontend(self):
+        """RF front-end controls of the default radio (KISS or OpenHop modem).
+
+        AGC reset interval, external FEM gain, and the radio chip's boosted RX gain.
+
+        GET  /api/radio_frontend -> capabilities, running and configured values
+        POST /api/radio_frontend {"agc_reset_interval_seconds": 0-3600,
+                                  "fem_rx_gain": bool, "fem_tx_gain": bool,
+                                  "rx_boosted_gain": bool}
+
+        POST applies to the modem first and persists only what it confirms; no
+        restart is needed.
+        """
+        self._set_cors_headers()
+        if cherrypy.request.method == "OPTIONS":
+            return ""
+
+        try:
+            if cherrypy.request.method == "GET":
+                return self._success(self.config_manager.kiss_frontend_status())
+            self._require_post()
+
+            data = cherrypy.request.json or {}
+            if not isinstance(data, dict):
+                return self._error("Request body must be a JSON object")
+            updates = {}
+            if "agc_reset_interval_seconds" in data:
+                agc = data["agc_reset_interval_seconds"]
+                if isinstance(agc, bool) or not isinstance(agc, int) or not 0 <= agc <= 3600:
+                    return self._error("agc_reset_interval_seconds must be an integer 0-3600")
+                updates["agc_reset_interval_seconds"] = agc
+            for key in ("fem_rx_gain", "fem_tx_gain", "rx_boosted_gain"):
+                if key in data:
+                    if not isinstance(data[key], bool):
+                        return self._error(f"{key} must be true or false")
+                    updates[key] = data[key]
+            if not updates:
+                return self._error("No valid settings provided")
+
+            result = self.config_manager.apply_kiss_frontend(updates)
+            status = self.config_manager.kiss_frontend_status()
+            if result["errors"]:
+                detail = ", ".join(f"{k}: {v}" for k, v in result["errors"].items())
+                return {
+                    "success": False,
+                    "error": f"Some settings were not applied ({detail})",
+                    "data": {**status, **result},
+                }
+            return self._success({**status, **result}, restart_required=False)
+
+        except cherrypy.HTTPError:
+            raise
+        except Exception as e:
+            logger.error(f"Radio front-end error: {e}", exc_info=True)
+            return self._error(str(e))
 
     @cherrypy.expose
     @cherrypy.tools.json_out()
@@ -2727,6 +2814,7 @@ class APIEndpoints:
                             },
                             "format": conn.format,
                             "neighbors": getattr(conn, "neighbors_enabled", False),
+                            "sent": dict(conn.sent),
                         }
                     )
 
@@ -3167,6 +3255,14 @@ class APIEndpoints:
                     for existing in (self.config.get("mqtt_brokers", {}) or {}).get("brokers", [])
                     if isinstance(existing, dict) and existing.get("name")
                 }
+                # A name two brokers share maps to None, so neither gets the other's.
+                stored_passwords_by_name = {}
+                for existing in (self.config.get("mqtt_brokers", {}) or {}).get("brokers", []):
+                    if isinstance(existing, dict) and existing.get("name"):
+                        name = str(existing.get("name"))
+                        stored_passwords_by_name[name] = (
+                            None if name in stored_passwords_by_name else existing.get("password")
+                        )
 
                 validated = []
                 for i, b in enumerate(brokers):
@@ -3227,7 +3323,20 @@ class APIEndpoints:
                     else:
                         new_broker["use_jwt_auth"] = False
                         new_broker["username"] = b.get("username", None)
-                        new_broker["password"] = b.get("password", None)
+                        password = b.get("password", None)
+                        if password == REDACTED_CONFIG_VALUE:
+                            # /api/stats sends this in place of the stored password;
+                            # previous_name lets a renamed broker keep it.
+                            lookup_name = str(b.get("previous_name") or new_broker["name"]).strip()
+                            password = stored_passwords_by_name.get(lookup_name)
+                            if not password:
+                                return self._error(f"Broker at index {i}: enter its password again")
+                        elif isinstance(password, str) and REDACTED_CONFIG_VALUE in password:
+                            return self._error(
+                                f"Broker at index {i}: clear the password field before "
+                                "entering a new password"
+                            )
+                        new_broker["password"] = password
 
                     validated.append(new_broker)
 
@@ -3578,6 +3687,14 @@ class APIEndpoints:
                 if radio_disabled:
                     add_warning("radio_type", "Radio is disabled (radio_type none/null/off)")
 
+                # Fabric fan-out otherwise fails only once the radio stack is
+                # built, which is too late to be worth reporting: the restart it
+                # blocks is the one that would have surfaced it.
+                try:
+                    validate_fabric_config(config_yaml)
+                except ValueError as exc:
+                    add_error("fabric", str(exc))
+
             valid = len(errors) == 0
             return self._success(
                 {
@@ -3865,10 +3982,36 @@ class APIEndpoints:
 
     @cherrypy.expose
     @cherrypy.tools.json_out()
+    def network_usage(self, days=None, hours=None):
+        """Persisted complete-minute usage; available only below authenticated /api."""
+        if cherrypy.request.method != "GET":
+            cherrypy.response.headers["Allow"] = "GET"
+            cherrypy.response.status = 405
+            return self._error("Method not allowed. This endpoint requires GET.")
+        if days is not None and hours is not None:
+            cherrypy.response.status = 400
+            return self._error("Specify either hours or days, not both")
+        if days is not None and str(days) not in {str(value) for value in range(1, 8)}:
+            cherrypy.response.status = 400
+            return self._error("days must be an integer between 1 and 7")
+        if hours is not None and str(hours) not in {str(value) for value in range(1, 169)}:
+            cherrypy.response.status = 400
+            return self._error("hours must be an integer between 1 and 168")
+        selected_hours = int(hours) if hours is not None else int(days or 1) * 24
+        try:
+            return self._get_storage().network_usage.snapshot(hours=selected_hours)
+        except Exception:  # noqa: BLE001 - never expose storage exception details
+            cherrypy.response.status = 503
+            return self._error("Network usage history unavailable")
+
+    @cherrypy.expose
+    @cherrypy.tools.json_out()
     def packet_stats(self, hours=24):
         try:
             hours = int(hours)
-            stats = self._get_storage().get_packet_stats(hours=hours)
+            stats = self._get_storage().get_packet_stats(
+                hours=hours, radio_profiles=self._active_radio_profiles()
+            )
             return self._success(stats)
         except Exception as e:
             logger.error(f"Error getting packet stats: {e}")
@@ -3890,7 +4033,9 @@ class APIEndpoints:
     def route_stats(self, hours=24):
         try:
             hours = int(hours)
-            stats = self._get_storage().get_route_stats(hours=hours)
+            stats = self._get_storage().get_route_stats(
+                hours=hours, radio_profiles=self._active_radio_profiles()
+            )
             return self._success(stats)
         except Exception as e:
             logger.error(f"Error getting route stats: {e}")
@@ -3912,7 +4057,8 @@ class APIEndpoints:
             if row_limit < 1:
                 raise ValueError("limit must be >= 1")
 
-            links = tracker.snapshot(active_within_seconds=active_window)
+            radio_ids = [profile.get("radio_id") for profile in self._active_radio_profiles()]
+            links = tracker.snapshot(active_within_seconds=active_window, radio_ids=radio_ids)
             links = links[:row_limit]
             return self._success(
                 {
@@ -3931,7 +4077,14 @@ class APIEndpoints:
     @cherrypy.expose
     @cherrypy.tools.json_out()
     def neighbor_link_history(
-        self, peer_hash=None, path_hash_size=None, hours=24, limit=1000, bucket_seconds=None
+        self,
+        peer_hash=None,
+        path_hash_size=None,
+        hours=24,
+        limit=1000,
+        bucket_seconds=None,
+        radio_id=None,
+        by_radio=None,
     ):
         try:
             if not peer_hash:
@@ -3943,6 +4096,8 @@ class APIEndpoints:
             window_hours = int(hours)
             row_limit = int(limit)
             bucket_s = max(60, int(bucket_seconds)) if bucket_seconds is not None else None
+            radio = str(radio_id).strip() if radio_id else None
+            split = str(by_radio).strip().lower() in ("1", "true", "yes") if by_radio else False
 
             rows = self._get_storage().get_neighbor_link_history(
                 peer_hash=str(peer_hash),
@@ -3950,6 +4105,8 @@ class APIEndpoints:
                 hours=window_hours,
                 limit=row_limit,
                 bucket_seconds=bucket_s,
+                radio_id=radio,
+                by_radio=split,
             )
             data = {
                 "peer_hash": str(peer_hash).upper(),
@@ -3958,9 +4115,13 @@ class APIEndpoints:
                 "limit": row_limit,
                 "count": len(rows),
             }
+            if radio:
+                data["radio_id"] = radio
             if bucket_s is not None:
                 data["bucket_seconds"] = bucket_s
                 data["buckets"] = rows
+                if split:
+                    data["by_radio"] = True
             else:
                 data["rows"] = rows
             return self._success(data)
@@ -4080,6 +4241,28 @@ class APIEndpoints:
             logger.error(f"Error getting airtime data: {e}")
             return self._error(e)
 
+    def _active_radio_profiles(self) -> list:
+        """Air settings of the radios currently on the air, in configured order.
+
+        Rebuilt from the live config rather than read from the boot-time
+        ``radio_stack_meta`` snapshot, so a live radio reconfiguration is
+        reflected without a restart. Falls back to the daemon's snapshot if the
+        config cannot be read.
+        """
+        try:
+            from repeater.config import build_radio_profiles
+
+            profiles = build_radio_profiles(self.config)
+            if profiles:
+                return profiles
+        except Exception as e:
+            logger.warning(f"Could not derive radio profiles from config: {e}")
+
+        daemon = getattr(self, "daemon_instance", None)
+        meta = getattr(daemon, "radio_stack_meta", None) or {} if daemon is not None else {}
+        snapshot = meta.get("radio_profiles")
+        return list(snapshot) if isinstance(snapshot, list) else []
+
     @cherrypy.expose
     @cherrypy.tools.json_out()
     def airtime_chart_data(
@@ -4095,7 +4278,15 @@ class APIEndpoints:
         """Server-side aggregated airtime utilization for chart rendering.
 
         Returns pre-bucketed rx_ms/tx_ms per time bucket instead of raw packet rows,
-        reducing response size from potentially hundreds of KB to a few KB.
+        reducing response size from potentially hundreds of KB to a few KB. The
+        response carries one series per active radio under ``radios`` alongside the
+        legacy combined fields.
+
+        The server's own radio configuration decides which profile each radio's
+        airtime is computed with; a two-radio Fabric must never have one
+        caller-supplied profile applied to both sides. The ``sf``/``bw_hz``/``cr``/
+        ``preamble`` query parameters are kept only as a fallback for callers
+        talking to a configuration this server cannot read profiles from.
         """
         try:
             now = __import__("time").time()
@@ -4110,10 +4301,38 @@ class APIEndpoints:
                 bw_hz=int(bw_hz),
                 cr=int(cr),
                 preamble=int(preamble),
+                radio_profiles=self._active_radio_profiles(),
             )
             return self._success(result)
         except Exception as e:
             logger.error(f"Error getting airtime chart data: {e}")
+            return self._error(e)
+
+    @cherrypy.expose
+    @cherrypy.tools.json_out()
+    def radio_packet_rates(self, hours=24, bucket_seconds=None):
+        """Receptions and transmissions per radio per bucket, for per-radio rate charts.
+
+        A relay sent on both radios of a bridge counts as a transmission on each.
+        """
+        try:
+            window_hours = max(1, min(int(hours), 168))
+            if bucket_seconds is None:
+                bucket_s = 300 if window_hours <= 6 else 3600
+            else:
+                bucket_s = max(60, min(int(bucket_seconds), 86400))
+            end_ts = time.time()
+            result = self._get_storage().get_radio_packet_rates(
+                start_timestamp=end_ts - window_hours * 3600,
+                end_timestamp=end_ts,
+                bucket_seconds=bucket_s,
+                radio_profiles=self._active_radio_profiles(),
+            )
+            return self._success(dict(result, hours=window_hours))
+        except ValueError as e:
+            return self._error(f"Invalid parameter format: {e}")
+        except Exception as e:
+            logger.error(f"Error getting radio packet rates: {e}")
             return self._error(e)
 
     @cherrypy.expose
@@ -4142,7 +4361,8 @@ class APIEndpoints:
 
     @cherrypy.expose
     @cherrypy.tools.json_out()
-    def rrd_data(self):
+    def rrd_data(self, **kwargs):
+        # CherryPy dispatches query parameters as keywords before _get_params reads them.
         try:
             params = self._get_params(
                 {"start_time": None, "end_time": None, "resolution": "average"}
@@ -4371,6 +4591,7 @@ class APIEndpoints:
                 end_timestamp=end_ts,
                 bucket_seconds=bucket_s,
                 severe_attempt_threshold=severe_threshold,
+                radio_profiles=self._active_radio_profiles(),
             )
 
             rrd_data = storage.get_rrd_data(
@@ -4457,6 +4678,12 @@ class APIEndpoints:
                 ),
             }
 
+            limitations = [
+                "LBT attempts are derived from stored per-packet retry counts (lbt_attempts + 1).",
+                "Per-attempt RSSI/SNR and channel frequency are not recorded for each LBT attempt.",
+                "Airtime utilisation is not available in the current RRD metric set for direct alignment.",
+            ]
+
             diagnostics = {
                 "start_time": int(start_ts),
                 "end_time": int(end_ts),
@@ -4467,12 +4694,19 @@ class APIEndpoints:
                 "packet_types": lbt.get("packet_types", []),
                 "packet_type_buckets": merged_packet_type_buckets,
                 "correlations": correlations,
-                "limitations": [
-                    "LBT attempts are derived from stored per-packet retry counts (lbt_attempts + 1).",
-                    "Per-attempt RSSI/SNR and channel frequency are not recorded for each LBT attempt.",
-                    "Airtime utilisation is not available in the current RRD metric set for direct alignment.",
-                ],
+                "limitations": limitations,
             }
+
+            if "radios" in lbt:
+                # Per-radio buckets carry no rf block: the RRD series behind it is
+                # node-wide, so attaching it to one radio would read as that
+                # radio's own RSSI, SNR and loss.
+                diagnostics["radios"] = lbt["radios"]
+                diagnostics["unattributed_transmissions"] = lbt.get("unattributed_transmissions", 0)
+                limitations.append(
+                    "Per-radio figures count physical transmissions and carry no RF or "
+                    "packet-type breakdown; the combined figures count each packet once."
+                )
 
             return self._success(diagnostics)
 
@@ -4772,6 +5006,7 @@ class APIEndpoints:
             "bandwidth": 62500,          # Bandwidth in Hz (valid: 7.8, 10.4, 15.6, 20.8, 31.25, 41.7, 62.5, 125, 250, 500 kHz)
             "spreading_factor": 8,       # Spreading factor (5-12)
             "coding_rate": 8,            # Coding rate (5-8 for 4/5 to 4/8)
+            "preamble_length": 32,       # Preamble length (1-255 whole symbols)
             "tx_delay_factor": 1.0,      # Flood TX delay airtime multiplier (0.0-5.0)
             "direct_tx_delay_factor": 0.5,  # Direct TX delay airtime multiplier (0.0-5.0)
             "rx_delay_base": 0.0,        # RX delay base (>= 0)
@@ -4810,26 +5045,48 @@ class APIEndpoints:
             if "mesh" not in self.config:
                 self.config["mesh"] = {}
 
-            # Optional multi-radio target. When radios[] exists and radio_id is
-            # provided, LoRa air settings are written into that entry's radio{}
-            # instead of (or in addition to) the legacy top-level radio{}.
+            # A Fabric edit targets the named radio, or its default when the old
+            # single-radio request shape omits radio_id.
+            # A blank radio_id is the request not naming one, not a request to
+            # name the empty string. Left as-is it fell past the radios[] lookup
+            # without matching or erroring, wrote the top-level block alone, and
+            # left the default radio's own entry behind -- hardware on one
+            # bandwidth, its duty-cycle meter on another.
             target_radio_id = data.get("radio_id")
+            if isinstance(target_radio_id, str) and not target_radio_id.strip():
+                target_radio_id = None
             radios_list = self.config.get("radios")
             target_radio_cfg = self.config["radio"]
             target_entry = None
-            if isinstance(radios_list, list) and target_radio_id:
+            target_is_default = False
+            effective_target_id = target_radio_id
+            if isinstance(radios_list, list) and radios_list:
+                fabric = (
+                    self.config.get("fabric") if isinstance(self.config.get("fabric"), dict) else {}
+                )
+                default_id = fabric.get("default_radio") or fabric.get("default_radio_id")
+                if default_id is None:
+                    first = radios_list[0] if isinstance(radios_list[0], dict) else {}
+                    default_id = first.get("id") or first.get("radio_id")
+                if effective_target_id is None:
+                    effective_target_id = default_id
+
+            if isinstance(radios_list, list) and effective_target_id:
                 for entry in radios_list:
                     if not isinstance(entry, dict):
                         continue
                     rid = entry.get("id") or entry.get("radio_id")
-                    if str(rid) == str(target_radio_id):
+                    if str(rid) == str(effective_target_id):
                         target_entry = entry
                         if not isinstance(entry.get("radio"), dict):
                             entry["radio"] = {}
                         target_radio_cfg = entry["radio"]
                         break
                 if target_entry is None:
-                    return self._error(f"Unknown radio_id={target_radio_id!r}")
+                    return self._error(f"Unknown radio_id={effective_target_id!r}")
+                target_is_default = default_id is not None and str(default_id) == str(
+                    effective_target_id
+                )
 
             def _set_radio_param(key, value):
                 target_radio_cfg[key] = value
@@ -4837,21 +5094,17 @@ class APIEndpoints:
                 # radio or when no radios[] list is active.
                 if target_entry is None:
                     self.config["radio"][key] = value
-                else:
-                    default_id = None
-                    fabric = (
-                        self.config.get("fabric")
-                        if isinstance(self.config.get("fabric"), dict)
-                        else {}
-                    )
-                    default_id = fabric.get("default_radio") or fabric.get("default_radio_id")
-                    if default_id is None and radios_list:
-                        first = radios_list[0] if isinstance(radios_list[0], dict) else {}
-                        default_id = first.get("id") or first.get("radio_id")
-                    if default_id is not None and str(default_id) == str(target_radio_id):
-                        if "radio" not in self.config or not isinstance(self.config["radio"], dict):
-                            self.config["radio"] = {}
-                        self.config["radio"][key] = value
+                elif target_is_default:
+                    if "radio" not in self.config or not isinstance(self.config["radio"], dict):
+                        self.config["radio"] = {}
+                    self.config["radio"][key] = value
+
+            if "preamble_length" in data:
+                preamble = float(data["preamble_length"])
+                if not 1 <= preamble <= 255 or not preamble.is_integer():
+                    return self._error("Preamble length must be 1-255 whole symbols")
+                _set_radio_param("preamble_length", int(preamble))
+                applied.append(f"preamble={int(preamble)}")
 
             # Update TX power (up to 30 dBm for high-power radios)
             if "tx_power" in data:
@@ -4864,9 +5117,9 @@ class APIEndpoints:
             # Update frequency (in Hz)
             if "frequency" in data:
                 freq = float(data["frequency"])
-                if freq < 100_000_000 or freq > 1_000_000_000:
+                if not 100_000_000 <= freq <= 1_000_000_000:
                     return self._error("Frequency must be 100-1000 MHz")
-                _set_radio_param("frequency", freq)
+                _set_radio_param("frequency", round(freq))
                 applied.append(f"freq={freq / 1_000_000:.3f}MHz")
 
             # Update bandwidth (in Hz)
@@ -5020,8 +5273,19 @@ class APIEndpoints:
             if not applied:
                 return self._error("No valid settings provided")
 
-            live_sections = ["repeater", "delays", "radio"]
-            if target_entry is not None:
+            live_sections = ["repeater", "delays"]
+            radio_fields = {
+                "tx_power",
+                "frequency",
+                "bandwidth",
+                "spreading_factor",
+                "coding_rate",
+                "preamble_length",
+            }
+            radio_changed = any(field in data for field in radio_fields)
+            if radio_changed and (target_entry is None or target_is_default):
+                live_sections.append("radio")
+            elif radio_changed:
                 live_sections.append("radios")
             if "mesh" in self.config and any(k in data for k in ("path_hash_mode", "loop_detect")):
                 live_sections.append("mesh")
@@ -5061,8 +5325,16 @@ class APIEndpoints:
 
     @cherrypy.expose
     @cherrypy.tools.json_out()
-    def noise_floor_history(self, hours: int = 24, limit: int = None, offset: int = 0):
+    def noise_floor_history(
+        self, hours: int = 24, limit: int = None, offset: int = 0, radio_id: str = None
+    ):
+        """Noise floor samples, optionally for one radio.
 
+        On a node with two or more radios each row names the radio it was read
+        from, and ``radio_id`` pages that radio's samples on their own. Paging
+        the combined series by offset is stable only when nothing is filtered
+        out, which is why the RF Health page names a radio.
+        """
         try:
             storage = self._get_storage()
             hours = int(hours)
@@ -5078,31 +5350,37 @@ class APIEndpoints:
                 hours=hours,
                 limit=normalized_limit,
                 offset=offset,
+                radio_id=radio_id or None,
+                radio_profiles=self._active_radio_profiles(),
             )
 
-            return self._success(
-                {
-                    "history": history,
-                    "hours": hours,
-                    "count": len(history),
-                    "limit": normalized_limit,
-                    "offset": offset,
-                }
-            )
+            payload = {
+                "history": history,
+                "hours": hours,
+                "count": len(history),
+                "limit": normalized_limit,
+                "offset": offset,
+            }
+            if radio_id:
+                payload["radio_id"] = radio_id
+            return self._success(payload)
         except Exception as e:
             logger.error(f"Error fetching noise floor history: {e}")
             return self._error(e)
 
     @cherrypy.expose
     @cherrypy.tools.json_out()
-    def noise_floor_stats(self, hours: int = 24):
-
+    def noise_floor_stats(self, hours: int = 24, radio_id: str = None):
+        """Noise floor summary, for one radio when ``radio_id`` is given."""
         try:
             storage = self._get_storage()
             hours = int(hours)
-            stats = storage.get_noise_floor_stats(hours=hours)
+            stats = storage.get_noise_floor_stats(hours=hours, radio_id=radio_id or None)
 
-            return self._success({"stats": stats, "hours": hours})
+            payload = {"stats": stats, "hours": hours}
+            if radio_id:
+                payload["radio_id"] = radio_id
+            return self._success(payload)
         except Exception as e:
             logger.error(f"Error fetching noise floor stats: {e}")
             return self._error(e)
@@ -5123,27 +5401,42 @@ class APIEndpoints:
 
     @cherrypy.expose
     @cherrypy.tools.json_out()
-    def crc_error_count(self, hours: int = 24):
-        """Return total CRC errors within the given time window."""
+    def crc_error_count(self, hours: int = 24, radio_id: str = None):
+        """Return total CRC errors within the given time window, or for one radio."""
         try:
             storage = self._get_storage()
             hours = int(hours)
-            count = storage.get_crc_error_count(hours=hours)
-            return self._success({"crc_error_count": count, "hours": hours})
+            count = storage.get_crc_error_count(hours=hours, radio_id=radio_id or None)
+            payload = {"crc_error_count": count, "hours": hours}
+            if radio_id:
+                payload["radio_id"] = radio_id
+            return self._success(payload)
         except Exception as e:
             logger.error(f"Error fetching CRC error count: {e}")
             return self._error(e)
 
     @cherrypy.expose
     @cherrypy.tools.json_out()
-    def crc_error_history(self, hours: int = 24, limit: int = None):
-        """Return CRC error records within the given time window."""
+    def crc_error_history(self, hours: int = 24, limit: int = None, radio_id: str = None):
+        """Return CRC error records within the given time window.
+
+        On a node with two or more radios each row names the radio whose counter
+        the errors came from; ``radio_id`` narrows the series to one radio.
+        """
         try:
             storage = self._get_storage()
             hours = int(hours)
             limit = int(limit) if limit else None
-            history = storage.get_crc_error_history(hours=hours, limit=limit)
-            return self._success({"history": history, "hours": hours, "count": len(history)})
+            history = storage.get_crc_error_history(
+                hours=hours,
+                limit=limit,
+                radio_id=radio_id or None,
+                radio_profiles=self._active_radio_profiles(),
+            )
+            payload = {"history": history, "hours": hours, "count": len(history)}
+            if radio_id:
+                payload["radio_id"] = radio_id
+            return self._success(payload)
         except Exception as e:
             logger.error(f"Error fetching CRC error history: {e}")
             return self._error(e)
@@ -5762,6 +6055,212 @@ class APIEndpoints:
     @cherrypy.expose
     @cherrypy.tools.json_out()
     @cherrypy.tools.json_in()
+    def trace(self):
+        """Send a direct TRACE packet over an explicit multi-hop path."""
+
+        self._set_cors_headers()
+
+        if cherrypy.request.method == "OPTIONS":
+            return ""
+
+        try:
+            self._require_post()
+            data = cherrypy.request.json or {}
+            raw_path = data.get("path")
+            if not isinstance(raw_path, list) or not raw_path:
+                return self._error("path must be a non-empty array")
+
+            try:
+                timeout = int(data.get("timeout", 15))
+            except (TypeError, ValueError):
+                return self._error("timeout must be an integer")
+            if timeout < 1 or timeout > 120:
+                return self._error("timeout must be between 1 and 120 seconds")
+
+            configured_mode = self.config.get("mesh", {}).get("path_hash_mode", 0)
+            try:
+                path_hash_mode = int(data.get("path_hash_mode", configured_mode))
+            except (TypeError, ValueError):
+                return self._error("path_hash_mode must be 0, 1, or 2")
+            if path_hash_mode not in (0, 1, 2):
+                return self._error("path_hash_mode must be 0, 1, or 2")
+
+            # TRACE flags use MeshCore's exponent encoding: 1, 2, or 4 bytes
+            # per hop for flags 0, 1, or 2. This differs from the ordinary
+            # packet path hash mode, whose mode 2 means three bytes; a 3-byte
+            # config therefore defaults to 4-byte TRACE hashes.
+            byte_count = 1 << path_hash_mode
+            hex_chars = byte_count * 2
+            # On-air hops are the remote hops plus the closing local hop; 9 = tag+auth+flags.
+            max_wire_hops = min(MAX_PATH_SIZE - 1, (MAX_PACKET_PAYLOAD - 9) // byte_count)
+            max_remote_hops = max_wire_hops - 1
+            if len(raw_path) > max_remote_hops:
+                return self._error(
+                    f"path cannot contain more than {max_remote_hops} hops "
+                    f"for {byte_count}-byte hashes"
+                )
+
+            path_values = []
+            max_hash = (1 << (byte_count * 8)) - 1
+            for hop in raw_path:
+                if isinstance(hop, str):
+                    digits = hop[2:] if hop.lower().startswith("0x") else hop
+                    if len(digits) != hex_chars or not all(
+                        c in "0123456789abcdefABCDEF" for c in digits
+                    ):
+                        return self._error(
+                            f"Invalid path hop {hop!r}: expected {hex_chars} hex characters"
+                        )
+                    value = int(digits, 16)
+                elif isinstance(hop, int) and not isinstance(hop, bool):
+                    value = hop
+                else:
+                    return self._error(f"Invalid path hop: {hop!r}")
+                if value < 0 or value > max_hash:
+                    return self._error(f"Each path hop must be a valid {byte_count}-byte hash")
+                path_values.append(value)
+
+            # The API accepts only the remote hops; the local repeater owns
+            # route closure so callers need not know or send their own hash.
+            if not self.daemon_instance or not getattr(
+                self.daemon_instance, "local_identity", None
+            ):
+                return self._error("Local repeater identity not available")
+            public_key = bytes(self.daemon_instance.local_identity.get_public_key())
+            local_hash = int.from_bytes(public_key[:byte_count], "big")
+            # Callers supply route hops; local endpoints are API-owned.
+            # Do not reject or reinterpret values that happen to equal local_hash.
+            path_values = [local_hash, *path_values, local_hash]
+
+            trace_flags = path_hash_mode
+            # Injection transmits immediately; the origin is not an RF hop.
+            path_bytes = b"".join(value.to_bytes(byte_count, "big") for value in path_values[1:])
+            target_hash = path_values[-1]
+
+            if not hasattr(self.daemon_instance, "router"):
+                return self._error("Packet router not available")
+            router = self.daemon_instance.router
+            if not hasattr(self.daemon_instance, "trace_helper"):
+                return self._error("Trace helper not available")
+            trace_helper = self.daemon_instance.trace_helper
+
+            trace_tag = secrets.randbits(32)
+            from openhop_core.protocol import PacketBuilder
+
+            packet = PacketBuilder.create_trace(
+                tag=trace_tag,
+                auth_code=0x12345678,
+                flags=trace_flags,
+                path=list(path_bytes),
+            )
+
+            import asyncio
+
+            async def send_and_wait():
+                event = trace_helper.register_trace(trace_tag, path_bytes, trace_flags, timeout)
+                if not await router.inject_packet(packet):
+                    raise RuntimeError("Trace packet could not be transmitted")
+                logger.info(
+                    "Trace sent over %s hops to 0x%0*x (path_hash_mode=%s, tag=%s)",
+                    len(path_values),
+                    hex_chars,
+                    target_hash,
+                    path_hash_mode,
+                    trace_tag,
+                )
+                try:
+                    await asyncio.wait_for(event.wait(), timeout=timeout)
+                    return True
+                except asyncio.TimeoutError:
+                    return False
+
+            try:
+                if self.event_loop is None:
+                    return self._error("Event loop not available")
+                future = asyncio.run_coroutine_threadsafe(send_and_wait(), self.event_loop)
+                response_received = future.result(timeout=timeout + 1)
+            except Exception as e:
+                logger.error("Error waiting for trace response: %s", e)
+                trace_helper.pending_pings.pop(trace_tag, None)
+                return self._error(f"Error waiting for response: {e}")
+
+            if not response_received:
+                trace_helper.pending_pings.pop(trace_tag, None)
+                return self._error(f"Trace timeout after {timeout}s")
+
+            trace_info = trace_helper.pending_pings.pop(trace_tag, None)
+            if not trace_info:
+                return self._error("Trace info not found after response")
+            result = trace_info.get("result")
+            if not result:
+                return self._error("Received trace response but no data")
+
+            if result.get("trace_hops"):
+                grouped_path = [int.from_bytes(bytes(hop), "big") for hop in result["trace_hops"]]
+            else:
+                raw_result_path = result.get("path", [])
+                grouped_path = [
+                    int.from_bytes(bytes(raw_result_path[i : i + byte_count]), "big")
+                    for i in range(0, len(raw_result_path), byte_count)
+                ]
+
+            return self._success(
+                {
+                    "requested_path": [f"0x{value:0{hex_chars}x}" for value in path_values],
+                    "path": [f"0x{value:0{hex_chars}x}" for value in [local_hash, *grouped_path]],
+                    "path_snrs": result.get("path_snrs", []),
+                    "rtt_ms": round(
+                        (result["received_at"] - trace_info["sent_at"]) * 1000,
+                        2,
+                    ),
+                    "snr_db": result["snr"],
+                    "rssi": result["rssi"],
+                    "tag": trace_tag,
+                    "path_hash_mode": path_hash_mode,
+                },
+                message="Trace successful",
+            )
+
+        except cherrypy.HTTPError:
+            raise
+        except Exception as e:
+            logger.error("Error tracing path: %s", e, exc_info=True)
+            return self._error(str(e))
+
+    @cherrypy.expose
+    @cherrypy.tools.json_out()
+    def trace_info(self):
+        """Return the local repeater hashes supported by the TRACE endpoint."""
+
+        self._set_cors_headers()
+        if cherrypy.request.method == "OPTIONS":
+            return ""
+        try:
+            if not self.daemon_instance or not getattr(
+                self.daemon_instance, "local_identity", None
+            ):
+                return self._error("Local repeater identity not available")
+            public_key = bytes(self.daemon_instance.local_identity.get_public_key())
+            return self._success(
+                {
+                    "hashes": {
+                        str(
+                            byte_count
+                        ): f"0x{int.from_bytes(public_key[:byte_count], 'big'):0{byte_count * 2}x}"
+                        for byte_count in (1, 2, 4)
+                    },
+                    "path_hash_modes": {"1": 0, "2": 1, "4": 2},
+                }
+            )
+        except cherrypy.HTTPError:
+            raise
+        except Exception as e:
+            logger.error("Error getting trace info: %s", e, exc_info=True)
+            return self._error(str(e))
+
+    @cherrypy.expose
+    @cherrypy.tools.json_out()
+    @cherrypy.tools.json_in()
     def discover_neighbors_start(self):
 
         self._set_cors_headers()
@@ -6162,6 +6661,22 @@ class APIEndpoints:
             logger.error(f"Error getting identity: {e}")
             return self._error(e)
 
+    def _identity_name_taken(self, name: str, skip: tuple = None) -> bool:
+        """Whether another identity already uses ``name``.
+
+        Names are unique across the repeater, rooms and companions alike: the
+        boot check (IdentityManager.validate_specs) refuses a duplicate, so
+        saving one would leave a config the next restart cannot load.
+        """
+        if name == "repeater":
+            return True
+        identities = self.config.get("identities") or {}
+        for kind in ("room_servers", "companions"):
+            for i, entry in enumerate(identities.get(kind) or []):
+                if (kind, i) != skip and str(entry.get("name") or "").strip() == name:
+                    return True
+        return False
+
     @cherrypy.expose
     @cherrypy.tools.json_out()
     @cherrypy.tools.json_in()
@@ -6263,8 +6778,8 @@ class APIEndpoints:
                         return self._error("Companion identity_key must be a valid hex string")
 
                 companions = identities_config.get("companions") or []
-                if any(str(c.get("name") or "").strip() == name for c in companions):
-                    return self._error(f"Companion with name '{name}' already exists")
+                if self._identity_name_taken(name):
+                    return self._error(f"Identity with name '{name}' already exists")
 
                 try:
                     bridge_settings = parse_companion_bridge_kwargs(settings)
@@ -6314,8 +6829,15 @@ class APIEndpoints:
             else:
                 # Room server
                 room_servers = identities_config.get("room_servers") or []
-                if any(str(r.get("name") or "").strip() == name for r in room_servers):
+                if self._identity_name_taken(name):
                     return self._error(f"Identity with name '{name}' already exists")
+                # As in update_identity: the boot check refuses a shared key, and
+                # the two rooms would share one access list.
+                new_pubkey = derive_companion_public_key_hex(identity_key)
+                if new_pubkey and new_pubkey in self._other_identity_pubkeys(-1):
+                    return self._error(
+                        "That key is already used by another identity; no change was made"
+                    )
 
                 new_identity = {
                     "name": name,
@@ -6323,6 +6845,21 @@ class APIEndpoints:
                     "type": identity_type,
                     "settings": settings,
                 }
+                # A new room has no stored access list. Rows already under its
+                # name are leftovers of a deleted room whose cleanup failed; they
+                # must be gone before the room exists, or they become its grants.
+                login_helper = getattr(self.daemon_instance, "login_helper", None)
+                store = getattr(login_helper, "sqlite_handler", None)
+                if store is not None:
+                    from repeater.handler_helpers.acl import acl_identity_label
+
+                    try:
+                        store.delete_acl_label(acl_identity_label(name, "room_server"))
+                    except Exception as e:
+                        return self._error(
+                            f"Could not clear an old access list stored under '{name}': {e}"
+                        )
+
                 room_servers.append(new_identity)
                 self.config["identities"]["room_servers"] = room_servers
 
@@ -6498,12 +7035,8 @@ class APIEndpoints:
                     new_name = str(new_name).strip() if new_name is not None else ""
                     if not new_name:
                         return self._error("new_name cannot be empty")
-                    if any(
-                        str(c.get("name") or "").strip() == new_name
-                        for i, c in enumerate(companions)
-                        if i != identity_index
-                    ):
-                        return self._error(f"Companion with name '{new_name}' already exists")
+                    if self._identity_name_taken(new_name, ("companions", identity_index)):
+                        return self._error(f"Identity with name '{new_name}' already exists")
                     identity["name"] = new_name
 
                 if "identity_key" in data and data["identity_key"]:
@@ -6605,19 +7138,30 @@ class APIEndpoints:
 
             # Update fields
             identity = room_servers[identity_index]
+            # Snapshot for a refused update: `identity` is the live config
+            # entry, and a later unrelated save would write a half-applied one.
+            snapshot = copy.deepcopy(identity)
+
+            def refuse(message):
+                # Restore in place: the identity manager holds this dict. Drop
+                # only the added keys, never all of them, so a concurrent config
+                # save cannot catch the room with no name or key.
+                for key in [k for k in identity if k not in snapshot]:
+                    del identity[key]
+                identity.update(snapshot)
+                return self._error(message)
+
+            old_identity_key = snapshot.get("identity_key")
+            old_name = snapshot.get("name")
 
             if "new_name" in data:
                 new_name = data["new_name"]
                 new_name = str(new_name).strip() if new_name is not None else ""
                 if not new_name:
-                    return self._error("new_name cannot be empty")
+                    return refuse("new_name cannot be empty")
                 # Check if new name conflicts
-                if any(
-                    str(r.get("name") or "").strip() == new_name
-                    for i, r in enumerate(room_servers)
-                    if i != identity_index
-                ):
-                    return self._error(f"Identity with name '{new_name}' already exists")
+                if self._identity_name_taken(new_name, ("room_servers", identity_index)):
+                    return refuse(f"Identity with name '{new_name}' already exists")
                 identity["name"] = new_name
 
             # Only update identity_key if a valid full key is provided
@@ -6629,13 +7173,25 @@ class APIEndpoints:
                     try:
                         # Validate it's proper hex
                         bytes.fromhex(new_key)
-                        identity["identity_key"] = new_key
-                        logger.info(f"Updated identity_key for '{name_s}'")
                     except ValueError:
                         # Invalid hex, silently ignore
-                        pass
+                        new_key = None
+                    if new_key is not None:
+                        # Two identities on one key would share an access list
+                        # (and a mesh address); refuse before anything is changed.
+                        new_pubkey = derive_companion_public_key_hex(new_key)
+                        if not new_pubkey:
+                            return refuse("identity_key is not a usable private key")
+                        if new_pubkey in self._other_identity_pubkeys(identity_index):
+                            return refuse(
+                                "That key is already used by another identity; no change was made"
+                            )
+                        identity["identity_key"] = new_key
+                        logger.info(f"Updated identity_key for '{name_s}'")
 
             if "settings" in data:
+                if not isinstance(data["settings"], dict):
+                    return refuse("settings must be an object")
                 # Merge settings
                 if "settings" not in identity:
                     identity["settings"] = {}
@@ -6643,24 +7199,54 @@ class APIEndpoints:
 
                 for field in ("flood_advert_interval_hours", "direct_advert_interval_hours"):
                     if field in identity["settings"]:
-                        hours = int(identity["settings"][field])
+                        try:
+                            hours = int(identity["settings"][field])
+                        except (TypeError, ValueError):
+                            # refuse(), not a raise: the rename above must be undone.
+                            return refuse(f"{field} must be a whole number of hours")
                         if hours != 0 and (hours < 1 or hours > 168):
-                            return self._error(f"{field} must be 0 (off) or 1-168 hours")
+                            return refuse(f"{field} must be 0 (off) or 1-168 hours")
                         identity["settings"][field] = hours
 
                 # Validate passwords are different if both are now set
                 admin_pw = identity["settings"].get("admin_password")
                 guest_pw = identity["settings"].get("guest_password")
                 if admin_pw and guest_pw and admin_pw == guest_pw:
-                    return self._error("admin_password and guest_password must be different")
+                    return refuse("admin_password and guest_password must be different")
 
             # Save to config
             room_servers[identity_index] = identity
             self.config["identities"]["room_servers"] = room_servers
 
-            saved = self.config_manager.save_to_file()
-            if not saved:
-                return self._error("Failed to save configuration to file")
+            class _SaveFailed(Exception):
+                pass
+
+            def commit():
+                if not self.config_manager.save_to_file():
+                    raise _SaveFailed()
+
+            # A key or name change moves the room's stored ACL around the save
+            # (copy, save, drop the old rows), so whichever key the saved config
+            # names holds the entries. Room servers are not adopted by label,
+            # so this is the only path that carries them to a new key.
+            old_pubkey = derive_companion_public_key_hex(old_identity_key)
+            new_pubkey = derive_companion_public_key_hex(identity.get("identity_key"))
+            try:
+                if (
+                    old_pubkey
+                    and new_pubkey
+                    and (old_pubkey != new_pubkey or old_name != identity["name"])
+                ):
+                    self._move_room_acl(old_name, old_pubkey, new_pubkey, identity["name"], commit)
+                else:
+                    commit()
+            except _SaveFailed:
+                # save_to_file reports failure by returning False, never by
+                # raising, so anything else below is the ACL move's.
+                return refuse("Failed to save configuration to file")
+            except Exception as e:
+                logger.error(f"Failed to move the ACL of '{name_s}': {e}")
+                return refuse(f"Could not move the access list to the new key or name: {e}")
 
             logger.info(f"Updated identity: {name_s}")
 
@@ -6668,8 +7254,21 @@ class APIEndpoints:
             registration_success = False
             # Only reload if identity_key was actually provided and not empty, or if name changed
             needs_reload = data.get("identity_key") or "new_name" in data
+            # A room with no password is not registered for logins, so a live
+            # reload would leave its login ACL under the old name; it waits
+            # for a restart instead. Giving such a room a password is a
+            # reload too: it has no login handler or ACL until it registers.
+            room_settings = identity.get("settings") or {}
+            can_log_in = bool(
+                room_settings.get("admin_password") or room_settings.get("guest_password")
+            )
+            old_settings = snapshot.get("settings") or {}
+            could_log_in = bool(
+                old_settings.get("admin_password") or old_settings.get("guest_password")
+            )
+            needs_reload = needs_reload or (can_log_in and not could_log_in)
 
-            if needs_reload and self.daemon_instance:
+            if needs_reload and can_log_in and self.daemon_instance:
                 try:
                     from openhop_core import LocalIdentity
 
@@ -6699,12 +7298,50 @@ class APIEndpoints:
 
                     # Use the consolidated registration method
                     if hasattr(self.daemon_instance, "_register_identity_everywhere"):
-                        registration_success = self.daemon_instance._register_identity_everywhere(
-                            name=final_name,
-                            identity=room_identity,
-                            config=identity,
-                            identity_type="room_server",
+                        # The identity manager refuses a name or hash already
+                        # taken, which the running room's own entry always is,
+                        # so a rename or a rekey could never apply live and the
+                        # ACL name index lagged the config. Drop the old entry
+                        # first; put it back if the new one is refused.
+                        identity_manager = getattr(self.daemon_instance, "identity_manager", None)
+                        previous = (
+                            identity_manager.unregister_identity(old_name)
+                            if identity_manager is not None
+                            and hasattr(identity_manager, "unregister_identity")
+                            else None
                         )
+                        try:
+                            registration_success = (
+                                self.daemon_instance._register_identity_everywhere(
+                                    name=final_name,
+                                    identity=room_identity,
+                                    config=identity,
+                                    identity_type="room_server",
+                                    # Lets the text helper stop the room's old
+                                    # sync loop, under either name.
+                                    previous_name=old_name,
+                                )
+                            )
+                        finally:
+                            if not registration_success and previous is not None:
+                                # Refused only when the new entry already holds
+                                # the hash, i.e. it did register before failing.
+                                if not identity_manager.register_identity(
+                                    old_name, previous[0], previous[1], previous[2]
+                                ):
+                                    logger.warning(
+                                        f"Hot reload: could not restore '{old_name}'; "
+                                        f"it stays registered as '{final_name}'"
+                                    )
+                        if (
+                            registration_success
+                            and previous is not None
+                            and previous[0].get_public_key() != room_identity.get_public_key()
+                            and hasattr(self.daemon_instance, "_unregister_identity_everywhere")
+                        ):
+                            # A new key: the old one must stop answering logins
+                            # and requests now, not at the next restart.
+                            self.daemon_instance._unregister_identity_everywhere(previous[0])
                         if registration_success:
                             logger.info(
                                 f"Hot reload: Re-registered identity '{final_name}' with all systems"
@@ -6784,19 +7421,30 @@ class APIEndpoints:
                 if err:
                     return self._error(err)
                 resolved_name = str(companions[idx].get("name") or "").strip()
-                companions.pop(idx)
+                removed = companions.pop(idx)
                 self.config["identities"]["companions"] = companions
                 saved = self.config_manager.save_to_file()
                 if not saved:
                     return self._error("Failed to save configuration to file")
                 logger.info(f"Deleted companion: {resolved_name}")
                 unregister_success = False
-                if self.daemon_instance and hasattr(self.daemon_instance, "identity_manager"):
-                    identity_manager = self.daemon_instance.identity_manager
-                    if resolved_name and resolved_name in identity_manager.named_identities:
-                        del identity_manager.named_identities[resolved_name]
-                        logger.info(f"Removed companion {resolved_name} from named_identities")
-                        unregister_success = True
+                if self.daemon_instance and self.event_loop:
+                    try:
+                        import asyncio
+
+                        public_key = derive_companion_public_key_hex(removed.get("identity_key"))
+                        if not public_key:
+                            raise ValueError("Cannot resolve deleted companion public key")
+                        future = asyncio.run_coroutine_threadsafe(
+                            self.daemon_instance.remove_companion(public_key), self.event_loop
+                        )
+                        unregister_success = future.result(timeout=15)
+                    except Exception as comp_error:
+                        logger.warning(
+                            f"Hot reload companion '{resolved_name}' removal failed: {comp_error}. "
+                            "Restart required to fully remove.",
+                            exc_info=True,
+                        )
                 message = (
                     f"Companion '{resolved_name}' deleted successfully and deactivated immediately!"
                     if unregister_success
@@ -6814,10 +7462,10 @@ class APIEndpoints:
             room_servers = identities_config.get("room_servers") or []
 
             # Find and remove the identity
-            initial_count = len(room_servers)
+            removed = [r for r in room_servers if str(r.get("name") or "").strip() == name_s]
             room_servers = [r for r in room_servers if str(r.get("name") or "").strip() != name_s]
 
-            if len(room_servers) == initial_count:
+            if not removed:
                 return self._error(f"Identity '{name_s}' not found")
 
             # Update config
@@ -6829,22 +7477,38 @@ class APIEndpoints:
 
             logger.info(f"Deleted identity: {name_s}")
 
+            # Drop its stored ACL, and stop its live ACL (whose handlers stay
+            # until a restart) writing it back. Room servers are not adopted by
+            # label, so a later room with this name does not inherit it.
+            login_helper = getattr(self.daemon_instance, "login_helper", None)
+            acl_cleanup_error = None
+            for entry in removed if login_helper is not None else ():
+                pubkey = derive_companion_public_key_hex(entry.get("identity_key"))
+                if not pubkey:
+                    continue
+                try:
+                    login_helper.forget_identity_acl(name_s, pubkey)
+                except Exception as e:
+                    # Harmless to other rooms (rows load only under this room's
+                    # label), but the operator should know they are there.
+                    acl_cleanup_error = str(e)
+                    logger.warning(f"Could not drop the stored ACL of '{name_s}': {e}")
+
             unregister_success = False
             if self.daemon_instance:
                 try:
                     if hasattr(self.daemon_instance, "identity_manager"):
                         identity_manager = self.daemon_instance.identity_manager
 
-                        # Remove from named_identities dict
-                        if name_s in identity_manager.named_identities:
-                            del identity_manager.named_identities[name_s]
-                            logger.info(f"Removed identity {name_s} from named_identities")
+                        # Release its name and hash slot, so a room re-created with
+                        # this name or key registers live rather than after a restart,
+                        # and stop its handlers answering on the mesh now.
+                        entry = identity_manager.unregister_identity(name_s)
+                        if entry is not None:
+                            if hasattr(self.daemon_instance, "_unregister_identity_everywhere"):
+                                self.daemon_instance._unregister_identity_everywhere(entry[0])
+                            logger.info(f"Unregistered identity {name_s}")
                             unregister_success = True
-
-                        # Note: We don't remove from identities dict (keyed by hash)
-                        # because we'd need to look up the hash first, and there could
-                        # be multiple identities with the same hash
-                        # Full cleanup happens on restart
 
                 except Exception as unreg_error:
                     logger.error(
@@ -6856,8 +7520,15 @@ class APIEndpoints:
                 if unregister_success
                 else f"Identity '{name_s}' deleted successfully. Restart required to fully remove."
             )
+            if acl_cleanup_error:
+                message += (
+                    f" Its stored access list could not be removed ({acl_cleanup_error}); "
+                    "it is loaded only by a room with this name and key."
+                )
 
-            return self._success({"name": name_s}, message=message)
+            return self._success(
+                {"name": name_s, "acl_cleanup_error": acl_cleanup_error}, message=message
+            )
 
         except cherrypy.HTTPError:
             raise
@@ -7036,6 +7707,105 @@ class APIEndpoints:
 
     # ========== ACL (Access Control List) Endpoints ==========
 
+    def _other_identity_pubkeys(self, room_index: int) -> set:
+        """Public keys of every configured identity except room server ``room_index``."""
+        keys = set()
+        local = getattr(self.daemon_instance, "local_identity", None)
+        if local is not None:
+            keys.add(local.get_public_key().hex())
+        repeater_pubkey = derive_companion_public_key_hex(
+            (self.config.get("repeater") or {}).get("identity_key")
+        )
+        if repeater_pubkey:
+            keys.add(repeater_pubkey)
+        identities = self.config.get("identities") or {}
+        for kind in ("room_servers", "companions"):
+            for i, entry in enumerate(identities.get(kind) or []):
+                if kind == "room_servers" and i == room_index:
+                    continue
+                pubkey = derive_companion_public_key_hex((entry or {}).get("identity_key"))
+                if pubkey:
+                    keys.add(pubkey)
+        return keys
+
+    def _move_room_acl(
+        self, old_name: str, old_pubkey: str, new_pubkey: str, new_name: str, commit
+    ) -> None:
+        """Move a room's stored ACL around ``commit``, through the live ACL if there is one."""
+        login_helper = getattr(self.daemon_instance, "login_helper", None)
+        if login_helper is not None:
+            login_helper.move_room_acl(old_name, old_pubkey, new_pubkey, new_name, commit)
+            return
+        # No login helper (a daemon still starting, or a test double): move the
+        # rows in the store directly. LoginHelper.move_room_acl holds the same
+        # guard for the usual path, against the store its ACLs were built with.
+        storage = getattr(getattr(self.daemon_instance, "repeater_handler", None), "storage", None)
+        sqlite_handler = getattr(storage, "sqlite_handler", None)
+        if sqlite_handler is None and old_pubkey != new_pubkey:
+            # A key change with nowhere to move the entries would save a key
+            # whose access list is gone.
+            raise RuntimeError("no ACL store is available to move the room's access list")
+        from repeater.handler_helpers.acl import acl_identity_label, move_identity_acl
+
+        move_identity_acl(
+            sqlite_handler,
+            old_pubkey,
+            new_pubkey,
+            acl_identity_label(old_name, "room_server"),
+            acl_identity_label(new_name, "room_server"),
+            commit,
+        )
+
+    @staticmethod
+    def _acl_counts(acl) -> dict:
+        """Entry counts for one ACL. Provisioned entries are not sessions."""
+        clients = acl.get_all_clients()
+        return {
+            # Set when the stored ACL could not be read: the entries shown are
+            # then not the stored ones.
+            "store_error": acl.load_error,
+            # Entries that logged in (or sent a message) since they were loaded.
+            "authenticated_clients": sum(1 for c in clients if c.last_activity),
+            "acl_entries": len(clients),
+            "stored_entries": sum(1 for c in clients if acl.is_persisted(c.id.get_public_key())),
+        }
+
+    def _node_names(self, pubkeys) -> dict:
+        """Names for public keys from the store; empty when there is none."""
+        storage = getattr(getattr(self.daemon_instance, "repeater_handler", None), "storage", None)
+        sqlite_handler = getattr(storage, "sqlite_handler", None)
+        if sqlite_handler is None or not hasattr(sqlite_handler, "lookup_node_names"):
+            return {}
+        return sqlite_handler.lookup_node_names(list(pubkeys))
+
+    def _acl_owners(self) -> list:
+        """(name, type, identity, acl) for each identity with an ACL.
+
+        Looked up by registered name, not the 1-byte hash that two identities
+        can share.
+        """
+        daemon = self.daemon_instance
+        login_helper = getattr(daemon, "login_helper", None)
+        if login_helper is None:
+            return []
+        # LoginHelper.get_acl_by_name is required: the hash lookup it replaced
+        # attributes one identity's ACL to another that shares its hash byte.
+
+        owners = []
+        if getattr(daemon, "local_identity", None):
+            acl = login_helper.get_acl_by_name("repeater")
+            if acl is not None:
+                owners.append(("repeater", "repeater", daemon.local_identity, acl))
+        for name, identity, _config in daemon.identity_manager.get_identities_by_type(
+            "room_server"
+        ):
+            # A room without passwords is not registered for logins, so it
+            # has no ACL, and none borrowed from an identity sharing its hash.
+            acl = login_helper.get_acl_by_name(name)
+            if acl is not None:
+                owners.append((name, "room_server", identity, acl))
+        return owners
+
     @cherrypy.expose
     @cherrypy.tools.json_out()
     def acl_info(self):
@@ -7059,52 +7829,25 @@ class APIEndpoints:
             if not self.daemon_instance or not hasattr(self.daemon_instance, "login_helper"):
                 return self._error("Login helper not available")
 
-            login_helper = self.daemon_instance.login_helper
             identity_manager = self.daemon_instance.identity_manager
-
-            acl_dict = login_helper.get_acl_dict()
 
             acl_info_list = []
 
-            # Add repeater identity
-            if self.daemon_instance.local_identity:
-                repeater_hash = self.daemon_instance.local_identity.get_public_key()[0]
-                repeater_acl = acl_dict.get(repeater_hash)
-
-                if repeater_acl:
-                    acl_info_list.append(
-                        {
-                            "name": "repeater",
-                            "type": "repeater",
-                            "hash": self._fmt_hash(
-                                self.daemon_instance.local_identity.get_public_key()
-                            ),
-                            "max_clients": repeater_acl.max_clients,
-                            "authenticated_clients": repeater_acl.get_num_clients(),
-                            "has_admin_password": bool(repeater_acl.admin_password),
-                            "has_guest_password": bool(repeater_acl.guest_password),
-                            "allow_read_only": repeater_acl.allow_read_only,
-                        }
-                    )
-
-            # Add room server identities
-            for name, identity, config in identity_manager.get_identities_by_type("room_server"):
-                hash_byte = identity.get_public_key()[0]
-                acl = acl_dict.get(hash_byte)
-
-                if acl:
-                    acl_info_list.append(
-                        {
-                            "name": name,
-                            "type": "room_server",
-                            "hash": self._fmt_hash(identity.get_public_key()),
-                            "max_clients": acl.max_clients,
-                            "authenticated_clients": acl.get_num_clients(),
-                            "has_admin_password": bool(acl.admin_password),
-                            "has_guest_password": bool(acl.guest_password),
-                            "allow_read_only": acl.allow_read_only,
-                        }
-                    )
+            # Repeater and room servers, looked up by name: two identities can
+            # share the 1-byte hash.
+            for name, identity_type, identity, acl in self._acl_owners():
+                acl_info_list.append(
+                    {
+                        "name": name,
+                        "type": identity_type,
+                        "hash": self._fmt_hash(identity.get_public_key()),
+                        "max_clients": acl.max_clients,
+                        **self._acl_counts(acl),
+                        "has_admin_password": bool(acl.admin_password),
+                        "has_guest_password": bool(acl.guest_password),
+                        "allow_read_only": acl.allow_read_only,
+                    }
+                )
 
             # Add companion identities (no login/ACL fields; use registered + active for status)
             companion_bridges = getattr(self.daemon_instance, "companion_bridges", {})
@@ -7165,19 +7908,16 @@ class APIEndpoints:
     @cherrypy.tools.json_out()
     def acl_clients(self, identity_hash=None, identity_name=None):
         """
-        GET /api/acl_clients - Get authenticated clients
+        GET /api/acl_clients - List ACL entries
 
         Query parameters:
         - identity_hash: Filter by identity hash (e.g., "0x42")
-        - identity_name: Filter by identity name (e.g., "repeater" or room server name)
+        - identity_name: Filter by identity name ("repeater" or a room server's name)
 
-        Returns list of authenticated clients with:
-        - Public key (truncated)
-        - Full address
-        - Permissions (admin/guest)
-        - Last activity timestamp
-        - Last login timestamp
-        - Identity they're authenticated to
+        Each entry is a client known to an identity's ACL: a session from a
+        login, or an entry provisioned with setperm that may not have logged
+        in yet (``last_activity`` 0). ``persisted`` says whether it survives a
+        restart.
         """
         # Enable CORS for this endpoint only if configured
         self._set_cors_headers()
@@ -7189,117 +7929,74 @@ class APIEndpoints:
             if not self.daemon_instance or not hasattr(self.daemon_instance, "login_helper"):
                 return self._error("Login helper not available")
 
-            login_helper = self.daemon_instance.login_helper
-            identity_manager = self.daemon_instance.identity_manager
-            acl_dict = login_helper.get_acl_dict()
-
-            # Build a mapping of hash to identity info
-            identity_map = {}
-
-            # Add repeater
-            if self.daemon_instance.local_identity:
-                repeater_hash = self.daemon_instance.local_identity.get_public_key()[0]
-                identity_map[repeater_hash] = {
-                    "name": "repeater",
-                    "type": "repeater",
-                    "hash": self._fmt_hash(self.daemon_instance.local_identity.get_public_key()),
-                }
-
-            # Add room servers
-            for name, identity, config in identity_manager.get_identities_by_type("room_server"):
-                hash_byte = identity.get_public_key()[0]
-                identity_map[hash_byte] = {
-                    "name": name,
-                    "type": "room_server",
-                    "hash": self._fmt_hash(identity.get_public_key()),
-                }
-
-            # Add companions
-            for name, identity, config in identity_manager.get_identities_by_type("companion"):
-                hash_byte = identity.get_public_key()[0]
-                identity_map[hash_byte] = {
-                    "name": name,
-                    "type": "companion",
-                    "hash": f"0x{hash_byte:02X}",
-                }
-
-            # Filter by identity if requested
-            target_hash = None
+            target_prefix = None
             if identity_hash:
-                # Convert "0x42" to int
                 try:
-                    target_hash = (
-                        int(identity_hash, 16)
-                        if identity_hash.startswith("0x")
-                        else int(identity_hash)
-                    )
+                    target_prefix = self._parse_hash_prefix(identity_hash)
                 except ValueError:
                     return self._error(f"Invalid identity_hash format: {identity_hash}")
-            elif identity_name:
-                # Find hash by name
-                for hash_byte, info in identity_map.items():
-                    if info["name"] == identity_name:
-                        target_hash = hash_byte
-                        break
-                if target_hash is None:
-                    return self._error(f"Identity '{identity_name}' not found")
 
-            # Collect clients
+            owners = self._acl_owners()
+            if identity_name and not any(name == identity_name for name, *_ in owners):
+                return self._error(f"Identity '{identity_name}' not found")
+
             clients_list = []
-
-            logger.info(f"ACL dict has {len(acl_dict)} identities")
-
-            for hash_byte, acl in acl_dict.items():
-                # Skip if filtering by specific identity
-                if target_hash is not None and hash_byte != target_hash:
+            # Identities whose stored ACL could not be read: their list is not
+            # the stored one, and must not pass for an empty one.
+            store_errors = {}
+            names = self._node_names(
+                client.id.get_public_key().hex()
+                for _n, _t, _i, acl in owners
+                for client in acl.get_all_clients()
+            )
+            for name, identity_type, identity, acl in owners:
+                identity_pubkey = identity.get_public_key()
+                if identity_name and name != identity_name:
+                    continue
+                if target_prefix is not None and not identity_pubkey.startswith(target_prefix):
                     continue
 
-                identity_info = identity_map.get(
-                    hash_byte, {"name": "unknown", "type": "unknown", "hash": f"0x{hash_byte:02X}"}
-                )
-
-                all_clients = acl.get_all_clients()
-                logger.info(
-                    f"Identity {identity_info['name']} (0x{hash_byte:02X}) has {len(all_clients)} clients"
-                )
-
-                for client in all_clients:
+                if acl.load_error:
+                    store_errors[name] = acl.load_error
+                for client in acl.get_all_clients():
                     try:
                         pub_key = client.id.get_public_key()
-
-                        # Compute address from public key (first byte of SHA256)
-                        address_bytes = CryptoUtils.sha256(pub_key)[:1]
-
+                        permissions = getattr(client, "permissions", 0)
                         clients_list.append(
                             {
                                 "public_key": pub_key[:8].hex() + "..." + pub_key[-4:].hex(),
                                 "public_key_full": pub_key.hex(),
-                                "address": address_bytes.hex(),
+                                # The name the node advertises, when the repeater
+                                # or one of its companions has heard it.
+                                "client_name": names.get(pub_key.hex(), {}).get("name"),
+                                "client_type": names.get(pub_key.hex(), {}).get("contact_type"),
+                                # Compute address from public key (first byte of SHA256)
+                                "address": CryptoUtils.sha256(pub_key)[:1].hex(),
                                 # Accurate role name: with the guest password
                                 # split (repeater=guest, room server=read_write)
                                 # an "admin or guest" label would hide the
                                 # difference between the non-admin roles.
-                                # Read the byte rather than calling a method:
-                                # ACL clients are duck-typed in several places.
-                                "permissions": acl_role_name(getattr(client, "permissions", 0)),
+                                "permissions": acl_role_name(permissions),
+                                "permissions_value": permissions & 0xFF,
+                                "persisted": acl.is_persisted(pub_key),
                                 "last_activity": client.last_activity,
                                 "last_login_success": client.last_login_success,
                                 "last_timestamp": client.last_timestamp,
-                                "identity_name": identity_info["name"],
-                                "identity_type": identity_info["type"],
-                                "identity_hash": identity_info["hash"],
+                                "identity_name": name,
+                                "identity_type": identity_type,
+                                "identity_hash": self._fmt_hash(identity_pubkey),
+                                "identity_pubkey": identity_pubkey.hex(),
                             }
                         )
                     except Exception as client_error:
                         logger.error(f"Error processing client: {client_error}", exc_info=True)
                         continue
 
-            logger.info(f"Returning {len(clients_list)} total clients")
-
             return self._success(
                 {
                     "clients": clients_list,
                     "count": len(clients_list),
+                    "store_errors": store_errors,
                     "filter": (
                         {"identity_hash": identity_hash, "identity_name": identity_name}
                         if (identity_hash or identity_name)
@@ -7312,16 +8009,46 @@ class APIEndpoints:
             logger.error(f"Error getting ACL clients: {e}")
             return self._error(e)
 
+    def _acl_targets(self, identity_name, identity_hash) -> list:
+        """The ACLs a remove/set request names: by name, by hash, or all of them."""
+        owners = self._acl_owners()
+        if identity_name:
+            return [o for o in owners if o[0] == identity_name]
+        if identity_hash is not None and identity_hash != "":  # 0 is a hash byte
+            prefix = self._parse_hash_prefix(identity_hash)
+            return [o for o in owners if o[2].get_public_key().startswith(prefix)]
+        return owners
+
+    def _parse_hash_prefix(self, identity_hash) -> bytes:
+        """The public-key prefix a hash names, as ``_fmt_hash`` formats it.
+
+        A "0x" string carries its width (2-byte mode lists "0x0042", not "0x42").
+        A number does not, so it takes the fewest bytes that hold it: 0-255 is
+        one hash byte, as it was before multi-byte modes. Raises ValueError for
+        anything else.
+        """
+        text = str(identity_hash).strip()  # JSON may send a number
+        if text[:2].lower() == "0x":
+            digits = text[2:]
+            if not digits:
+                raise ValueError("empty hash")
+            return bytes.fromhex(digits.zfill(len(digits) + len(digits) % 2))
+        value = int(text)
+        if value < 0:
+            raise ValueError("negative hash")
+        return value.to_bytes(max(1, (value.bit_length() + 7) // 8), "big")
+
     @cherrypy.expose
     @cherrypy.tools.json_out()
     @cherrypy.tools.json_in()
     def acl_remove_client(self):
         """
-        POST /api/acl_remove_client - Remove an authenticated client from ACL
+        POST /api/acl_remove_client - Remove a client from an ACL, and from storage
 
         Body: {
-            "public_key": "full_hex_string",
-            "identity_hash": "0x42"  # Optional - if not provided, removes from all ACLs
+            "client_pubkey": "full_hex_string",  # "public_key" is accepted too
+            "identity_name": "repeater",         # Optional; preferred over the hash
+            "identity_hash": "0x42"              # Optional; neither = every ACL
         }
         """
         # Enable CORS for this endpoint only if configured
@@ -7337,59 +8064,143 @@ class APIEndpoints:
                 return self._error("Login helper not available")
 
             data = cherrypy.request.json or {}
-            public_key_hex = data.get("public_key")
-            identity_hash_str = data.get("identity_hash")
-
+            # The published schema names it client_pubkey; public_key is what
+            # this endpoint read before, so both are accepted.
+            public_key_hex = data.get("client_pubkey") or data.get("public_key")
             if not public_key_hex:
-                return self._error("Missing required field: public_key")
-
-            # Convert hex to bytes
+                return self._error("Missing required field: client_pubkey")
             try:
                 public_key = bytes.fromhex(public_key_hex)
             except ValueError:
-                return self._error("Invalid public_key format (must be hex string)")
+                return self._error("Invalid client_pubkey format (must be hex string)")
 
-            login_helper = self.daemon_instance.login_helper
-            acl_dict = login_helper.get_acl_dict()
+            try:
+                targets = self._acl_targets(data.get("identity_name"), data.get("identity_hash"))
+            except ValueError:
+                return self._error(f"Invalid identity_hash format: {data.get('identity_hash')}")
 
-            # Determine which ACLs to remove from
-            target_hashes = []
-            if identity_hash_str:
-                try:
-                    target_hash = (
-                        int(identity_hash_str, 16)
-                        if identity_hash_str.startswith("0x")
-                        else int(identity_hash_str)
-                    )
-                    target_hashes = [target_hash]
-                except ValueError:
-                    return self._error(f"Invalid identity_hash format: {identity_hash_str}")
-            else:
-                # Remove from all ACLs
-                target_hashes = list(acl_dict.keys())
+            from repeater.handler_helpers.acl import ACLStoreError
 
-            removed_count = 0
             removed_from = []
+            failed = []
+            for name, _type, identity, acl in targets:
+                try:
+                    if acl.remove_client(public_key):
+                        removed_from.append(name)
+                except ACLStoreError as e:
+                    failed.append(f"{name} ({e})")
 
-            for hash_byte in target_hashes:
-                acl = acl_dict.get(hash_byte)
-                if acl and acl.remove_client(public_key):
-                    removed_count += 1
-                    removed_from.append(f"0x{hash_byte:02X}")
-
-            if removed_count > 0:
-                logger.info(f"Removed client {public_key[:6].hex()}... from {removed_count} ACL(s)")
-                return self._success(
-                    {"removed_count": removed_count, "removed_from": removed_from},
-                    message=f"Client removed from {removed_count} ACL(s)",
+            if failed:
+                done = f"; removed from {', '.join(removed_from)}" if removed_from else ""
+                return self._error(
+                    f"Could not remove the stored entry from {', '.join(failed)}{done}"
                 )
-            else:
-                return self._error("Client not found in any ACL")
+            if removed_from:
+                logger.info(
+                    f"Removed client {public_key[:6].hex()}... from {', '.join(removed_from)}"
+                )
+                return self._success(
+                    {"removed_count": len(removed_from), "removed_from": removed_from},
+                    message=f"Client removed from {len(removed_from)} ACL(s)",
+                )
+            return self._error("Client not found in any ACL")
 
         except cherrypy.HTTPError:
             raise
         except Exception as e:
             logger.error(f"Error removing client from ACL: {e}")
+            return self._error(e)
+
+    @cherrypy.expose
+    @cherrypy.tools.json_out()
+    @cherrypy.tools.json_in()
+    def acl_set_permissions(self):
+        """
+        POST /api/acl_set_permissions - Add or change an ACL entry, as `setperm`
+
+        Body: {
+            "identity_name": "repeater",   # "repeater" or a room server's name
+            "client_pubkey": "<64 hex>",
+            "permissions": 3               # 1 read-only, 2 read-write, 3 admin
+        }
+
+        The entry is stored, so the key logs in with a blank password after a
+        restart. A guest role (low two bits 0) is refused here; remove an
+        entry with /api/acl_remove_client instead. On a room server only
+        admins are stored, as in firmware.
+        """
+        self._set_cors_headers()
+        if cherrypy.request.method == "OPTIONS":
+            return ""
+
+        try:
+            self._require_post()
+            if not self.daemon_instance or not hasattr(self.daemon_instance, "login_helper"):
+                return self._error("Login helper not available")
+
+            data = cherrypy.request.json or {}
+            identity_name = str(data.get("identity_name") or "").strip()
+            if not identity_name:
+                return self._error("Missing required field: identity_name")
+
+            public_key_hex = str(data.get("client_pubkey") or "").strip().lower()
+            if len(public_key_hex) != 64:
+                return self._error("client_pubkey must be a full 64-character hex public key")
+            try:
+                public_key = bytes.fromhex(public_key_hex)
+            except ValueError:
+                return self._error("client_pubkey must be hex")
+
+            permissions = data.get("permissions")
+            if isinstance(permissions, bool) or not isinstance(permissions, int):
+                return self._error("permissions must be an integer 1-255")
+            if not 1 <= permissions <= 255 or permissions & 3 == 0:
+                return self._error(
+                    "permissions must set a role (low two bits 1-3); "
+                    "use /api/acl_remove_client to remove an entry"
+                )
+
+            targets = self._acl_targets(identity_name, None)
+            if not targets:
+                return self._error(f"Identity '{identity_name}' not found")
+            _name, identity_type, _identity, acl = targets[0]
+
+            from repeater.handler_helpers.acl import ACLStoreError
+
+            try:
+                applied = acl.apply_permissions(public_key, permissions)
+            except ACLStoreError as e:
+                return self._error(f"Could not store the entry: {e}")
+            if not applied:
+                return self._error(
+                    "Could not add the entry: the key is not a valid public key, "
+                    "or the access list is full of admins"
+                )
+
+            persisted = acl.is_persisted(public_key)
+            logger.info(
+                f"ACL: {public_key[:6].hex()}... set to 0x{permissions:02X} on '{identity_name}'"
+            )
+            return self._success(
+                {
+                    "identity_name": identity_name,
+                    "identity_type": identity_type,
+                    "client_pubkey": public_key_hex,
+                    "permissions": acl_role_name(permissions),
+                    "permissions_value": permissions,
+                    "persisted": persisted,
+                },
+                message=(
+                    "Entry saved"
+                    if persisted
+                    else "Entry added until restart (room servers keep admins only)"
+                ),
+            )
+
+        except cherrypy.HTTPError:
+            raise
+        except Exception as e:
+            logger.error(f"Error setting ACL permissions: {e}")
             return self._error(e)
 
     @cherrypy.expose
@@ -7414,9 +8225,7 @@ class APIEndpoints:
             if not self.daemon_instance or not hasattr(self.daemon_instance, "login_helper"):
                 return self._error("Login helper not available")
 
-            login_helper = self.daemon_instance.login_helper
             identity_manager = self.daemon_instance.identity_manager
-            acl_dict = login_helper.get_acl_dict()
 
             total_clients = 0
             admin_count = 0
@@ -7428,55 +8237,26 @@ class APIEndpoints:
                 "companion": {"count": 0, "clients": 0},
             }
 
-            # Count repeater
-            if self.daemon_instance.local_identity:
-                repeater_hash = self.daemon_instance.local_identity.get_public_key()[0]
-                repeater_acl = acl_dict.get(repeater_hash)
-                if repeater_acl:
-                    identity_stats["repeater"]["count"] = 1
-                    clients = repeater_acl.get_all_clients()
-                    identity_stats["repeater"]["clients"] = len(clients)
-                    total_clients += len(clients)
-
-                    for client in clients:
-                        if client.is_admin():
-                            admin_count += 1
-                        else:
-                            guest_count += 1
-
-            # Count room servers
-            room_servers = identity_manager.get_identities_by_type("room_server")
-            identity_stats["room_server"]["count"] = len(room_servers)
-
-            for name, identity, config in room_servers:
-                hash_byte = identity.get_public_key()[0]
-                acl = acl_dict.get(hash_byte)
-                if acl:
-                    clients = acl.get_all_clients()
-                    identity_stats["room_server"]["clients"] += len(clients)
-                    total_clients += len(clients)
-
-                    for client in clients:
-                        if client.is_admin():
-                            admin_count += 1
-                        else:
-                            guest_count += 1
+            # By name, not the 1-byte hash two identities can share.
+            owners = self._acl_owners()
+            for _name, identity_type, _identity, acl in owners:
+                clients = acl.get_all_clients()
+                identity_stats[identity_type]["count"] += 1
+                identity_stats[identity_type]["clients"] += len(clients)
+                total_clients += len(clients)
+                for client in clients:
+                    if client.is_admin():
+                        admin_count += 1
+                    else:
+                        guest_count += 1
 
             # Count companions (no admin/guest; they use frame server, not OTA login)
             companions = identity_manager.get_identities_by_type("companion")
             identity_stats["companion"]["count"] = len(companions)
 
-            for name, identity, config in companions:
-                hash_byte = identity.get_public_key()[0]
-                acl = acl_dict.get(hash_byte)
-                if acl:
-                    clients = acl.get_all_clients()
-                    identity_stats["companion"]["clients"] += len(clients)
-                    total_clients += len(clients)
-
             return self._success(
                 {
-                    "total_identities": len(acl_dict),
+                    "total_identities": len(owners),
                     "total_clients": total_clients,
                     "admin_clients": admin_count,
                     "guest_clients": guest_count,
@@ -8119,6 +8899,7 @@ class APIEndpoints:
                 sender_pubkey=b"api-cli",
                 command=command,
                 is_admin=True,
+                local=True,
             )
             return self._success({"reply": reply})
         except cherrypy.HTTPError:
@@ -8180,6 +8961,11 @@ class APIEndpoints:
 
                 redact_modem_tokens_in_place(exported, replacement=REDACTED_CONFIG_VALUE)
 
+                if isinstance(exported.get("mqtt_brokers"), dict):
+                    exported["mqtt_brokers"] = _redact_mqtt_broker_passwords(
+                        exported["mqtt_brokers"]
+                    )
+
                 # Redact identity keys in companion / room_server configs
                 for section in ("room_servers", "companions"):
                     entries = exported.get("identities", {}).get(section, []) or []
@@ -8225,6 +9011,8 @@ class APIEndpoints:
         Sections present in the import will overwrite current values.
         Redacted sentinel values ("*** REDACTED ***") are skipped so that
         existing passwords / keys are preserved.
+        Omitted modem TCP tokens are also preserved; radios must match by id
+        and radio_type. An explicit empty token still clears authentication.
 
         If the import contains a non-redacted identity_key (from a full backup),
         it will be restored.  Redacted or missing identity keys are left unchanged.
@@ -8303,22 +9091,30 @@ class APIEndpoints:
             }
             imported_radios = imported_config.get("radios")
             if isinstance(imported_radios, list):
-                for index, entry in enumerate(imported_radios):
+                for entry in imported_radios:
                     if not isinstance(entry, dict):
                         continue
+                    current_entry = current_radios_by_id.get(entry.get("id"))
+                    if current_entry is not None and (
+                        entry.get("radio_type") is None
+                        or current_entry.get("radio_type") != entry.get("radio_type")
+                    ):
+                        current_entry = None
+                    current_radio_tcp = (
+                        current_entry.get("modem_tcp") if isinstance(current_entry, dict) else None
+                    )
+                    if (
+                        "modem_tcp" not in entry
+                        and isinstance(current_radio_tcp, dict)
+                        and "token" in current_radio_tcp
+                    ):
+                        entry["modem_tcp"] = {"token": current_radio_tcp["token"]}
                     imported_radio_tcp = entry.get("modem_tcp")
                     if not isinstance(imported_radio_tcp, dict) or (
                         "token" in imported_radio_tcp
                         and imported_radio_tcp.get("token") != REDACTED_CONFIG_VALUE
                     ):
                         continue
-                    current_entry = current_radios_by_id.get(entry.get("id"))
-                    if current_entry is None and index < len(current_radios):
-                        candidate = current_radios[index]
-                        current_entry = candidate if isinstance(candidate, dict) else None
-                    current_radio_tcp = (
-                        current_entry.get("modem_tcp") if isinstance(current_entry, dict) else None
-                    )
                     if isinstance(current_radio_tcp, dict) and "token" in current_radio_tcp:
                         imported_radio_tcp["token"] = current_radio_tcp["token"]
                     else:
@@ -8349,6 +9145,52 @@ class APIEndpoints:
                 "radio_type",
             }
 
+            # Structural check first, before anything is written. The loop below
+            # also rejects a non-list radios, but only once it has already
+            # merged whatever sections came before it in the request -- a
+            # failure that still changes self.config. Checking here also keeps
+            # the message about the real problem: a malformed radios section
+            # otherwise reaches the fan-out check as "one radio" and is reported
+            # as a radio-count error.
+            if "radios" in imported_config:
+                incoming_radios = imported_config["radios"]
+                if incoming_radios is not None and not isinstance(incoming_radios, list):
+                    return self._error("radios must be a list or null")
+
+            # Fabric fan-out is only checked when the radio stack is built, so
+            # an impossible combination would persist here and then refuse to
+            # start at the next restart. Check the merged result before touching
+            # self.config, mirroring exactly how the loop below merges each of
+            # these two sections.
+            if "fabric" in imported_config or "radios" in imported_config:
+                prospective = {}
+
+                if "fabric" in imported_config:
+                    incoming_fabric = imported_config["fabric"]
+                    current_fabric = self.config.get("fabric")
+                    if isinstance(incoming_fabric, dict) and isinstance(current_fabric, dict):
+                        # Dict-update merge, as the loop's else-branch performs.
+                        prospective["fabric"] = {**current_fabric, **incoming_fabric}
+                    else:
+                        # Anything else replaces the section wholesale -- including
+                        # ``fabric: null``, which wipes it. That is how an operator
+                        # clears fan-out left invalid by an older build, so
+                        # validating the old section here would reject the very
+                        # import that repairs the node.
+                        prospective["fabric"] = incoming_fabric
+                else:
+                    prospective["fabric"] = self.config.get("fabric")
+
+                if "radios" in imported_config:
+                    prospective["radios"] = imported_config["radios"]
+                else:
+                    prospective["radios"] = self.config.get("radios")
+
+                try:
+                    validate_fabric_config(prospective)
+                except ValueError as exc:
+                    return self._error(str(exc))
+
             updated_sections = []
             restart_required = False
 
@@ -8370,6 +9212,10 @@ class APIEndpoints:
                     if ik and isinstance(ik, str) and ik != "*** REDACTED ***":
                         try:
                             value["identity_key"] = bytes.fromhex(ik)
+                            if value["identity_key"] != self.config.get("repeater", {}).get(
+                                "identity_key"
+                            ):
+                                restart_required = True
                         except ValueError:
                             logger.warning("Config import: invalid identity_key hex, skipping")
                             value.pop("identity_key", None)
@@ -8387,6 +9233,22 @@ class APIEndpoints:
                             if entry.get("identity_key") == "*** REDACTED ***":
                                 existing = cur_by_name.get(entry.get("name"), {})
                                 entry["identity_key"] = existing.get("identity_key", "")
+
+                if section == "mqtt_brokers" and isinstance(value, dict):
+                    # Preserve broker passwords that are redacted
+                    cur_brokers = (self.config.get("mqtt_brokers") or {}).get("brokers") or []
+                    cur_by_name = {}
+                    for b in cur_brokers:
+                        if isinstance(b, dict):
+                            # A name two brokers share restores neither password.
+                            cur_by_name[b.get("name")] = {} if b.get("name") in cur_by_name else b
+                    for broker in value.get("brokers") or []:
+                        if (
+                            isinstance(broker, dict)
+                            and broker.get("password") == REDACTED_CONFIG_VALUE
+                        ):
+                            existing = cur_by_name.get(broker.get("name"), {})
+                            broker["password"] = existing.get("password", "")
 
                 if section == "mqtt" and isinstance(value, dict):
                     # Backward compatibility: treat legacy "mqtt" section as
@@ -8407,6 +9269,7 @@ class APIEndpoints:
                     "radio_type",
                     "mqtt_brokers",
                     "letsmesh",
+                    "identities",
                 }:
                     restart_required = True
 
@@ -8685,7 +9548,6 @@ class APIEndpoints:
 
     @cherrypy.expose
     @cherrypy.tools.json_out()
-    @cherrypy.tools.json_in()
     def db_vacuum(self):
         """Reclaim disk space after purging tables.
 
@@ -8714,6 +9576,302 @@ class APIEndpoints:
             raise
         except Exception as e:
             logger.error(f"DB vacuum error: {e}", exc_info=True)
+            return self._error(str(e))
+
+    # ============================================================================
+    # SENSOR MANAGER ENDPOINTS
+    # ============================================================================
+
+    @cherrypy.expose
+    @cherrypy.tools.json_out()
+    def sensors_types(self):
+        """Return list of available sensor types with their settings schemas."""
+        try:
+            import importlib
+            import pkgutil
+
+            import repeater.sensors as sensor_package
+            from repeater.sensors import SensorRegistry
+
+            # Import installed modules so their registry decorators run. Sensor
+            # modules should defer optional hardware imports until read time.
+            for module in pkgutil.iter_modules(sensor_package.__path__):
+                if module.name.startswith("_") or module.name in {"base", "manager", "registry"}:
+                    continue
+                try:
+                    importlib.import_module(f"repeater.sensors.{module.name}")
+                except ImportError as exc:
+                    logger.warning("Skipping unavailable sensor module %s: %s", module.name, exc)
+
+            type_descriptions = {
+                "bme280": "Temperature, humidity, and barometric pressure",
+                "bme680": "Temperature, humidity, barometric pressure, and gas resistance",
+                "ens210": "Relative humidity and temperature",
+                "hardware_stats": "CPU, memory, disk, and system metrics",
+                "ina219": "Current, voltage, and power monitor",
+                "lafvin_ups_3s": "3S Li-ion/LiPo battery monitor (via INA219)",
+                "openhop_modem": "openHop Modem diagnostics",
+                "shtc3": "Temperature and humidity",
+                "waveshare_ups_d": "Single-cell battery monitor (via INA219)",
+                "waveshare_ups_e": "Multi-cell battery monitor (BMS MCU)",
+            }
+
+            types = []
+            for sensor_type in SensorRegistry.available_types():
+                # Compatibility aliases remain loadable for existing definitions,
+                # but are not choices for newly configured sensors.
+                if sensor_type == "pymc_modem":
+                    continue
+                entry = {"type": sensor_type}
+                if sensor_type in type_descriptions:
+                    entry["name"] = sensor_type.replace("_", " ").title()
+                    entry["description"] = type_descriptions[sensor_type]
+                else:
+                    entry["name"] = sensor_type
+                    entry["description"] = ""
+
+                # Collect _settings_schema from all registered factories
+                factory = SensorRegistry._factories.get(sensor_type)
+                schema = []
+                if factory is not None:
+                    if hasattr(factory, "_settings_schema"):
+                        schema = list(factory._settings_schema)
+                    elif isinstance(factory, type) and hasattr(factory, "_settings_schema"):
+                        schema = list(factory._settings_schema)
+                entry["settings"] = schema
+                types.append(entry)
+
+            return self._success({"types": types})
+        except Exception as e:
+            logger.error(f"Error listing sensor types: {e}", exc_info=True)
+            return self._error(str(e))
+
+    @cherrypy.expose
+    @cherrypy.tools.json_out()
+    def sensors_config(self):
+        """Return current sensor configuration from config.yaml."""
+        try:
+            section = self.config.get("sensors", {})
+            if not isinstance(section, dict):
+                section = {}
+
+            from copy import deepcopy
+
+            definitions = section.get("definitions", [])
+            if not isinstance(definitions, list):
+                definitions = []
+            public_definitions = deepcopy(definitions)
+            for definition in public_definitions:
+                if isinstance(definition, dict):
+                    # A stable client-side identity survives a rename in the same
+                    # edit session, even after another sensor of this type is added.
+                    definition["_original_name"] = definition.get("name")
+                if isinstance(definition, dict) and isinstance(definition.get("settings"), dict):
+                    for key, value in definition["settings"].items():
+                        if key.lower() == "password" and value:
+                            definition["settings"][key] = "*****"
+
+            return self._success(
+                {
+                    "enabled": bool(section.get("enabled", False)),
+                    "poll_interval_seconds": float(section.get("poll_interval_seconds", 30.0)),
+                    "auto_install_packages": bool(section.get("auto_install_packages", False)),
+                    "definitions": public_definitions,
+                }
+            )
+        except Exception as e:
+            logger.error(f"Error reading sensor config: {e}", exc_info=True)
+            return self._error(str(e))
+
+    @cherrypy.expose
+    @cherrypy.tools.json_out()
+    @cherrypy.tools.json_in()
+    def sensors_config_update(self):
+        """Update sensor configuration and persist to config.yaml.
+
+        POST /api/sensors/config
+        Body: {
+            "enabled": true,
+            "poll_interval_seconds": 30.0,
+            "auto_install_packages": false,
+            "definitions": [
+                {"name": "living-room-temp", "type": "bme280", "enabled": true, "auto_install_packages": false, "settings": {"i2c_address": "0x76", "bus_number": 0}}
+            ]
+        }
+        """
+        from repeater.config_manager import _CONFIG_WRITE_LOCK
+
+        with self._provisioning_lock, _CONFIG_WRITE_LOCK:
+            return self._sensors_config_update_locked()
+
+    def _sensors_config_update_locked(self):
+        try:
+            self._require_post()
+            body = cherrypy.request.json or {}
+            if not isinstance(body, dict):
+                return self._error("Invalid payload: expected JSON object")
+
+            # Read current config
+            try:
+                with open(self._config_path, "r", encoding="utf-8") as f:
+                    config_yaml = yaml.safe_load(f)
+            except Exception as e:
+                logger.error("Unable to read sensor config before update: %s", e)
+                return self._error("Failed to read current configuration")
+
+            if not isinstance(config_yaml, dict):
+                return self._error("Invalid configuration: expected YAML mapping")
+
+            # Build updated sensors section
+            sensors_section = {
+                "enabled": bool(body.get("enabled", False)),
+                "poll_interval_seconds": float(body.get("poll_interval_seconds", 30.0)),
+                "auto_install_packages": bool(body.get("auto_install_packages", False)),
+            }
+
+            from copy import deepcopy
+
+            definitions = deepcopy(body.get("definitions", []))
+            if not isinstance(definitions, list):
+                return self._error("definitions must be an array")
+            old_section = config_yaml.get("sensors", {})
+            old_definitions = (
+                old_section.get("definitions", []) if isinstance(old_section, dict) else []
+            )
+            if not isinstance(old_definitions, list):
+                old_definitions = []
+
+            # Names key the poller's reading/interval caches; types may repeat,
+            # but names must remain unique across all configured sensors.
+            names = set()
+            origins = set()
+            for i, defn in enumerate(definitions):
+                if not isinstance(defn, dict):
+                    return self._error(f"definitions[{i}] must be an object")
+                original_name = defn.pop("_original_name", None)
+                if original_name is not None:
+                    origin = (str(defn.get("type")), original_name)
+                    if not isinstance(original_name, str) or origin in origins:
+                        return self._error(f"definitions[{i}] has an invalid sensor origin")
+                    origins.add(origin)
+                if "type" not in defn:
+                    return self._error(f"definitions[{i}] missing required 'type' field")
+                if "name" not in defn:
+                    return self._error(f"definitions[{i}] missing required 'name' field")
+                name = defn["name"]
+                if not isinstance(name, str) or not name.strip():
+                    return self._error(f"definitions[{i}] name must be a nonempty string")
+                if name in names:
+                    return self._error(f"Duplicate sensor name: {name}")
+                names.add(name)
+                if defn["type"] in {"openhop_modem", "pymc_modem"}:
+                    from repeater.sensors.modem_stats_discovery import parse_paths
+
+                    policy_settings = defn.get("settings", {})
+                    if isinstance(policy_settings, dict):
+                        for policy_key in ("discovery_include_paths", "discovery_exclude_paths"):
+                            if policy_key in policy_settings:
+                                try:
+                                    parse_paths(policy_settings[policy_key], policy_key)
+                                except (TypeError, ValueError) as exc:
+                                    return self._error(f"definitions[{i}] {exc}")
+                # Preserve masked credentials by stable sensor identity, not list position.
+                settings = defn.get("settings")
+                if isinstance(settings, dict) and settings.get("password") == "*****":
+                    lookup_name = original_name if original_name is not None else defn["name"]
+                    matches = [
+                        old
+                        for old in old_definitions
+                        if isinstance(old, dict)
+                        and old.get("name") == lookup_name
+                        and old.get("type") == defn["type"]
+                        and isinstance(old.get("settings"), dict)
+                    ]
+                    if not matches and original_name is None:
+                        # Legacy clients without an origin can rename only when
+                        # this type is unique on both sides.
+                        old_same_type = [
+                            old
+                            for old in old_definitions
+                            if isinstance(old, dict)
+                            and old.get("type") == defn["type"]
+                            and isinstance(old.get("settings"), dict)
+                        ]
+                        new_same_type = [
+                            new
+                            for new in definitions
+                            if isinstance(new, dict) and new.get("type") == defn["type"]
+                        ]
+                        if len(old_same_type) == len(new_same_type) == 1:
+                            matches = old_same_type
+                    if len(matches) != 1 or not matches[0]["settings"].get("password"):
+                        return self._error(f"definitions[{i}] cannot preserve password")
+                    settings["password"] = matches[0]["settings"]["password"]
+
+            sensors_section["definitions"] = definitions
+
+            # ConfigManager stages and fsyncs a private file, preserving the
+            # existing ownership/mode and symlink target before atomic replace.
+            # Keep legacy sensor type aliases unchanged (normal modem config
+            # persistence rewrites these aliases).
+            from repeater.config_manager import ConfigManager
+
+            config_yaml["sensors"] = sensors_section
+            if not ConfigManager(self._config_path, config_yaml)._persist_config(
+                config_yaml, normalize_modem=False
+            ):
+                return self._error("Failed to save sensor configuration")
+
+            # Publish only after persistence succeeds. Keep section references held
+            # by other daemon components stable.
+            if isinstance(self.config.get("sensors"), dict):
+                self.config["sensors"].clear()
+                self.config["sensors"].update(sensors_section)
+            else:
+                self.config["sensors"] = sensors_section
+
+            logger.info("Sensor configuration updated and saved to %s", self._config_path)
+            return self._success(
+                {
+                    "saved": True,
+                    "restart_required": True,
+                    "message": "Sensor configuration saved. A restart is required to apply changes.",
+                }
+            )
+        except cherrypy.HTTPError:
+            raise
+        except Exception as e:
+            logger.error(f"Error updating sensor config: {e}", exc_info=True)
+            return self._error(str(e))
+
+    @cherrypy.expose
+    @cherrypy.tools.json_out()
+    def sensors_read(self):
+        """Trigger a one-shot read of all configured sensors and return results.
+
+        POST /api/sensors/read
+        """
+        try:
+            from repeater.sensors.manager import SensorManager
+
+            manager = SensorManager(self.config)
+            readings = manager.read_all()
+            summary = manager.get_summary()
+
+            return self._success(
+                {
+                    "readings": readings,
+                    "summary": {
+                        "enabled": summary["enabled"],
+                        "poll_interval_seconds": summary["poll_interval_seconds"],
+                        "configured": summary["configured"],
+                        "loaded": summary["loaded"],
+                        "running": summary["running"],
+                    },
+                }
+            )
+        except Exception as e:
+            logger.error(f"Error reading sensors: {e}", exc_info=True)
             return self._error(str(e))
 
     # ======================

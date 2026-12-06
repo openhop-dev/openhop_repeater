@@ -9,10 +9,12 @@ airtime duty-cycle, TX mode (forward/monitor/no_tx), and config reloading.
 import asyncio
 import base64
 import logging
+import struct
 import time
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from openhop_core.node.dispatcher import Dispatcher
 from openhop_core.protocol import Packet, PacketBuilder
 from openhop_core.protocol.constants import (
     MAX_PATH_SIZE,
@@ -27,6 +29,7 @@ from openhop_core.protocol.constants import (
     ROUTE_TYPE_TRANSPORT_FLOOD,
 )
 from openhop_core.protocol.packet_utils import PathUtils
+from openhop_core.protocol.transport_keys import get_auto_key_for
 
 # ---------------------------------------------------------------------------
 # Helpers — build minimal config / mocks needed by RepeaterHandler.__init__
@@ -106,6 +109,13 @@ def _make_dispatcher(radio=None):
     return dispatcher
 
 
+def _make_scope_resolver(default_region: str = "#washington") -> Dispatcher:
+    """Create the real core TX resolver used after repeater forwarding."""
+    dispatcher = Dispatcher(_make_radio())
+    dispatcher.default_flood_transport_key = get_auto_key_for(default_region)
+    return dispatcher
+
+
 def _make_handler_with_hash(local_hash_bytes: bytes):
     """Create a RepeaterHandler whose local path hash is exactly local_hash_bytes."""
     with (
@@ -126,6 +136,47 @@ def _make_handler_with_hash(local_hash_bytes: bytes):
 def handler():
     """Create a RepeaterHandler with mocked external dependencies."""
     return _make_handler_with_hash(bytes([LOCAL_HASH]))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("wall_start,wall_now", [(1000, 1_700_000_000), (1_700_000_000, 1000)])
+async def test_uptime_reports_elapsed_time_after_wall_clock_correction(
+    monkeypatch, wall_start, wall_now
+):
+    from repeater.companion.constants import STATS_TYPE_CORE
+    from repeater.data_acquisition.storage_collector import StorageCollector
+    from repeater.handler_helpers.protocol_request import ProtocolRequestHelper
+    from repeater.main import RepeaterDaemon
+
+    clock = {"wall": wall_start, "monotonic": 500.0}
+    monkeypatch.setattr(time, "time", lambda: clock["wall"])
+    monkeypatch.setattr(time, "monotonic", lambda: clock["monotonic"])
+    engine = _make_handler_with_hash(bytes([LOCAL_HASH]))
+    engine.storage = None
+    clock.update(wall=wall_now, monotonic=620.25)
+
+    assert engine.start_time == wall_start
+    assert engine.get_stats()["uptime_seconds"] == 120.25
+    daemon = RepeaterDaemon(engine.config, radio=engine.dispatcher.radio)
+    daemon.repeater_handler = engine
+    assert (await daemon._get_companion_stats(STATS_TYPE_CORE))["uptime_secs"] == 120
+
+    remote = ProtocolRequestHelper(identity_manager=None, engine=engine)
+    assert struct.unpack_from("<I", remote._handle_get_status(None, 0, b""), 20)[0] == 120
+
+    # Exercise the MQTT and WebSocket producers without constructing storage or threads.
+    collector = StorageCollector.__new__(StorageCollector)
+    collector.repeater_handler = engine
+    collector.config = engine.config
+    collector.modem_status_getter = None
+    collector._last_noise_floor_dbm = None
+    collector.advert_stats_getter = None
+    collector._stats_broadcast_seq = 1  # This beat does not run SQL aggregates.
+    collector.websocket_broadcast_stats = MagicMock()
+    assert collector._get_live_stats()["uptime_secs"] == 120
+    collector._broadcast_stats_once()
+    payload = collector.websocket_broadcast_stats.call_args.args[0]
+    assert payload["system_stats"]["uptime_seconds"] == 120.25
 
 
 def _make_flood_packet(
@@ -316,6 +367,50 @@ class TestFloodForward:
         result = handler.flood_forward(pkt)
         assert result is not None
         assert list(result.path) == [LOCAL_HASH]
+
+    def test_relayed_plain_flood_does_not_inherit_dispatcher_default(self, handler):
+        """A repeater preserves the originator's deliberate unscoped flood."""
+        packet = _make_flood_packet(payload=b"remote unscoped message")
+
+        forwarded = handler.flood_forward(packet)
+
+        assert forwarded is not None
+        assert forwarded._flood_scope_applied is True
+
+        resolver = _make_scope_resolver("#washington")
+        resolver._apply_flood_scope(forwarded)
+
+        assert forwarded.get_route_type() == ROUTE_TYPE_FLOOD
+        assert forwarded.transport_codes == [0, 0]
+
+    def test_relayed_transport_flood_preserves_foreign_scope(self, handler):
+        """A local default cannot replace the transport codes received over RF."""
+        packet = _make_transport_flood_packet(
+            payload=b"remote scoped message",
+            transport_codes=(0x1234, 0x5678),
+        )
+
+        with patch.object(handler, "_check_transport_codes", return_value=(True, "")):
+            forwarded = handler.flood_forward(packet)
+
+        assert forwarded is not None
+        assert forwarded._flood_scope_applied is True
+
+        resolver = _make_scope_resolver("#washington")
+        resolver._apply_flood_scope(forwarded)
+
+        assert forwarded.get_route_type() == ROUTE_TYPE_TRANSPORT_FLOOD
+        assert forwarded.transport_codes == [0x1234, 0x5678]
+
+    def test_fresh_local_flood_still_inherits_dispatcher_default(self):
+        """The relay fix must not weaken default scoping for local sends."""
+        packet = _make_flood_packet(payload=b"locally originated message")
+        resolver = _make_scope_resolver("#washington")
+
+        resolver._apply_flood_scope(packet)
+
+        assert packet.get_route_type() == ROUTE_TYPE_TRANSPORT_FLOOD
+        assert packet.transport_codes[0] != 0
 
 
 # ===================================================================
@@ -1363,6 +1458,31 @@ class TestAirtimeIntegration:
         long_ = handler.airtime_mgr.calculate_airtime(200)
         assert long_ > short
 
+    def test_airtime_chart_charges_a_stored_packet_its_whole_frame(self, handler, tmp_path):
+        """The chart must agree with the duty-cycle meter, which counts the path too."""
+        from repeater.data_acquisition.sqlite_handler import SQLiteHandler
+
+        pkt = _make_transport_flood_packet(payload=bytes(40), path=bytes(6))
+        record = handler._build_packet_record(
+            pkt, pkt.get_payload_type(), pkt.get_route_type(), -90, 7.5, [], 1, None, None, None
+        )
+        storage = SQLiteHandler(tmp_path)
+        storage.store_packet(record)
+
+        radio = handler.radio_config
+        chart = storage.get_airtime_buckets(
+            record["timestamp"] - 60,
+            record["timestamp"] + 60,
+            sf=radio["spreading_factor"],
+            bw_hz=radio["bandwidth"],
+            cr=radio["coding_rate"],
+            preamble=radio["preamble_length"],
+        )
+
+        assert chart["buckets"][0]["rx_ms"] == pytest.approx(
+            handler.airtime_mgr.calculate_airtime(pkt.get_raw_length())
+        )
+
 
 # ===================================================================
 # 11. Config reload
@@ -1485,6 +1605,23 @@ class TestTransportForwarding:
 
 class TestStatistics:
     """RX/TX/dropped counters and recent_packets list."""
+
+    @pytest.mark.parametrize("actual", [18, 0, None])
+    def test_stats_reports_modem_power_without_changing_config(self, handler, actual):
+        handler.config["radio"]["tx_power"] = 22
+        handler.dispatcher.radio.tx_power = 22
+        handler.dispatcher.radio.tx_power_actual = actual
+
+        with patch.object(handler, "storage", None):
+            radio = handler.get_stats()["config"]["radio"]
+
+        assert radio["tx_power"] == 22
+        if actual is not None:
+            assert radio["tx_power_actual"] == actual
+        else:
+            assert "tx_power_actual" not in radio
+        assert handler.config["radio"]["tx_power"] == 22
+        assert "tx_power_actual" not in handler.config["radio"]
 
     def test_initial_counters_zero(self, handler):
         assert handler.rx_count == 0
@@ -2597,12 +2734,52 @@ class TestMissedEngineBranches:
     @pytest.mark.asyncio
     async def test_record_crc_errors_async_records_positive_delta(self, handler):
         handler.dispatcher.radio.crc_error_count = 9
-        handler._last_crc_error_count = 4
+        handler._crc_error_baselines[None] = 4
 
         await handler._record_crc_errors_async()
 
-        handler.storage.record_crc_errors.assert_called_once_with(5)
-        assert handler._last_crc_error_count == 9
+        handler.storage.record_crc_errors.assert_called_once_with(5, None, publish=True)
+        assert handler._crc_error_baselines[None] == 9
+
+    @pytest.mark.asyncio
+    async def test_record_crc_errors_polls_a_modem_counter_first(self, handler):
+        """A KISS modem's count is only current after a GetStats poll."""
+
+        class KissLike:
+            def __init__(self):
+                self.crc_error_count = 2
+                self.polls = 0
+
+            def refresh_crc_error_count(self):
+                self.polls += 1
+                self.crc_error_count = 7
+                return self.crc_error_count
+
+        radio = KissLike()
+        handler.dispatcher.radio = radio
+        handler._crc_error_baselines[None] = 2
+
+        await handler._record_crc_errors_async()
+
+        assert radio.polls == 1
+        handler.storage.record_crc_errors.assert_called_once_with(5, None, publish=True)
+        assert handler._crc_error_baselines[None] == 7
+
+    @pytest.mark.asyncio
+    async def test_record_crc_errors_skips_a_radio_whose_poll_fails(self, handler):
+        class Broken:
+            crc_error_count = 9
+
+            def refresh_crc_error_count(self):
+                raise RuntimeError("serial gone")
+
+        handler.dispatcher.radio = Broken()
+        handler._crc_error_baselines[None] = 4
+
+        await handler._record_crc_errors_async()
+
+        handler.storage.record_crc_errors.assert_not_called()
+        assert handler._crc_error_baselines[None] == 4
 
     @pytest.mark.asyncio
     async def test_record_noise_floor_async_caches_and_persists(self, handler):
@@ -2610,7 +2787,7 @@ class TestMissedEngineBranches:
             await handler._record_noise_floor_async()
 
         assert handler._cached_noise_floor == -117.5
-        handler.storage.record_noise_floor.assert_called_once_with(-117.5)
+        handler.storage.record_noise_floor.assert_called_once_with(-117.5, None, publish=True)
 
     @pytest.mark.asyncio
     async def test_send_periodic_advert_async_success_and_failure(self, handler):
@@ -2864,7 +3041,7 @@ class TestEngineTransmissionAndBackgroundLifecycle:
 
         with patch.object(handler, "get_noise_floor", return_value=0.0):
             await handler._record_noise_floor_async()
-        handler.storage.record_noise_floor.assert_called_once_with(0.0)
+        handler.storage.record_noise_floor.assert_called_once_with(0.0, None, publish=True)
         assert handler._cached_noise_floor == 0.0
 
         with patch.object(handler, "get_noise_floor", side_effect=RuntimeError("noise fail")):
@@ -2880,7 +3057,7 @@ class TestEngineTransmissionAndBackgroundLifecycle:
 
         # Restore storage and force write error on positive delta.
         handler.storage = MagicMock()
-        handler._last_crc_error_count = 1
+        handler._crc_error_baselines[None] = 1
         handler.dispatcher.radio.crc_error_count = 3
         handler.storage.record_crc_errors.side_effect = RuntimeError("crc write fail")
 

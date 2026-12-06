@@ -3,16 +3,42 @@ import concurrent.futures
 import logging
 import threading
 import time
-from typing import Any, Dict, Optional
+from typing import Any, Callable, Dict, Optional
 
-from repeater.config import resolve_storage_dir
+from repeater.config import build_radio_profiles, resolve_storage_dir
 
 from .mqtt_handler import MeshCoreToMqttPusher
+from .network_usage import NetworkUsageCollector
 from .rrdtool_handler import RRDToolHandler
 from .sqlite_handler import SQLiteHandler
 from .storage_utils import PacketRecord
 
 logger = logging.getLogger("StorageCollector")
+
+
+def _node_airtime_stats(repeater_handler) -> Optional[dict]:
+    """The whole node's airtime figures, however old the handler is.
+
+    Prefers ``airtime_stats()``, which sums the channels a multi-radio node
+    meters separately. Falls back to the default radio's manager for a handler
+    that predates it, and to None when there is no handler at all.
+    """
+    if repeater_handler is None:
+        return None
+    node_stats = getattr(repeater_handler, "airtime_stats", None)
+    if callable(node_stats):
+        try:
+            return node_stats()
+        except Exception as exc:
+            logger.debug(f"Node airtime stats unavailable: {exc}")
+    airtime_mgr = getattr(repeater_handler, "airtime_mgr", None)
+    if airtime_mgr is None:
+        return None
+    try:
+        return airtime_mgr.get_stats()
+    except Exception as exc:
+        logger.debug(f"Airtime stats unavailable: {exc}")
+        return None
 
 
 class StorageCollector:
@@ -28,20 +54,27 @@ class StorageCollector:
         self.rrd_enabled = bool(metrics_config.get("rrd_enabled", True))
 
         # Dedicated single writer thread for all blocking storage work (the SQLite
-        # write, the cumulative-counts aggregate, RRD updates, and network
-        # publishing). This keeps that work off the asyncio event loop, which it
-        # was previously stalling for seconds per packet on a busy mesh — starving
-        # every other coroutine (e.g. send_advert would time out). One worker
-        # preserves packet write ordering and reuses a single thread-local SQLite
-        # connection (no WAL writer contention, no connection fan-out).
+        # write, RRD updates, and network publishing). This keeps that work off
+        # the asyncio event loop, which it was previously stalling for seconds per
+        # packet on a busy mesh — starving every other coroutine (e.g. send_advert
+        # would time out). One worker preserves packet write ordering and reuses a
+        # single thread-local SQLite connection (no WAL writer contention, no
+        # connection fan-out).
         self._db_executor = concurrent.futures.ThreadPoolExecutor(
             max_workers=1, thread_name_prefix="storage-writer"
         )
+
+        # Radio count is fixed at boot (build_radio_stack opens the hardware),
+        # so this is resolved once rather than per packet. Air settings can
+        # still change at runtime; those are re-read when status is published.
+        self._multi_radio = len(build_radio_profiles(config)) > 1
 
         self.storage_dir = resolve_storage_dir(config)
         self.storage_dir.mkdir(parents=True, exist_ok=True)
 
         self.sqlite_handler = SQLiteHandler(self.storage_dir)
+        self.network_usage = NetworkUsageCollector(self.sqlite_handler)
+        self.network_usage.start()
         self.rrd_handler = None
         if self.rrd_enabled:
             candidate_rrd_handler = RRDToolHandler(self.storage_dir)
@@ -68,6 +101,8 @@ class StorageCollector:
                     local_identity=local_identity,
                     config=config,
                     stats_provider=self._get_live_stats,
+                    radio_stats_provider=self._get_radio_stats,
+                    usage_recorder=self.network_usage.record_mqtt,
                 )
                 self.mqtt_handler.connect()
 
@@ -91,6 +126,7 @@ class StorageCollector:
         # Wired by the daemon once the advert helper exists; returns the
         # rate-limit stats dict the sidebar's advert tier reads.
         self.advert_stats_getter = None
+        self.modem_status_getter: Callable[[], list[str]] | None = None
         self._last_noise_floor_dbm: Optional[float] = None
         self._stats_broadcast_seq = 0
         self._ws_stats_broadcast_interval_sec: float = 5.0
@@ -162,31 +198,49 @@ class StorageCollector:
                 "queue_len": 0,
             }
 
-        uptime_secs = int(time.time() - self.repeater_handler.start_time)
+        uptime_secs = int(self.repeater_handler.uptime_seconds)
 
-        # Get airtime stats
-        airtime_stats = self.repeater_handler.airtime_mgr.get_stats()
+        # Get airtime stats -- the node's, not the default radio's channel, so
+        # a bridge's stored history covers every radio it transmits on.
+        airtime_stats = _node_airtime_stats(self.repeater_handler) or {}
 
-        # Get latest noise floor from database
+        # The default radio's last reading, from memory rather than the newest
+        # row in the table. Every radio's sample is stored now and the default is
+        # sampled first, so the newest row on a Fabric node is the *other*
+        # radio's -- the opposite of the figure a status message reports. The
+        # engine holds the default radio's reading, which is what /stats reads.
         noise_floor = None
-        try:
-            recent_noise = self.sqlite_handler.get_noise_floor_history(hours=0.5, limit=1)
-            if recent_noise and len(recent_noise) > 0:
-                noise_floor = recent_noise[-1].get("noise_floor_dbm")
-        except Exception as e:
-            logger.debug(f"Could not fetch noise floor: {e}")
+        cached_noise_floor = getattr(self.repeater_handler, "get_cached_noise_floor", None)
+        if callable(cached_noise_floor):
+            try:
+                noise_floor = cached_noise_floor()
+            except Exception as e:
+                logger.debug(f"Could not read cached noise floor: {e}")
+
+        # Receive errors: CRC failures, the only error the node actually counts,
+        # summed over its radios so this reconciles with radios[].errors below.
+        # It was published as a literal 0 for as long as the field has existed,
+        # so an observer could not tell a quiet node from a deaf one.
+        errors = 0
+        crc_error_count = getattr(self.repeater_handler, "get_crc_error_count", None)
+        if callable(crc_error_count):
+            try:
+                errors = int(crc_error_count() or 0)
+            except Exception as e:
+                logger.debug(f"Could not read CRC error count: {e}")
 
         stats = {
             "uptime_secs": uptime_secs,
             "packets_sent": self.repeater_handler.forwarded_count,
             "packets_received": self.repeater_handler.rx_count,
-            "errors": 0,
+            "errors": errors,
             "queue_len": 0,  # N/A for Python repeater
         }
 
         # Add airtime stats
         if airtime_stats:
-            stats["tx_air_secs"] = airtime_stats["total_airtime_ms"] / 1000
+            stats["tx_air_secs"] = int(airtime_stats["total_airtime_ms"] / 1000)
+            stats["rx_air_secs"] = int(airtime_stats.get("total_rx_airtime_ms", 0) / 1000)
             stats["current_airtime_ms"] = airtime_stats["current_airtime_ms"]
             stats["utilization_percent"] = airtime_stats["utilization_percent"]
 
@@ -196,23 +250,95 @@ class StorageCollector:
 
         return stats
 
-    def record_packet(self, packet_record: dict, skip_mqtt_if_invalid: bool = True):
+    def _get_radio_stats(self) -> dict:
+        """``{radio_id: {...}}`` for the status message's radio map.
+
+        Empty on a single-radio node, whose one radio is already what every
+        figure in ``stats`` describes. On a bridge the node-wide figures cannot
+        say which side is carrying the traffic or which side has gone deaf, so
+        each radio reports its own, under the same field names ``stats`` uses.
+
+        Each source contributes independently: a radio with a noise floor but no
+        airtime budget still reports the noise floor. Airtime is whole seconds
+        here too, matching the node-level counters.
+        """
+        if not self.repeater_handler:
+            return {}
+
+        radios: dict = {}
+
+        def entry(radio_id) -> dict:
+            return radios.setdefault(str(radio_id), {})
+
+        for source, apply_to in (
+            ("airtime_stats_by_radio", self._apply_radio_airtime),
+            ("get_cached_noise_floor_by_radio", self._apply_radio_noise_floor),
+            ("get_crc_error_count_by_radio", self._apply_radio_errors),
+        ):
+            getter = getattr(self.repeater_handler, source, None)
+            if not callable(getter):
+                continue
+            try:
+                apply_to(getter(), entry)
+            except Exception as e:
+                logger.debug(f"Could not read {source} for the status radio map: {e}")
+
+        return radios
+
+    @staticmethod
+    def _apply_radio_airtime(per_radio: list, entry) -> None:
+        for radio in per_radio or []:
+            radio_id = radio.get("radio_id")
+            if radio_id is None:
+                continue
+            entry(radio_id).update(
+                {
+                    "tx_air_secs": int(radio.get("total_airtime_ms", 0) / 1000),
+                    "rx_air_secs": int(radio.get("total_rx_airtime_ms", 0) / 1000),
+                    "current_airtime_ms": radio.get("current_airtime_ms", 0),
+                    "utilization_percent": radio.get("utilization_percent", 0),
+                }
+            )
+
+    @staticmethod
+    def _apply_radio_noise_floor(by_radio: dict, entry) -> None:
+        for radio_id, noise_floor_dbm in (by_radio or {}).items():
+            if noise_floor_dbm is not None:
+                entry(radio_id)["noise_floor"] = noise_floor_dbm
+
+    @staticmethod
+    def _apply_radio_errors(by_radio: dict, entry) -> None:
+        for radio_id, count in (by_radio or {}).items():
+            entry(radio_id)["errors"] = int(count)
+
+    def record_packet(
+        self,
+        packet_record: dict,
+        skip_mqtt: bool = False,
+        tx_egress: Optional[list] = None,
+    ):
         """Record a packet to storage and publish it.
 
-        All blocking work — the SQLite write, the cumulative-counts aggregate, the
-        RRD update, and network publishing — runs on the dedicated writer thread so
+        All blocking work — the SQLite write, the RRD update, and network
+        publishing — runs on the dedicated writer thread so
         it never blocks the asyncio event loop. Callers treat this as
         fire-and-forget (the previous synchronous version blocked the loop).
 
         Args:
             packet_record: Dictionary containing packet information
-            skip_mqtt_if_invalid: If True, don't publish packets with drop_reason to mqtt
+            skip_mqtt: The caller determined this packet is invalid (it could not
+                be parsed); withhold it from the brokers. Classifying a packet is
+                the caller's job — a drop_reason alone does not mean invalid, as
+                duplicates, policy drops and traces all carry one.
+            tx_egress: One entry per physical send on a node with two or more
+                radios, stored beside the packet. Kept off packet_record so it
+                does not ride along on every websocket, Glass and MQTT publish.
         """
         logger.debug(
             f"Recording packet: type={packet_record.get('type')}, "
             f"transmitted={packet_record.get('transmitted')}"
         )
-        self._submit_db(self._record_packet_blocking, packet_record, skip_mqtt_if_invalid)
+        self._submit_db(self._record_packet_blocking, packet_record, skip_mqtt, tx_egress)
 
     def _submit_db(self, fn, *args):
         """Run a blocking storage operation on the dedicated writer thread.
@@ -232,15 +358,20 @@ class StorageCollector:
         except Exception as e:
             logger.error(f"Storage writer task failed: {e}", exc_info=True)
 
-    def _record_packet_blocking(self, packet_record: dict, skip_mqtt: bool):
-        """Store, aggregate, update metrics, and publish one packet (writer thread)."""
+    def _record_packet_blocking(
+        self, packet_record: dict, skip_mqtt: bool, tx_egress: Optional[list] = None
+    ):
+        """Store, update metrics, and publish one packet (writer thread)."""
         packet_id = self.sqlite_handler.store_packet(packet_record)
         if packet_id is not None:
             packet_record["id"] = packet_id
+            if tx_egress:
+                self.sqlite_handler.store_packet_egress(
+                    packet_id, packet_record.get("timestamp", time.time()), tx_egress
+                )
 
         if self.rrd_handler is not None:
-            cumulative_counts = self.sqlite_handler.get_cumulative_counts()
-            self.rrd_handler.update_packet_metrics(packet_record, cumulative_counts)
+            self.rrd_handler.update_packet_metrics(packet_record)
 
         self._publish_packet_sync(packet_record, skip_mqtt)
 
@@ -250,6 +381,16 @@ class StorageCollector:
         Only fast, per-packet work runs here. The aggregate stats broadcast is
         driven separately by _stats_broadcast_loop so the writer thread is not
         held by the multi-second get_packet_stats(24h) query.
+
+        ``skip_mqtt`` withholds a packet the caller judged invalid (a malformed
+        advert, an empty payload, an over-long path) from the brokers only. It
+        is still stored and still reaches Glass and the dashboard, which are
+        the surfaces an operator debugs their own RF from; what it must not do
+        is feed a network-wide observer a packet this node could not parse.
+
+        The caller's judgement is taken as final here. Re-deriving it from
+        ``drop_reason`` would silence traces, duplicates and policy drops,
+        which all carry a reason and are all packets an observer wants.
         """
         self._publish_to_glass(packet_record, "packet")
 
@@ -258,6 +399,13 @@ class StorageCollector:
                 self.websocket_broadcast_packet(packet_record)
             except Exception as e:
                 logger.debug(f"WebSocket broadcast failed: {e}")
+
+        if skip_mqtt:
+            logger.debug(
+                "Skipping mqtt publish for invalid packet: %s",
+                packet_record.get("drop_reason"),
+            )
+            return
 
         self._publish_packet_to_mqtt(packet_record)
 
@@ -275,15 +423,15 @@ class StorageCollector:
         """
         system_stats: Dict[str, Any] = {
             "uptime_seconds": (
-                time.time() - self.repeater_handler.start_time if self.repeater_handler else 0
+                self.repeater_handler.uptime_seconds if self.repeater_handler else 0
             ),
             "mode": self.config.get("repeater", {}).get("mode", "forward"),
         }
-        airtime_mgr = getattr(self.repeater_handler, "airtime_mgr", None)
-        if airtime_mgr is not None:
-            airtime_stats = airtime_mgr.get_stats()
-            if airtime_stats:
-                system_stats["utilization_percent"] = airtime_stats["utilization_percent"]
+        if self.modem_status_getter is not None:
+            system_stats["modem_disconnected"] = self.modem_status_getter()
+        airtime_stats = _node_airtime_stats(self.repeater_handler)
+        if airtime_stats:
+            system_stats["utilization_percent"] = airtime_stats["utilization_percent"]
         if self._last_noise_floor_dbm is not None:
             system_stats["noise_floor_dbm"] = self._last_noise_floor_dbm
         if self.advert_stats_getter is not None:
@@ -300,7 +448,9 @@ class StorageCollector:
 
         payload: Dict[str, Any] = {"system_stats": system_stats}
         if self._stats_broadcast_seq % self.PACKET_STATS_EVERY_N_BEATS == 0:
-            payload["packet_stats"] = self.sqlite_handler.get_packet_stats(hours=24)
+            payload["packet_stats"] = self.sqlite_handler.get_packet_stats(
+                hours=24, radio_profiles=self._radio_profiles()
+            )
         self._stats_broadcast_seq += 1
 
         self.websocket_broadcast_stats(payload)
@@ -326,6 +476,10 @@ class StorageCollector:
         ``packet_record['airtime_ms']``, populated upstream by
         RepeaterHandler._build_packet_record using the Semtech reference
         time-on-air formula. No recomputation is needed here.
+
+        On a multi-radio node the payload also carries the ingress radio and
+        every successful egress, which an observer resolves to frequencies
+        through the ``radios`` map in this node's status message.
         """
         if not self.mqtt_handler:
             return
@@ -338,7 +492,10 @@ class StorageCollector:
 
             node_name = self.config.get("repeater", {}).get("node_name", "Unknown")
             packet = PacketRecord.from_packet_record(
-                packet_record, origin=node_name, origin_id=self.mqtt_handler.public_key
+                packet_record,
+                origin=node_name,
+                origin_id=self.mqtt_handler.public_key,
+                include_radio_ids=self._multi_radio,
             )
 
             if packet:
@@ -371,11 +528,26 @@ class StorageCollector:
             self.mqtt_handler.publish_mqtt(advert_record, "advert")
         self._publish_to_glass(advert_record, "advert")
 
-    def record_noise_floor(self, noise_floor_dbm: float):
-        """Record noise floor to storage and defer network publishing to background tasks."""
-        self._last_noise_floor_dbm = noise_floor_dbm
+    def record_noise_floor(
+        self,
+        noise_floor_dbm: float,
+        radio_id: Optional[str] = None,
+        *,
+        publish: bool = True,
+    ):
+        """Record noise floor to storage and defer network publishing to background tasks.
+
+        ``radio_id`` is the radio the sample was read from, NULL on a
+        single-radio node. Only the default radio's sample is published: the
+        observer feed and Glass carry one noise floor per node, and doubling
+        that cadence is a change of its own (per-radio publishing is not in this
+        work). The published record keeps its existing shape.
+        """
         noise_record = {"timestamp": time.time(), "noise_floor_dbm": noise_floor_dbm}
-        self.sqlite_handler.store_noise_floor(noise_record)
+        self.sqlite_handler.store_noise_floor({**noise_record, "radio_id": radio_id})
+        if not publish:
+            return
+        self._last_noise_floor_dbm = noise_floor_dbm
         self._schedule_background(
             self._deferred_publish_noise_floor,
             noise_record,
@@ -394,10 +566,22 @@ class StorageCollector:
             self.mqtt_handler.publish_mqtt(noise_record, "noise_floor")
         self._publish_to_glass(noise_record, "noise_floor")
 
-    def record_crc_errors(self, count: int):
-        """Record a batch of CRC errors detected since last poll and defer publishing."""
+    def record_crc_errors(
+        self,
+        count: int,
+        radio_id: Optional[str] = None,
+        *,
+        publish: bool = True,
+    ):
+        """Record a batch of CRC errors detected since last poll and defer publishing.
+
+        Publishing follows the same rule as ``record_noise_floor``: every radio's
+        delta is stored, only the default radio's is published.
+        """
         crc_record = {"timestamp": time.time(), "count": count}
-        self.sqlite_handler.store_crc_errors(crc_record)
+        self.sqlite_handler.store_crc_errors({**crc_record, "radio_id": radio_id})
+        if not publish:
+            return
         self._schedule_background(
             self._deferred_publish_crc_errors,
             crc_record,
@@ -416,11 +600,19 @@ class StorageCollector:
             self.mqtt_handler.publish_mqtt(crc_record, "crc_errors")
         self._publish_to_glass(crc_record, "crc_errors")
 
-    def get_crc_error_count(self, hours: int = 24) -> int:
-        return self.sqlite_handler.get_crc_error_count(hours)
+    def get_crc_error_count(self, hours: int = 24, radio_id: Optional[str] = None) -> int:
+        return self.sqlite_handler.get_crc_error_count(hours, radio_id=radio_id)
 
-    def get_crc_error_history(self, hours: int = 24, limit: int = None) -> list:
-        return self.sqlite_handler.get_crc_error_history(hours, limit)
+    def get_crc_error_history(
+        self,
+        hours: int = 24,
+        limit: int = None,
+        radio_id: Optional[str] = None,
+        radio_profiles: Optional[list] = None,
+    ) -> list:
+        return self.sqlite_handler.get_crc_error_history(
+            hours, limit, radio_id=radio_id, radio_profiles=radio_profiles
+        )
 
     def get_policy_event_counts(
         self,
@@ -440,16 +632,26 @@ class StorageCollector:
         end_timestamp: float,
         bucket_seconds: int = 300,
         severe_attempt_threshold: int = 4,
+        radio_profiles: Optional[list] = None,
     ) -> dict:
         return self.sqlite_handler.get_lbt_diagnostics(
             start_timestamp=start_timestamp,
             end_timestamp=end_timestamp,
             bucket_seconds=bucket_seconds,
             severe_attempt_threshold=severe_attempt_threshold,
+            radio_profiles=radio_profiles,
         )
 
-    def get_packet_stats(self, hours: int = 24) -> dict:
-        return self.sqlite_handler.get_packet_stats(hours)
+    def _radio_profiles(self) -> Optional[list]:
+        """Air settings of the configured radios, read from the live config."""
+        try:
+            return build_radio_profiles(self.config)
+        except Exception as e:
+            logger.debug(f"Radio profiles unavailable for packet stats: {e}")
+            return None
+
+    def get_packet_stats(self, hours: int = 24, radio_profiles: Optional[list] = None) -> dict:
+        return self.sqlite_handler.get_packet_stats(hours, radio_profiles=radio_profiles)
 
     def get_recent_packets(self, limit: int = 100) -> list:
         return self.sqlite_handler.get_recent_packets(limit)
@@ -484,9 +686,28 @@ class StorageCollector:
         bw_hz: int = 62500,
         cr: int = 5,
         preamble: int = 17,
+        radio_profiles: Optional[list] = None,
     ) -> dict:
         return self.sqlite_handler.get_airtime_buckets(
-            start_timestamp, end_timestamp, bucket_seconds, sf, bw_hz, cr, preamble
+            start_timestamp,
+            end_timestamp,
+            bucket_seconds,
+            sf,
+            bw_hz,
+            cr,
+            preamble,
+            radio_profiles=radio_profiles,
+        )
+
+    def get_radio_packet_rates(
+        self,
+        start_timestamp: float,
+        end_timestamp: float,
+        bucket_seconds: int = 3600,
+        radio_profiles: Optional[list] = None,
+    ) -> dict:
+        return self.sqlite_handler.get_radio_packet_rates(
+            start_timestamp, end_timestamp, bucket_seconds, radio_profiles=radio_profiles
         )
 
     def get_packet_by_hash(self, packet_hash: str) -> Optional[dict]:
@@ -503,6 +724,8 @@ class StorageCollector:
         hours: int = 24,
         limit: int = 1000,
         bucket_seconds: Optional[int] = None,
+        radio_id: Optional[str] = None,
+        by_radio: bool = False,
     ) -> list:
         return self.sqlite_handler.get_neighbor_link_history(
             peer_hash=peer_hash,
@@ -510,6 +733,8 @@ class StorageCollector:
             hours=hours,
             limit=limit,
             bucket_seconds=bucket_seconds,
+            radio_id=radio_id,
+            by_radio=by_radio,
         )
 
     def get_rrd_data(
@@ -572,8 +797,8 @@ class StorageCollector:
             logger.warning("Falling back to SQLite for packet type stats")
         return self.sqlite_handler.get_packet_type_stats(hours)
 
-    def get_route_stats(self, hours: int = 24) -> dict:
-        return self.sqlite_handler.get_route_stats(hours)
+    def get_route_stats(self, hours: int = 24, radio_profiles: Optional[list] = None) -> dict:
+        return self.sqlite_handler.get_route_stats(hours, radio_profiles=radio_profiles)
 
     def get_neighbors(self) -> dict:
         return self.sqlite_handler.get_neighbors()
@@ -622,11 +847,20 @@ class StorageCollector:
     def cleanup_old_data(self, days: int = 7, companion_events_days: Optional[int] = None):
         self.sqlite_handler.cleanup_old_data(days, companion_events_days=companion_events_days)
 
-    def get_noise_floor_history(self, hours: int = 24, limit: int = None, offset: int = 0) -> list:
-        return self.sqlite_handler.get_noise_floor_history(hours, limit, offset)
+    def get_noise_floor_history(
+        self,
+        hours: int = 24,
+        limit: int = None,
+        offset: int = 0,
+        radio_id: Optional[str] = None,
+        radio_profiles: Optional[list] = None,
+    ) -> list:
+        return self.sqlite_handler.get_noise_floor_history(
+            hours, limit, offset, radio_id=radio_id, radio_profiles=radio_profiles
+        )
 
-    def get_noise_floor_stats(self, hours: int = 24) -> dict:
-        return self.sqlite_handler.get_noise_floor_stats(hours)
+    def get_noise_floor_stats(self, hours: int = 24, radio_id: Optional[str] = None) -> dict:
+        return self.sqlite_handler.get_noise_floor_stats(hours, radio_id=radio_id)
 
     def close(self):
         # Stop the stats broadcast thread.
@@ -649,6 +883,10 @@ class StorageCollector:
                 logger.info("MQTT handler disconnected")
             except Exception as e:
                 logger.error(f"Error disconnecting MQTT handler: {e}")
+
+        usage = getattr(self, "network_usage", None)
+        if usage is not None:
+            usage.stop()
 
     def set_glass_publisher(self, publish_callback):
         self.glass_publish_callback = publish_callback
@@ -698,8 +936,8 @@ class StorageCollector:
     def delete_advert(self, advert_id: int) -> bool:
         return self.sqlite_handler.delete_advert(advert_id)
 
-    def delete_neighbors_by_pubkey_prefix(self, pubkey_prefix: str | None) -> int:
-        return self.sqlite_handler.delete_neighbors_by_pubkey_prefix(pubkey_prefix)
+    def delete_neighbors(self, pubkey_prefix: str | None = None) -> int:
+        return self.sqlite_handler.delete_neighbors(pubkey_prefix)
 
     def get_hardware_stats(self) -> Optional[dict]:
         """Get current hardware statistics"""

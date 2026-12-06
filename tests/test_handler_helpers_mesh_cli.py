@@ -1,6 +1,8 @@
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
+import pytest
+
 from repeater.handler_helpers.mesh_cli import MeshCLI
 
 
@@ -42,6 +44,72 @@ def _base_config():
         # Decoy: the legacy top-level section the CLI must no longer touch.
         "security": {"guest_password": "stale-top-level", "allow_read_only": False},
     }
+
+
+class FakeKissRadio:
+    """Just the KissModemWrapper AGC/FEM surface the CLI uses."""
+
+    def __init__(self, caps=("agc", "rx", "tx", "boost"), responsive=True):
+        self.caps = set(caps)
+        self.responsive = responsive
+        self.boosted = True
+        self.agc = 32
+        self.fem = {"rx_gain": False, "tx_gain": False}
+        self.radio_config = {}
+
+    def supports_agc_reset_control(self):
+        return "agc" in self.caps
+
+    def supports_fem_rx_gain(self):
+        return "rx" in self.caps
+
+    def supports_fem_tx_gain(self):
+        return "tx" in self.caps
+
+    def supports_rx_boosted_gain(self):
+        return "boost" in self.caps
+
+    def get_rx_boosted_gain(self):
+        return self.boosted if self.responsive else None
+
+    def set_rx_boosted_gain(self, enabled):
+        if not self.responsive:
+            return None
+        self.boosted = enabled
+        return self.boosted
+
+    def get_agc_reset_interval(self):
+        return self.agc if self.responsive else None
+
+    def set_agc_reset_interval(self, seconds):
+        if not self.responsive:
+            return None
+        self.agc = seconds - seconds % 4
+        self.radio_config["agc_reset_interval_seconds"] = self.agc
+        return self.agc
+
+    def get_fem_state(self):
+        if not self.responsive:
+            return None
+        return {
+            "rx_gain": self.fem["rx_gain"] if "rx" in self.caps else None,
+            "tx_gain": self.fem["tx_gain"] if "tx" in self.caps else None,
+        }
+
+    def set_fem_state(self, rx_gain=None, tx_gain=None):
+        if not self.responsive:
+            return None
+        for key, value in (("rx_gain", rx_gain), ("tx_gain", tx_gain)):
+            if value is not None:
+                self.fem[key] = value
+                self.radio_config[f"fem_{key}"] = value
+        return self.get_fem_state()
+
+    def set_fem_rx_gain(self, enabled):
+        return self.set_fem_state(rx_gain=enabled) is not None
+
+    def set_fem_tx_gain(self, enabled):
+        return self.set_fem_state(tx_gain=enabled) is not None
 
 
 def _cfg_mgr(save_ok=True):
@@ -235,7 +303,6 @@ def test_cmd_set_updates_and_validation_errors():
     assert cli._cmd_set("direct.txdelay -1") == "Error, must be 0-2"
     assert cli._cmd_set("direct.txdelay 2.5") == "Error, must be 0-2"
 
-    assert cli._cmd_set("agc.reset.interval 10") == "OK - interval rounded to 8"
     assert cli._cmd_set("bad") == "Error: Missing value"
     assert cli._cmd_set("tx nope").startswith("Error: invalid value")
     assert cli._cmd_set("unknown.key 1") == "unknown config: unknown.key"
@@ -293,9 +360,9 @@ def test_misc_commands_and_routes():
     assert cli._cmd_region("region remove x") == "Err - not found"
     assert cli._cmd_region("region unknown").startswith("Err -")
 
+    # Full setperm coverage lives in test_acl_persistence.py.
     assert cli._cmd_setperm("setperm") == "Err - bad params"
-    assert cli._cmd_setperm("setperm abc zz") == "Err - invalid permissions"
-    assert cli._cmd_setperm("setperm abc 2").startswith("Error:")
+    assert cli._cmd_setperm("setperm abc zz") == "Err - bad pubkey"
 
     assert cli._cmd_tempradio("tempradio 1 2 3").startswith("Error: Expected")
     assert cli._cmd_tempradio("tempradio 299 125 7 5 10") == "Error: invalid frequency"
@@ -306,15 +373,17 @@ def test_misc_commands_and_routes():
     assert cli._cmd_tempradio("tempradio 915 125 7 5 nope") == "Error, invalid params"
     assert cli._cmd_tempradio("tempradio 915 125 7 5 10").startswith("Error:")
 
-    assert cli._cmd_neighbor_remove("neighbor.remove") == "ERR: Missing pubkey"
+    assert cli._cmd_neighbor_remove("neighbor.remove") == (
+        "ERR: Missing pubkey. Do you mean `neighbor.remove all`?"
+    )
 
-    storage = SimpleNamespace(delete_neighbors_by_pubkey_prefix=MagicMock(return_value=1))
+    storage = SimpleNamespace(delete_neighbors=MagicMock(return_value=1))
     cli.storage_handler = storage
-    assert cli._cmd_neighbor_remove("neighbor.remove abc") == "OK"
-    storage.delete_neighbors_by_pubkey_prefix.assert_called_with("abc")
+    assert cli._cmd_neighbor_remove("neighbor.remove abcd") == "OK"
+    storage.delete_neighbors.assert_called_with("abcd")
 
-    assert cli._cmd_neighbor_remove("neighbor.remove    ") == "OK"
-    storage.delete_neighbors_by_pubkey_prefix.assert_called_with(None)
+    assert cli._cmd_neighbor_remove("neighbor.remove all") == "OK"
+    storage.delete_neighbors.assert_called_with(None)
 
     assert cli._cmd_neighbor_remove("neighbor.remove zz") == "ERR: bad pubkey"
 
@@ -656,6 +725,7 @@ def test_cli_set_commands_persist_with_real_config_manager(tmp_path):
     config_path = tmp_path / "config.yaml"
     cfg = _base_config()
     manager = ConfigManager(config_path=str(config_path), config=cfg, daemon_instance=None)
+    manager.daemon = SimpleNamespace(radio=FakeKissRadio())  # no .config: no live update
     cli = MeshCLI(str(config_path), cfg, manager)
 
     commands = [
@@ -701,3 +771,436 @@ def test_cli_set_commands_persist_with_real_config_manager(tmp_path):
     assert saved["delays"]["rx_delay_base"] == 4.5
     assert saved["delays"]["tx_delay_factor"] == 1.5
     assert saved["delays"]["direct_tx_delay_factor"] == 0.25
+    assert saved["kiss"]["agc_reset_interval_seconds"] == 8
+    assert "agc_reset_interval" not in saved["repeater"]
+
+
+def _kiss_cli(radio, cfg=None, save_ok=True):
+    from repeater.config_manager import ConfigManager
+
+    cfg = cfg if cfg is not None else _base_config()
+    mgr = ConfigManager("/tmp/cfg.yaml", cfg, SimpleNamespace(radio=radio))
+    mgr.save_to_file = MagicMock(return_value=save_ok)
+    mgr.live_update_daemon = MagicMock()
+    return MeshCLI("/tmp/cfg.yaml", cfg, mgr), cfg, mgr
+
+
+def test_agc_get_reads_the_running_modem_not_config():
+    radio = FakeKissRadio()
+    cli, cfg, _ = _kiss_cli(radio)
+    radio.agc = 12
+    assert cli._cmd_get("agc.reset.interval") == "> 12"
+
+
+def test_agc_set_applies_then_persists_effective_value():
+    radio = FakeKissRadio()
+    cli, cfg, mgr = _kiss_cli(radio)
+    assert cli._cmd_set("agc.reset.interval 10") == "OK - interval now 8"
+    assert radio.agc == 8
+    assert cfg["kiss"]["agc_reset_interval_seconds"] == 8
+    assert "agc_reset_interval" not in cfg["repeater"]  # legacy key migrated
+    mgr.save_to_file.assert_called_once()
+    mgr.live_update_daemon.assert_not_called()  # already applied to hardware
+
+
+def test_agc_set_rejects_out_of_range_and_keeps_an_unchanged_zero():
+    radio = FakeKissRadio()
+    cli, cfg, mgr = _kiss_cli(radio)
+    assert cli._cmd_set("agc.reset.interval 5000") == "Error: must be 0-3600"
+    assert cli._cmd_set("agc.reset.interval 0") == "OK"
+    assert radio.agc == 0
+    assert cfg["kiss"]["agc_reset_interval_seconds"] == 0
+    mgr.save_to_file.assert_called_once()
+
+
+@pytest.mark.parametrize("maximum, step, interval", [(1020, 4, 1200), (777, 1, 778)])
+def test_agc_set_reports_the_radio_range_without_sending(maximum, step, interval):
+    radio = FakeKissRadio()
+    radio.effective_agc_reset_interval = lambda seconds: (
+        seconds - seconds % step if 0 <= seconds <= maximum else None
+    )
+    radio.set_agc_reset_interval = MagicMock()
+    cli, cfg, mgr = _kiss_cli(radio)
+
+    assert cli._cmd_set(f"agc.reset.interval {interval}") == (
+        f"Error: AGC reset interval {interval} is outside this radio's range (0-{maximum} seconds)"
+    )
+    radio.set_agc_reset_interval.assert_not_called()
+    mgr.save_to_file.assert_not_called()
+    assert cfg["repeater"]["agc_reset_interval"] == 8
+
+
+@pytest.mark.parametrize("maximum, interval", [(1020, -1), (3600, -1), (1020, 3601), (3600, 3601)])
+def test_agc_set_checks_host_range_before_radio_range(maximum, interval):
+    radio = FakeKissRadio()
+    radio.effective_agc_reset_interval = MagicMock(
+        side_effect=lambda s: s if 0 <= s <= maximum else None
+    )
+    radio.set_agc_reset_interval = MagicMock()
+    cli, cfg, mgr = _kiss_cli(radio)
+
+    assert cli._cmd_set(f"agc.reset.interval {interval}") == "Error: must be 0-3600"
+    radio.effective_agc_reset_interval.assert_not_called()
+    radio.set_agc_reset_interval.assert_not_called()
+    mgr.save_to_file.assert_not_called()
+    assert cfg["repeater"]["agc_reset_interval"] == 8
+
+
+@pytest.mark.parametrize(
+    "maximum, step, interval", [(1020, 4, 1020), (1020, 4, 3), (3600, 1, 1200), (3600, 1, 3600)]
+)
+def test_agc_set_with_range_check_persists_confirmed_interval(maximum, step, interval):
+    radio = FakeKissRadio()
+    radio.effective_agc_reset_interval = lambda seconds: (
+        seconds - seconds % step if 0 <= seconds <= maximum else None
+    )
+    effective = radio.effective_agc_reset_interval(interval)
+    radio.set_agc_reset_interval = MagicMock(return_value=effective)
+    cli, cfg, mgr = _kiss_cli(radio)
+
+    reply = cli._cmd_set(f"agc.reset.interval {interval}")
+
+    assert reply == ("OK" if effective == interval else f"OK - interval now {effective}")
+    radio.set_agc_reset_interval.assert_called_once_with(interval)
+    assert cfg["kiss"]["agc_reset_interval_seconds"] == effective
+    mgr.save_to_file.assert_called_once()
+
+
+def test_agc_set_on_modem_persists_the_unrounded_value_in_its_section():
+    radio = FakeKissRadio()
+
+    def keep(seconds):
+        if seconds > 1020:
+            raise ValueError("kiss range")
+        radio.agc = seconds
+        return seconds
+
+    radio.set_agc_reset_interval = keep
+    cfg = _base_config()
+    cfg["radio_type"] = "modem_tcp"
+    cfg["modem_tcp"] = {"host": "modem.local"}
+    cfg["kiss"] = {"agc_reset_interval_seconds": 8}
+    cli, cfg, mgr = _kiss_cli(radio, cfg=cfg)
+
+    assert cli._cmd_set("agc.reset.interval 30") == "OK"
+    assert radio.agc == 30
+    assert cfg["modem_tcp"]["agc_reset_interval_seconds"] == 30
+    assert cfg["kiss"] == {"agc_reset_interval_seconds": 8}
+    assert "agc_reset_interval" not in cfg["repeater"]
+
+    assert cli._cmd_set("agc.reset.interval 2000") == "Error: radio did not apply setting"
+    assert cfg["modem_tcp"]["agc_reset_interval_seconds"] == 30
+    mgr.save_to_file.assert_called_once()
+
+
+def test_agc_set_failure_persists_nothing():
+    radio = FakeKissRadio(responsive=False)
+    cli, cfg, mgr = _kiss_cli(radio)
+    assert cli._cmd_set("agc.reset.interval 4") == "Error: radio did not apply setting"
+    assert "kiss" not in cfg
+    assert cfg["repeater"]["agc_reset_interval"] == 8
+    mgr.save_to_file.assert_not_called()
+
+
+def test_agc_unsupported_on_non_kiss_or_old_firmware():
+    for radio in (object(), FakeKissRadio(caps=())):
+        cli, cfg, mgr = _kiss_cli(radio)
+        assert cli._cmd_get("agc.reset.interval") == "Error: unsupported"
+        assert cli._cmd_set("agc.reset.interval 4") == "Error: unsupported"
+        mgr.save_to_file.assert_not_called()
+
+    cli = MeshCLI("/tmp/cfg.yaml", _base_config(), _cfg_mgr())  # manager without a radio
+    assert cli._cmd_get("agc.reset.interval") == "Error: unsupported"
+
+
+def test_fem_get_and_set_round_trip():
+    radio = FakeKissRadio()
+    cli, cfg, mgr = _kiss_cli(radio)
+    assert cli._cmd_get("radio.fem.rxgain") == "> off"
+    assert cli._cmd_set("radio.fem.rxgain on") == "OK"
+    assert cli._cmd_get("radio.fem.rxgain") == "> on"
+    assert cli._cmd_set("radio.fem.txgain on") == "OK"
+    assert cli._cmd_set("radio.fem.txgain off") == "OK"
+    assert cfg["kiss"] == {"fem_rx_gain": True, "fem_tx_gain": False}
+    assert radio.fem == {"rx_gain": True, "tx_gain": False}
+
+
+def test_fem_partial_capability_board():
+    """An RX-only board (e.g. Heltec LNA) answers unsupported for TX only."""
+    radio = FakeKissRadio(caps=("agc", "rx"))
+    cli, cfg, mgr = _kiss_cli(radio)
+    assert cli._cmd_get("radio.fem.rxgain") == "> off"
+    assert cli._cmd_get("radio.fem.txgain") == "Error: unsupported"
+    assert cli._cmd_set("radio.fem.txgain on") == "Error: unsupported"
+    assert "fem_tx_gain" not in cfg.get("kiss", {})
+
+
+def test_fem_set_rejects_bad_value_and_failed_apply():
+    radio = FakeKissRadio()
+    cli, cfg, mgr = _kiss_cli(radio)
+    assert cli._cmd_set("radio.fem.rxgain maybe") == "Error: must be on or off"
+    radio.responsive = False
+    assert cli._cmd_set("radio.fem.rxgain on") == "Error: radio did not apply setting"
+    assert cli._cmd_get("radio.fem.rxgain") == "Error: no response from radio"
+    mgr.save_to_file.assert_not_called()
+
+
+def test_failed_save_rolls_back_in_memory_config():
+    radio = FakeKissRadio()
+    cli, cfg, mgr = _kiss_cli(radio, save_ok=False)
+
+    assert cli._cmd_set("agc.reset.interval 4") == (
+        "Error: applied to radio but failed to save config"
+    )
+    assert radio.agc == 4  # the modem did change
+    assert "kiss" not in cfg
+    assert cfg["repeater"]["agc_reset_interval"] == 8  # legacy value restored
+
+    assert cli._cmd_set("radio.fem.rxgain on") == (
+        "Error: applied to radio but failed to save config"
+    )
+    assert "kiss" not in cfg
+
+    # A later unrelated save must not carry the unsaved hardware setting.
+    mgr.save_to_file.return_value = True
+    assert cli._cmd_set("int.thresh -110") == "OK"
+    assert "kiss" not in cfg
+
+
+def test_failed_save_keeps_existing_kiss_section_intact():
+    radio = FakeKissRadio()
+    cfg = _base_config()
+    cfg["kiss"] = {"port": "/dev/ttyACM0", "fem_rx_gain": False}
+    cli, cfg, _ = _kiss_cli(radio, cfg=cfg, save_ok=False)
+    cli._cmd_set("radio.fem.rxgain on")
+    assert cfg["kiss"] == {"port": "/dev/ttyACM0", "fem_rx_gain": False}
+
+
+def test_rxgain_get_and_set():
+    radio = FakeKissRadio()
+    cli, cfg, mgr = _kiss_cli(radio)
+    assert cli._cmd_get("radio.rxgain") == "> on"
+    assert cli._cmd_set("radio.rxgain off") == "OK"
+    assert radio.boosted is False
+    assert cfg["kiss"]["rx_boosted_gain"] is False
+    assert cli._cmd_get("radio.rxgain") == "> off"
+    # Separate from the external LNA
+    assert radio.fem["rx_gain"] is False
+
+
+def test_rxgain_unsupported_and_failures():
+    cli, cfg, mgr = _kiss_cli(FakeKissRadio(caps=("agc", "rx")))
+    assert cli._cmd_get("radio.rxgain") == "Error: unsupported"
+    assert cli._cmd_set("radio.rxgain on") == "Error: unsupported"
+
+    radio = FakeKissRadio(responsive=False)
+    cli, cfg, mgr = _kiss_cli(radio)
+    assert cli._cmd_set("radio.rxgain maybe") == "Error: must be on or off"
+    assert cli._cmd_set("radio.rxgain off") == "Error: radio did not apply setting"
+    assert cli._cmd_get("radio.rxgain") == "Error: no response from radio"
+    mgr.save_to_file.assert_not_called()
+
+
+def _neighbor_cli():
+    cli = MeshCLI("/tmp/cfg.yaml", _base_config(), _cfg_mgr())
+    storage = SimpleNamespace(delete_neighbors=MagicMock(return_value=1))
+    cli.storage_handler = storage
+    return cli, storage.delete_neighbors
+
+
+@pytest.mark.parametrize(
+    "command",
+    ["neighbor.remove", "neighbor.remove ", "neighbor.remove    ", "ab|neighbor.remove "],
+)
+def test_neighbor_remove_without_a_key_hints_at_remove_all(command):
+    """handle_command strips the line, so a trailing space or spaces-only key
+    arrives as a bare "neighbor.remove". Firmware would clear every neighbour
+    for an empty key (CommonCLI.cpp:241-251); here that needs an explicit
+    `neighbor.remove all`, and nothing is deleted."""
+    cli, delete = _neighbor_cli()
+    reply = cli.handle_command(b"\x00" * 32, command, True)
+
+    assert reply.endswith("ERR: Missing pubkey. Do you mean `neighbor.remove all`?")
+    assert reply.startswith("ab|") == command.startswith("ab|")
+    delete.assert_not_called()
+
+
+def test_neighbor_remove_all_asks_storage_for_every_neighbour():
+    cli, delete = _neighbor_cli()
+    assert cli.handle_command(b"\x00" * 32, "neighbor.remove all", True) == "OK"
+    delete.assert_called_once_with(None)
+
+
+def test_neighbor_remove_all_keeps_every_other_advert_in_real_storage(tmp_path):
+    """`neighbor.remove all` clears what `neighbors` lists -- as firmware clears
+    its neighbour table -- not the whole advert history."""
+    from repeater.data_acquisition.sqlite_handler import SQLiteHandler
+
+    handler = SQLiteHandler(tmp_path)
+
+    def advert(pubkey, is_repeater, zero_hop):
+        handler.store_advert(
+            {
+                "pubkey": pubkey,
+                "node_name": pubkey[:4],
+                "is_repeater": is_repeater,
+                "route_type": 1,
+                "contact_type": "repeater" if is_repeater else "companion",
+                "zero_hop": zero_hop,
+                "rssi": -50,
+                "snr": 5.0,
+            }
+        )
+
+    advert("aa" * 32, True, True)  # zero-hop repeater: a neighbour
+    advert("bb" * 32, True, False)  # repeater heard through others
+    advert("cc" * 32, False, True)  # zero-hop companion
+
+    cli = MeshCLI("/tmp/cfg.yaml", _base_config(), _cfg_mgr())
+    cli.storage_handler = handler
+    assert cli.handle_command(b"\x00" * 32, "neighbor.remove all", True) == "OK"
+
+    remaining = set(handler.get_neighbors())
+    assert remaining == {"bb" * 32, "cc" * 32}
+
+
+@pytest.mark.parametrize("key", ["ab", "ABCD", "a1" * 32])
+def test_neighbor_remove_takes_a_whole_byte_hex_prefix_up_to_32_bytes(key):
+    cli, delete = _neighbor_cli()
+    assert cli.handle_command(b"\x00" * 32, f"neighbor.remove {key}", True) == "OK"
+    delete.assert_called_once_with(key)
+
+
+@pytest.mark.parametrize(
+    "key",
+    [
+        "abc",  # odd length: firmware fromHex needs whole bytes
+        "a1" * 32 + "ff",  # 33 bytes: firmware's fromHex refuses it too
+        "zz",  # not hex (firmware is laxer here; openhop refuses)
+        "ALL",  # only lowercase `all` means everything
+        "all ab",
+    ],
+)
+def test_neighbor_remove_rejects_a_malformed_key(key):
+    cli, delete = _neighbor_cli()
+    assert cli.handle_command(b"\x00" * 32, f"neighbor.remove {key}", True) == "ERR: bad pubkey"
+    delete.assert_not_called()
+
+
+def test_neighbor_remove_help_lists_remove_all():
+    cli, _ = _neighbor_cli()
+    assert "neighbor.remove all" in cli.handle_command(b"\x00" * 32, "help", True)
+
+
+def test_neighbor_remove_all_reports_an_unreachable_store_instead_of_ok(tmp_path):
+    """Clearing must not report OK when it could not reach the database."""
+    from repeater.data_acquisition.sqlite_handler import SQLiteHandler
+
+    handler = SQLiteHandler(tmp_path)
+    cli = MeshCLI("/tmp/cfg.yaml", _base_config(), _cfg_mgr())
+    cli.storage_handler = handler
+
+    with patch.object(handler, "_connect", side_effect=RuntimeError("database is locked")):
+        reply = cli.handle_command(b"\x00" * 32, "neighbor.remove all", True)
+
+    assert reply == "Error: database is locked"
+
+
+def _storage_with_adverts(tmp_path, adverts):
+    from repeater.data_acquisition.sqlite_handler import SQLiteHandler
+
+    handler = SQLiteHandler(tmp_path)
+    for i, (pubkey, is_repeater, zero_hop) in enumerate(adverts):
+        handler.store_advert(
+            {
+                "timestamp": 1_700_000_000 + i,
+                "pubkey": pubkey,
+                "node_name": pubkey[:4],
+                "is_repeater": is_repeater,
+                "route_type": 1,
+                "contact_type": "repeater" if is_repeater else "companion",
+                "zero_hop": zero_hop,
+                "rssi": -50,
+                "snr": 5.0,
+            }
+        )
+    return handler
+
+
+def test_neighbor_remove_by_key_leaves_other_nodes_sharing_the_prefix(tmp_path):
+    """Firmware's removeNeighbor only touches its neighbour table, so a short
+    prefix must not take a companion or a distant repeater's history with it."""
+    neighbour, companion, distant = "aa" + "11" * 31, "aa" + "22" * 31, "aa" + "33" * 31
+    handler = _storage_with_adverts(
+        tmp_path, [(neighbour, True, True), (companion, False, True), (distant, True, False)]
+    )
+    for pubkey in (neighbour, companion, distant):
+        handler.record_neighbor_scope(pubkey, "ok", scopes="#a")
+    cli = MeshCLI("/tmp/cfg.yaml", _base_config(), _cfg_mgr())
+    cli.storage_handler = handler
+
+    assert cli.handle_command(b"\x00" * 32, "neighbor.remove aa", True) == "OK"
+    assert set(handler.get_neighbors()) == {companion, distant}
+    assert set(handler.get_neighbor_scopes()) == {companion, distant}
+
+
+@pytest.mark.parametrize("pattern", ["%", "_", "a%"])
+def test_delete_neighbors_takes_the_prefix_literally(tmp_path, pattern):
+    handler = _storage_with_adverts(tmp_path, [("ab" * 32, True, True)])
+    assert handler.delete_neighbors(pattern) == 0
+    assert set(handler.get_neighbors()) == {"ab" * 32}
+
+
+def test_neighbor_remove_all_removes_none_if_any_delete_fails(tmp_path):
+    first, second = "aa" * 32, "bb" * 32
+    handler = _storage_with_adverts(tmp_path, [(first, True, True), (second, True, True)])
+    handler.record_neighbor_scope(second, "ok", scopes="#a")
+    with handler._connect() as conn:
+        conn.execute(
+            f"CREATE TRIGGER refuse BEFORE DELETE ON adverts WHEN old.pubkey = '{first}' "
+            "BEGIN SELECT RAISE(ABORT, 'database is locked'); END"
+        )
+    cli = MeshCLI("/tmp/cfg.yaml", _base_config(), _cfg_mgr())
+    cli.storage_handler = handler
+
+    assert cli.handle_command(b"\x00" * 32, "neighbor.remove all", True).startswith("Error:")
+    handler._neighbors_cache = {"timestamp": 0.0, "value": None}  # read the table itself
+    assert set(handler.get_neighbors()) == {first, second}
+    assert second in handler.get_neighbor_scopes()  # rolled back with the adverts
+
+
+def test_neighbor_remove_takes_the_cached_scopes_with_it(tmp_path):
+    neighbour, companion = "aa" * 32, "bb" * 32
+    handler = _storage_with_adverts(tmp_path, [(neighbour, True, True), (companion, False, True)])
+    handler.record_neighbor_scope(neighbour.upper(), "ok", scopes="#a")
+    handler.record_neighbor_scope(companion, "ok", scopes="#b")
+    cli = MeshCLI("/tmp/cfg.yaml", _base_config(), _cfg_mgr())
+    cli.storage_handler = handler
+
+    assert cli.handle_command(b"\x00" * 32, "neighbor.remove all", True) == "OK"
+    assert set(handler.get_neighbor_scopes()) == {companion}
+
+
+@pytest.mark.parametrize(
+    ("identity_type", "role"), [("repeater", "repeater"), ("room_server", "room_server")]
+)
+def test_ver_reports_the_installed_repeater_and_core_versions(identity_type, role):
+    """Nothing sets config["version"], so it must not be the source: it answered
+    the stale fallback "v13" on every real node."""
+    import openhop_core
+
+    import repeater
+
+    cli = MeshCLI("/tmp/cfg.yaml", _base_config(), _cfg_mgr(), identity_type=identity_type)
+    assert cli.handle_command(b"\x00" * 32, "ver", True) == (
+        f"openHop_{role} v{repeater.__version__} "
+        f"(core v{getattr(openhop_core, '__version__', 'unknown')})"
+    )
+
+
+def test_ver_survives_a_core_without_a_version(monkeypatch):
+    import openhop_core
+
+    monkeypatch.delattr(openhop_core, "__version__", raising=False)
+    cli = MeshCLI("/tmp/cfg.yaml", _base_config(), _cfg_mgr(), identity_type="repeater")
+    assert cli.handle_command(b"\x00" * 32, "ver", True).endswith("(core vunknown)")

@@ -5,12 +5,16 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from openhop_core.hardware import protocol_constants as modem_protocol
+from openhop_core.hardware.tcp_radio import TCPLoRaRadio
+from openhop_core.hardware.usb_radio import USBLoRaRadio
 from openhop_core.node.handlers.result import HandlerResult
 from openhop_core.node.handlers.text import TXT_ACK_DELAY_MS
 from openhop_core.protocol import Identity, LocalIdentity
 from openhop_core.protocol.constants import PAYLOAD_TYPE_ACK
 from openhop_core.protocol.packet_builder import PacketBuilder
 
+from repeater.config_manager import ConfigManager
 from repeater.handler_helpers.acl import (
     ACL,
     PERM_ACL_ADMIN,
@@ -18,6 +22,7 @@ from repeater.handler_helpers.acl import (
     ClientInfo,
 )
 from repeater.handler_helpers.path import PathHelper
+from repeater.handler_helpers.mesh_cli import MeshCLI
 from repeater.handler_helpers.protocol_request import ProtocolRequestHelper
 from repeater.handler_helpers.text import CORE_ACCEPTS_ACK_POLICY, TextHelper, _may_ack
 
@@ -331,7 +336,7 @@ async def test_protocol_request_process_exception_returns_false():
 
 def test_protocol_request_handle_get_status_builds_56_byte_payload():
     engine = SimpleNamespace(
-        start_time=time.time() - 120,
+        uptime_seconds=120,
         rx_count=7,
         forwarded_count=5,
         sent_flood_count=2,
@@ -359,6 +364,57 @@ def test_protocol_request_handle_get_status_builds_56_byte_payload():
 
     assert isinstance(data, (bytes, bytearray))
     assert len(data) == 56
+
+
+def _status_recv_errors(engine, radio) -> int:
+    """n_recv_errors, the last uint32 of the 56-byte RepeaterStats."""
+    helper = ProtocolRequestHelper(
+        identity_manager=MagicMock(),
+        packet_injector=AsyncMock(),
+        radio=radio,
+        engine=engine,
+    )
+    data = helper._handle_get_status(client=None, timestamp=0, req_data=b"")
+    return struct.unpack("<I", bytes(data[-4:]))[0]
+
+
+def _status_engine(**overrides) -> SimpleNamespace:
+    engine = SimpleNamespace(
+        uptime_seconds=120,
+        rx_count=7,
+        forwarded_count=5,
+        sent_flood_count=2,
+        sent_direct_count=3,
+        recv_flood_count=4,
+        recv_direct_count=1,
+        direct_dup_count=6,
+        flood_dup_count=8,
+        airtime_mgr=SimpleNamespace(total_airtime_ms=9300, total_rx_airtime_ms=4200),
+    )
+    for key, value in overrides.items():
+        setattr(engine, key, value)
+    return engine
+
+
+def _status_radio(crc_error_count=11) -> SimpleNamespace:
+    return SimpleNamespace(
+        get_noise_floor=lambda: -110,
+        get_last_rssi=lambda: -70,
+        get_last_snr=lambda: 2.5,
+        crc_error_count=crc_error_count,
+    )
+
+
+def test_status_recv_errors_counts_the_whole_node():
+    # Reading self.radio answers for the default endpoint only, so a bridge's
+    # deaf backhaul never reached a client asking for status.
+    engine = _status_engine(get_crc_error_count=lambda: 13)
+
+    assert _status_recv_errors(engine, _status_radio(crc_error_count=4)) == 13
+
+
+def test_status_recv_errors_falls_back_to_the_radio_counter():
+    assert _status_recv_errors(_status_engine(), _status_radio(crc_error_count=11)) == 11
 
 
 def test_protocol_request_access_list_admin_and_reserved_rules():
@@ -526,6 +582,102 @@ def _repeater_cli_helper():
     helper._check_admin_permission_for_identity = MagicMock(return_value=True)
     helper._send_cli_reply = AsyncMock()
     return helper
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("radio_cls", [TCPLoRaRadio, USBLoRaRadio])
+@pytest.mark.parametrize("identity_type", ["repeater", "room_server"])
+@pytest.mark.parametrize(
+    "command,reply_cmd,payload,key,value,reply",
+    [
+        (
+            "set agc.reset.interval 30",
+            modem_protocol.CMD_AGC_INTERVAL_RESP,
+            struct.pack("<H", 30),
+            "agc_reset_interval_seconds",
+            30,
+            "OK",
+        ),
+        (
+            "set radio.fem.rxgain on",
+            modem_protocol.CMD_FEM_STATE_RESP,
+            b"\x03\x01",
+            "fem_rx_gain",
+            True,
+            "OK",
+        ),
+        (
+            "set radio.fem.txgain on",
+            modem_protocol.CMD_FEM_STATE_RESP,
+            b"\x03\x02",
+            "fem_tx_gain",
+            True,
+            "OK",
+        ),
+        (
+            "set radio.rxgain off",
+            modem_protocol.CMD_RX_BOOST_RESP,
+            b"\x00",
+            "rx_boosted_gain",
+            False,
+            "OK",
+        ),
+        (
+            "get agc.reset.interval",
+            modem_protocol.CMD_AGC_INTERVAL_RESP,
+            struct.pack("<H", 30),
+            None,
+            None,
+            "> 30",
+        ),
+        (
+            "get radio.fem.rxgain",
+            modem_protocol.CMD_FEM_STATE_RESP,
+            b"\x03\x01",
+            None,
+            None,
+            "> on",
+        ),
+        ("get radio.rxgain", modem_protocol.CMD_RX_BOOST_RESP, b"\x00", None, None, "> off"),
+    ],
+)
+async def test_mesh_frontend_commands_use_worker_and_confirm_modem_reply(
+    radio_cls, identity_type, command, reply_cmd, payload, key, value, reply
+):
+    loop = asyncio.get_running_loop()
+    radio = radio_cls("unused")
+    section = "modem_tcp" if radio_cls is TCPLoRaRadio else "modem_usb"
+    if radio_cls is TCPLoRaRadio:
+        radio._sock = object()
+    else:
+        radio._serial = SimpleNamespace(is_open=True)
+    radio.set_event_loop(loop)
+
+    def write(frame):
+        if frame[1] == modem_protocol.CMD_GET_RF_CAPS:
+            loop.call_soon(
+                radio._dispatch_frame, modem_protocol.CMD_RF_CAPS_RESP, struct.pack("<I", 15)
+            )
+        else:
+            loop.call_soon(radio._dispatch_frame, reply_cmd, payload)
+
+    radio._rf_write_frame = write
+    config = {"radio_type": section, section: {}, "repeater": {}}
+    manager = ConfigManager("/tmp/not-written.yaml", config, SimpleNamespace(radio=radio))
+    manager.save_to_file = MagicMock(return_value=True)
+    cli = MeshCLI("/tmp/not-written.yaml", config, manager)
+    if identity_type == "repeater":
+        helper = _repeater_cli_helper()
+        helper.cli = cli
+    else:
+        helper, room = _room_helper()
+        room.cli = cli
+    await asyncio.wait_for(_deliver(helper, _TxtPacket(command, 1), identity_type), timeout=1)
+    assert helper._send_cli_reply.await_args.args[1] == reply
+    if key is not None:
+        assert config[section][key] == value
+        assert radio.radio_config[key] == value
+        manager.save_to_file.assert_called_once()
 
 
 @pytest.mark.asyncio
@@ -1297,6 +1449,59 @@ def test_telemetry_bme280_emits_temperature_humidity_and_pressure_on_one_channel
     assert lpp == expected
 
 
+def test_modem_discovered_environment_and_agc_do_not_change_rf_bytes(monkeypatch):
+    import json
+
+    from repeater.sensors.openhop_modem import OpenHopModemSensor
+
+    class Response:
+        status = 200
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def read(self, size):
+            return json.dumps(payload).encode()[:size]
+
+    payload = {
+        "system": {"die_temperature_c": 41},
+        "environment": {
+            "available": True,
+            "temperature_c": 19,
+            "humidity_pct": 52,
+            "pressure_hpa": 1007,
+            "new_value": 2,
+        },
+        "radio": {"agc_reset_count": 3, "last_agc_reset_ms_ago": None},
+    }
+    monkeypatch.setattr(
+        "repeater.sensors.openhop_modem.urllib.request.urlopen",
+        lambda *_args, **_kwargs: Response(),
+    )
+    reading = OpenHopModemSensor("modem", {"settings": {"host": "example.test"}}).read()
+    assert reading["data"]["modem:/environment/temperature_c"] == 19
+    assert reading["data"]["modem:/environment/new_value"] == 2
+    admin = SimpleNamespace(is_guest=lambda: False)
+    guest = SimpleNamespace(is_guest=lambda: True)
+
+    def wire(current, user, mask):
+        helper = ProtocolRequestHelper(
+            identity_manager=MagicMock(),
+            packet_injector=AsyncMock(),
+            sensor_manager=_FakeSensorManager([current]),
+        )
+        return helper._handle_get_telemetry(user, 0, mask)
+
+    baseline = dict(
+        reading, data={k: v for k, v in reading["data"].items() if not k.startswith("modem:")}
+    )
+    for user, mask in ((admin, b"\x00"), (admin, b"\x04"), (guest, b"\x00")):
+        assert wire(reading, user, mask) == wire(baseline, user, mask)
+
+
 def test_telemetry_guest_forced_to_base_only():
     """A guest is restricted to base telemetry even when requesting the full mask."""
     sm = _FakeSensorManager([_reading(temperature_c=21.5, humidity_pct=55.0)])
@@ -1359,3 +1564,44 @@ async def test_telemetry_req_end_to_end_produces_response_and_advances_watermark
     assert genuine.is_marked_do_not_retransmit()
     injector.assert_awaited()  # a RESPONSE frame was transmitted
     assert client.last_timestamp == ts  # replay watermark advanced
+
+
+def test_acl_contact_proxy_exposes_live_out_path():
+    """The text handler routes a DM's ACK on the contact's out_path; the proxy
+    must expose the client's path (live, so a later PATH update is seen)."""
+    client = _FakeClient(pubkey=bytes([0x3C]) + b"x" * 31, shared_secret=b"k" * 32)
+    helper = TextHelper(identity_manager=MagicMock(), acl_dict={})
+    (proxy,) = helper._create_acl_contacts_wrapper(_FakeACL([client])).contacts
+
+    assert proxy.out_path_len == -1
+    client.out_path = bytearray(b"\xaa\xbb")
+    client.out_path_len = 0x02  # 2 hops of 1-byte hashes (wire encoding)
+    assert proxy.out_path_len == 0x02
+    assert bytes(proxy.out_path) == b"\xaa\xbb"
+
+
+def test_direct_dm_ack_uses_the_clients_known_path_not_flood():
+    from openhop_core.node.handlers.text import TextMessageHandler
+
+    client = _FakeClient(pubkey=bytes([0x3C]) + b"x" * 31, shared_secret=b"k" * 32)
+    client.out_path = bytearray()
+    client.out_path_len = 0x40  # known path, zero hops (2-byte hashes)
+    helper = TextHelper(identity_manager=MagicMock(), acl_dict={})
+    (proxy,) = helper._create_acl_contacts_wrapper(_FakeACL([client])).contacts
+
+    core = TextMessageHandler.__new__(TextMessageHandler)
+    core.log = lambda *_: None
+    core.multi_acks = 0
+    scheduled = core._build_ack_responses(
+        packet=SimpleNamespace(),
+        matched_contact=proxy,
+        shared_secret=b"k" * 32,
+        pubkey=client.id.get_public_key(),
+        ack_hash=b"\x01\x02\x03\x04",
+        is_flood=False,
+    )
+
+    assert len(scheduled) == 1
+    ack_packet, _delay = scheduled[0]
+    assert not ack_packet.is_route_flood()
+    assert bytes(ack_packet.path) == b""
