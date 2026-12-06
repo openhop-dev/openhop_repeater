@@ -1,6 +1,14 @@
 # openHop Repeater
 
-Lightweight Python MeshCore repeater daemon built on `openhop_core`.
+[![Latest release](https://img.shields.io/github/v/release/openhop-dev/openhop_repeater)](https://github.com/openhop-dev/openhop_repeater/releases)
+[![PR checks](https://github.com/openhop-dev/openhop_repeater/actions/workflows/pr-checks.yml/badge.svg?event=pull_request)](https://github.com/openhop-dev/openhop_repeater/actions/workflows/pr-checks.yml)
+[![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-blue)](pyproject.toml)
+[![Core 1.1.4](https://img.shields.io/badge/openHop_Core-1.1.4-blue)](https://pypi.org/project/openhop-core/1.1.4/)
+[![Documentation](https://img.shields.io/badge/docs-openhop.dev-blue)](https://docs.openhop.dev/projects/openhop-repeater/)
+[![MIT license](https://img.shields.io/github/license/openhop-dev/openhop_repeater)](LICENSE)
+
+A MeshCore-compatible LoRa repeater with a web dashboard, flexible radio support
+and packet-forwarding policies, powered by [openHop Core](https://github.com/openhop-dev/openhop_core).
 
 Formerly `pyMC_Repeater` built on `pyMC_core`.
 
@@ -10,40 +18,53 @@ radio modems. It forwards LoRa packets, exposes a web dashboard, and provides
 configuration tools for radio setup, policy management, monitoring, and
 integrations.
 
+## Get started
+
+| Deployment | Start here | Typical use |
+| --- | --- | --- |
+| Native Linux | [Installation](#installation) | Raspberry Pi, Linux SBC or a host connected to a radio |
+| Docker Compose | [Container setup](#docker-compose) | An existing Docker or Portainer host |
+| Proxmox LXC | [LXC installer](#proxmox-lxc-installation) | A dedicated container with USB passthrough or a network modem |
+
+The dashboard is available at **`http://<repeater-ip>:8000`** after installation.
+The setup wizard guides you through identity, radio settings and login setup.
+Use [tagged releases](https://github.com/openhop-dev/openhop_repeater/releases)
+for a release installation; `dev` contains ongoing development.
+
 ## Contents
 
-- [Overview](https://docs.openhop.dev/projects/openhop-repeater/what-is-openhop-repeater/)
-- [Screenshots and dashboard](https://docs.openhop.dev/projects/openhop-repeater/web-dashboard/)
-- [Supported Hardware](https://docs.openhop.dev/projects/openhop-repeater/hardware-setup/)
-- [Installation](https://docs.openhop.dev/projects/openhop-repeater/installation/)
-- [Configuration](https://docs.openhop.dev/projects/openhop-repeater/config-file/)
-- [Policy Engine](https://docs.openhop.dev/projects/openhop-repeater/web-dashboard/)
-- [Upgrading](https://docs.openhop.dev/projects/openhop-repeater/installation/#upgrading-an-older-pymc-installation)
-- [Proxmox LXC Installation](https://docs.openhop.dev/projects/openhop-repeater/installation/#proxmox-lxc-with-ch341)
-- [Uninstallation](https://docs.openhop.dev/projects/openhop-repeater/uninstallation/)
-- [Docker Compose](https://docs.openhop.dev/projects/openhop-repeater/docker/)
+- [Overview](#overview)
+- [Screenshots](#screenshots)
+- [Network and MQTT usage](#network-and-mqtt-usage)
+- [Supported hardware](#supported-hardware)
+- [Installation](#installation)
+- [Configuration](#configuration)
+- [Policy engine](#policy-engine)
+- [Upgrading](#upgrading)
+- [Proxmox LXC](#proxmox-lxc-installation)
+- [Docker Compose](#docker-compose)
+- [Uninstallation](#uninstallation)
 - [Roadmap](#roadmap)
-- [Contributing](https://docs.openhop.dev/projects/openhop-repeater/development/)
+- [Contributing](#contributing)
 - [Support](#support)
 - [Disclaimer](#disclaimer)
 - [License](#license)
 
 ## Overview
 
-The repeater daemon runs as a background service and forwards LoRa packets using
-the `openhop_core` dispatcher and routing stack. The project favors a simple,
-hackable architecture:
+- **Manage from your browser:** configure radios, inspect logs, discover neighbours
+  and monitor packet traffic from the built-in dashboard.
+- **Connect your radio:** use native SPI, CH341 USB-to-SPI, openHop TCP/USB modems
+  or supported KISS serial modems.
+- **Understand the RF link:** inspect signal levels, airtime, CRC errors and
+  historical statistics.
+- **Control forwarding:** create policy rules and configure repeater behaviour.
+- **Integrate with your setup:** use MQTT, GPS, sensors, the API and optional plugins.
 
-- CherryPy provides a lightweight HTTP server for the web UI and API.
-- The web interface supports setup, monitoring, logs, configuration, and updates.
-- Packet routing, policy checks, storage, sensors, GPS, MQTT, and optional
-  pyMC_Glass integration are kept in modular components.
-- Hardware support covers direct SPI radios, CH341 USB-to-SPI adapters,
-  openHop TCP/USB modem firmware, and KISS serial modems.
-
-Real-world deployment feedback is especially welcome. Dense networks, unusual
-hardware, and production-style installations are the best way to find the rough
-edges and make the repeater better for everyone.
+Packet routing is provided by [openHop Core](https://github.com/openhop-dev/openhop_core),
+with a CherryPy server for the dashboard and API. See the
+[documentation](https://docs.openhop.dev/projects/openhop-repeater/) for deployment
+and configuration guides.
 
 ## Screenshots
 
@@ -53,71 +74,27 @@ edges and make the repeater better for everyone.
 
 Real-time packet statistics, neighbor discovery, and system status.
 
+<details>
+<summary>View the statistics dashboard</summary>
+
 ### Statistics
 
 ![Statistics](docs/stats.png)
 
 Historical statistics and performance metrics.
 
+</details>
+
 ## Network and MQTT usage
 
-The matching RepeaterUI feature adds **Network and MQTT usage** to the existing
-**System Stats** page. Select a rolling 1-hour, 6-hour, 24-hour (default), 2-day or
-1-week window and one network interface
-to see upload/download totals. MQTT lists locally accepted published payload
-bytes and messages per broker, plus the combined total. Display units scale as
-**B, KB, MB, GB** (decimal bytes, not bits).
+The **System Stats** page shows rolling network upload/download totals and MQTT
+payload totals per broker, from one hour to one week. History is collected while
+the repeater runs; no Prometheus installation is required.
 
-History is collected automatically while Repeater runs and stored as minute
-buckets in the existing `repeater.db`, retaining eight days. The current minute
-is excluded; allow up to two minutes after first startup for complete-minute
-history to appear. No Prometheus installation is required. The authenticated
-read-only API is `GET /api/network_usage?hours=24` (`hours`: integer 1–168).
-All windows are rolling durations, not calendar periods; omitting the duration
-defaults to 24 hours. The legacy `days` query (integer 1–7) remains supported but
-is deprecated; supplying both `hours` and `days` returns HTTP 400. Responses
-include integer `hours` and compatibility `days = hours / 24` (fractional for
-subday windows). Bounds remain minute-aligned and half-open, excluding the
-current minute. Existing history is reused without a reset or schema migration.
-
-- Interface usage covers the visible network namespace: a Docker/LXC install
-  measures container-visible traffic, not the entire physical host. Select the
-  uplink explicitly; adding bridge, VPN and physical interface totals can double
-  count the same traffic.
-- The API's nullable `default_interface` recommends the current default-route
-  interface only when it is a returned history source and its NIC is currently
-  up and non-loopback. Clients may use it for initial selection only, never to
-  override a manual choice. It is not chosen by traffic volume or NIC name.
-  Discovery reads Linux namespace `/proc/net/route` and `/proc/net/ipv6_route`
-  with a 256 KiB cap per file. It requires up, non-reject routes, selects the
-  minimum metric separately per family, and returns null for tied interfaces,
-  differing IPv4/IPv6 winners, source-specific defaults, active split-default
-  `/1` routes, malformed/unreadable/oversized tables, or unsupported platforms.
-  This is a best-effort main-table hint, not a complete policy-routing lookup:
-  source rules, additional routing tables and destination-specific VPN routing
-  can choose another interface. Check the uplink manually for those setups;
-  route and NIC state can also change immediately after discovery.
-- `/api/mqtt_status` also exposes Treehouse-00's compatible per-broker `sent`
-  object (`messages`, `payload_bytes`) for API clients that need current-session
-  counts. These reset when the connection object is recreated or the service
-  restarts, survive ordinary reconnects, and exclude Glass's separate client.
-  Both values are read atomically as one copied snapshot. They use the same
-  successful local-publish handoff as persistent history, not a second publish
-  or an extra addition to the rolling totals. Use `/api/network_usage` for the
-  selected rolling window, retained history and Glass totals.
-- MQTT figures count UTF-8 payload bytes accepted by the local MQTT client,
-  including status updates, separately for each broker copy. They do not confirm
-  broker receipt or include protocol/TLS/TCP overhead and retransmissions. Glass
-  MQTT telemetry is listed separately when enabled. Renaming a broker starts a
-  new usage source; retained history remains visible.
-- Partial windows are marked. Repeater downtime is not backfilled; counter
-  resets/reappearing interfaces establish a fresh baseline. Abrupt process loss
-  can lose unflushed samples, and prolonged database failure discards bounded
-  pending data rather than retaining an unlimited queue.
-
-These figures help estimate a mobile-data allowance; the carrier/router meter
-remains the billing cross-check. Existing packet history cannot reconstruct
-usage before this feature began collecting it.
+Container installs measure the container's visible network, and MQTT totals count
+payloads accepted locally rather than confirmed broker delivery. Use your router
+or carrier meter to cross-check a data allowance. See [network and MQTT usage](docs/network-usage.md)
+for accounting details, history limits and the read-only API.
 
 ## Supported Hardware
 
@@ -133,7 +110,7 @@ openHop Repeater supports these radio backends:
 > [!CAUTION]
 > **Compatibility**
 >
-> This project targets single-radio SX1262-class transceivers and supported
+> This project targets SX1262-class transceivers and supported
 > modem integrations. It does not support UART-only HATs or SX1302/SX1303
 > concentrator boards.
 
@@ -207,15 +184,15 @@ http://<repeater-ip>:8000
 
 ### Development Install
 
-```bash
-pip install -e .
-```
-
-For development tools:
+Use a virtual environment for source development:
 
 ```bash
-pip install -e ".[dev]"
+python3 -m venv .venv
+source .venv/bin/activate
+python -m pip install -e ".[dev]"
 ```
+
+See [Contributing](#contributing) for pre-commit hooks and checks.
 
 ## Configuration
 
@@ -229,6 +206,9 @@ The main configuration file is created during installation:
 
 The web-based setup flow guides you through repeater identity, hardware
 selection, radio presets, and login setup.
+
+<details>
+<summary>View the setup wizard and radio configuration screens</summary>
 
 #### Start Setup
 
@@ -263,6 +243,8 @@ TX power defaults to 14 dBm and can be changed later.
 #### Run CAD Calibration
 
 ![CAD Calibration](docs/CAD-Tool.png)
+
+</details>
 
 ### Reconfigure Radio And Hardware
 
@@ -684,12 +666,10 @@ it.
 
 ## Roadmap
 
-- [ ] **Public map integration**: submit repeater location and details to a
-  public map for discovery.
-- [ ] **Remote administration over LoRa**: manage repeater configuration from
-  the mesh.
-- [ ] **Trace request handling**: respond to trace and diagnostic requests from
-  the mesh network.
+Feature requests and development discussions live in the
+[issue tracker](https://github.com/openhop-dev/openhop_repeater/issues).
+Check existing issues before opening a request, and describe the hardware,
+network conditions and outcome you need.
 
 ## Contributing
 
@@ -715,12 +695,11 @@ Include a clear description, hardware tested, and any related issues.
 
 ### Development Setup
 
-```bash
-# Install in development mode with dev tools (ruff, pytest, mypy, etc)
-pip install -e ".[dev]"
+After the [development install](#development-install), enable the checks:
 
+```bash
 # Install pre-commit hooks
-pip install pre-commit
+python -m pip install pre-commit
 pre-commit install
 
 # Run checks manually
@@ -732,13 +711,19 @@ through `openhop_core[hardware]` on Linux. On other platforms (e.g. macOS),
 `openhop_core` is installed without the hardware extra, since `spidev` and
 similar packages only build against the Linux SPI kernel headers.
 
-Pre-commit hooks will automatically:
-- Lint and auto-fix Python issues with Ruff
-- Validate formatting with Ruff formatter
-- Fix trailing whitespace and other file issues
+Pre-commit runs the test suite and OpenAPI contract checks, checks Python syntax
+and security issues, and validates Python style with Ruff. Ruff lint fixes may
+update files; review those changes before committing.
 
 ## Support
 
+For bug reports, include the Repeater and Core versions, radio type, installation
+method and relevant logs. Remove passwords, API tokens and private keys from logs
+and configuration before sharing them.
+
+- [Documentation](https://docs.openhop.dev/projects/openhop-repeater/)
+- [Report a bug or request a feature](https://github.com/openhop-dev/openhop_repeater/issues)
+- [openHop Discord](https://discord.gg/3s8MMaSTzq)
 - [openHop Core](https://github.com/openhop-dev/openhop_core)
 - [MeshCore Discord](https://meshcore.gg)
 
