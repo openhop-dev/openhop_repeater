@@ -357,7 +357,14 @@ class MCPAdminAPI:
             )
         except Exception:
             return self._error("activity_unavailable", "MCP activity storage is unavailable.", 503)
-        return {"success": True, "data": page}
+        service = getattr(getattr(self.daemon, "mcp_service", None), "service", None)
+        application = getattr(service, "application", None)
+        recording = (
+            application.activity_health()
+            if application is not None
+            else {"available": None, "unconfirmed_requests": 0, "basis": "current-listener"}
+        )
+        return {"success": True, "data": {**page, "recording": recording}}
 
     @cherrypy.expose
     @cherrypy.tools.json_out()

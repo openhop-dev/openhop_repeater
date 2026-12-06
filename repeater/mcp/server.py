@@ -17,9 +17,10 @@ from starlette.responses import JSONResponse
 from urllib.parse import urlsplit
 
 from .http import HTTPEdge
-from .activity import ActivityStore, projection
+from .activity import ActivityStore, READ_TOOLS, projection
 from .controls import WRITE_TOOLS
 from .models import HTTP_RPC_DEADLINE
+from .traffic import REQUEST_ACTIVITY, outcome, request_metadata, response_kind
 
 from .store import StoreError
 from .tools import register_tools
@@ -42,13 +43,14 @@ class MonitoringMCPServer(MCPServer):
     async def call_tool(self, name, arguments, context=None):
         token = get_access_token()
         identifier = None
-        if name in WRITE_TOOLS and token is not None:
+        if name in WRITE_TOOLS | READ_TOOLS and token is not None:
             try:
                 identifier = await self.application.begin_activity(token.token, name, arguments)
             except (StoreError, WorkerError):
-                raise ToolError(
-                    "activity_unavailable" if "openhop:write" in token.scopes else "forbidden"
-                ) from None
+                if name in WRITE_TOOLS:
+                    raise ToolError(
+                        "activity_unavailable" if "openhop:write" in token.scopes else "forbidden"
+                    ) from None
         try:
             if name in WRITE_TOOLS and (
                 token is None or "openhop:write" not in token.scopes or identifier is None
@@ -63,6 +65,15 @@ class MonitoringMCPServer(MCPServer):
             ):
                 raise ToolError("invalid_arguments")
             result = await super().call_tool(name, arguments, context)
+            if getattr(result, "is_error", False):
+                # The SDK can return a ToolError as an HTTP-200 error result.
+                # Retain only a fixed public code, never its diagnostic content.
+                content = getattr(result, "content", ())
+                first = content[0] if content else None
+                code = getattr(first, "text", None)
+                raise ToolError(
+                    code if type(code) is str and code in WorkerError._CODES else "unavailable"
+                )
         except Exception as error:
             code = "unavailable"
             current = error
@@ -91,10 +102,12 @@ class MonitoringMCPServer(MCPServer):
                 await self.application.finish_activity(
                     identifier,
                     {
-                        "status": "rejected" if rejected else "unknown",
-                        "saved": False if rejected else None,
-                        "applied": False if rejected else None,
-                        "scheduled": False if rejected else None,
+                        "status": "rejected"
+                        if rejected
+                        else ("unknown" if name in WRITE_TOOLS else "failed"),
+                        "saved": False if rejected and name in WRITE_TOOLS else None,
+                        "applied": False if rejected and name in WRITE_TOOLS else None,
+                        "scheduled": False if rejected and name in WRITE_TOOLS else None,
                         "restart_required": False,
                         "error_code": code,
                     },
@@ -102,7 +115,19 @@ class MonitoringMCPServer(MCPServer):
             raise ToolError(code) from None
         if identifier is not None:
             payload = getattr(result, "structured_content", None)
-            recorded = await self.application.finish_activity(identifier, payload)
+            outcome = (
+                payload
+                if name in WRITE_TOOLS
+                else {
+                    "status": "completed",
+                    "saved": None,
+                    "applied": None,
+                    "scheduled": None,
+                    "restart_required": False,
+                    "error_code": None,
+                }
+            )
+            recorded = await self.application.finish_activity(identifier, outcome)
             if not recorded and isinstance(payload, dict):
                 payload = {**payload, "activity_id": identifier, "activity_recorded": False}
                 result = result.model_copy(
@@ -119,6 +144,9 @@ class MCPApplication:
         self.daemon, self.settings, self.store = daemon, settings, store
         self.auth_lane, self.runtime = auth_lane, runtime
         self._activity_mutex = threading.Lock()
+        self._recording_lock = threading.Lock()
+        self._recording_available = None
+        self._unconfirmed_requests = 0
         self.challenge = 'Bearer realm="openHop MCP", scope="openhop:read"'
         application = self
 
@@ -128,6 +156,9 @@ class MCPApplication:
                     record = await application.db(lambda: application.verify_access(token))
                 except (StoreError, WorkerError):
                     return None
+                request = REQUEST_ACTIVITY.get()
+                if record and request is not None:
+                    request.identify(record)
                 return (
                     AccessToken(
                         token=token,
@@ -192,19 +223,60 @@ class MCPApplication:
         return result
 
     async def begin_activity(self, credential, name, arguments):
+        current = REQUEST_ACTIVITY.get()
+        if current is not None and (
+            current.closed or current.finalized or current.identifier is None
+        ):
+            # An outer insert was already attempted. A missing receipt may mean
+            # it committed; only direct SDK calls without an HTTP owner may insert.
+            raise StoreError("temporarily_unavailable")
+        existing_id = current.identifier if current is not None else None
+        http_deadline = HTTP_RPC_DEADLINE.get() or float("inf")
+
         def begin(cancel, deadline):
+            deadline = min(deadline, http_deadline)
             with self.store.bounded(cancel, deadline):
                 actor = self.verify_access(credential)
             if actor is None:
                 return None
             targets, summary = projection(self.daemon, name, arguments)
-            return self.activity(
-                cancel, deadline, lambda history: history.begin(actor, name, targets, summary)
-            )
 
-        return await self.auth_lane.run(begin)
+            def persist(history):
+                if existing_id is not None:
+                    if not history.refine(existing_id, actor, name, targets, summary):
+                        raise StoreError("state_invalid")
+                    return existing_id
+                return history.begin(actor, name, targets, summary)
+
+            return self.activity(cancel, min(deadline, http_deadline), persist)
+
+        identifier = await self.auth_lane.run(begin)
+        if current is not None and (current.closed or current.finalized):
+            raise StoreError("temporarily_unavailable")
+        if current is not None and identifier is not None:
+            current.identifier = identifier
+            current.operation = name
+            current.targets, current.summary = projection(self.daemon, name, arguments)
+        return identifier
 
     async def finish_activity(self, identifier, result):
+        request = REQUEST_ACTIVITY.get()
+        owned = request is not None and request.identifier == identifier
+        if request is not None and (request.closed or request.finalized):
+            return False
+        if request is not None and owned:
+            request.finalized = True
+            request.result = (
+                {key: result.get(key) for key in outcome()}
+                if isinstance(result, dict)
+                else outcome()
+            )
+        recorded = await self._finish_activity(identifier, result)
+        if request is not None and owned:
+            request.recorded = recorded
+        return recorded
+
+    async def _finish_activity(self, identifier, result):
         try:
             remaining = self.auth_lane.timeout
             http_deadline = HTTP_RPC_DEADLINE.get()
@@ -215,7 +287,9 @@ class MCPApplication:
             return await asyncio.wait_for(
                 self.auth_lane.run(
                     lambda cancel, deadline: self.activity(
-                        cancel, deadline, lambda history: history.finish(identifier, result)
+                        cancel,
+                        min(deadline, http_deadline or float("inf")),
+                        lambda history: history.finish(identifier, result),
                     )
                 ),
                 remaining,
@@ -243,6 +317,83 @@ class MCPApplication:
         finally:
             self._activity_mutex.release()
 
+    async def _traffic_work(self, operation):
+        """Keep finite audit/classification work inside the HTTP owner's budget."""
+        end = HTTP_RPC_DEADLINE.get() or (time.monotonic() + self.auth_lane.timeout)
+        remaining = min(self.auth_lane.timeout, end - time.monotonic() - 0.1)
+        if remaining <= 0:
+            return None
+        try:
+            return await asyncio.wait_for(
+                self.auth_lane.run(
+                    lambda cancel, deadline: operation(cancel, min(deadline, end - 0.1))
+                ),
+                remaining,
+            )
+        except (StoreError, WorkerError, asyncio.TimeoutError):
+            return None
+
+    async def start_request_activity(self, request):
+        actor, operation = dict(request.actor), request.operation
+        request.identifier = await self._traffic_work(
+            lambda cancel, deadline: self.activity(
+                cancel,
+                deadline,
+                lambda history: history.begin(actor, operation, [], []),
+            )
+        )
+
+    async def classify_request_activity(self, body, *, response=False):
+        request = REQUEST_ACTIVITY.get()
+        if request is None or request.closed or request.finalized:
+            return
+        classify = response_kind if response else request_metadata
+        metadata = await self._traffic_work(lambda cancel, deadline: classify(body))
+        if metadata is not None and not request.closed:
+            if response:
+                request.envelope = metadata
+            else:
+                request.operation, request.notification = metadata
+
+    async def complete_request_activity(self, request, status):
+        if request.finalized:
+            return request.recorded
+        request.finalized = True
+        if request.identifier is None:
+            return False
+        identifier = request.identifier
+        actor, operation = dict(request.actor), request.operation
+        targets, summary = list(request.targets), list(request.summary)
+        result = request.http_outcome(status)
+
+        def finish(cancel, deadline):
+            def persist(history):
+                return history.refine(
+                    identifier, actor, operation, targets, summary
+                ) and history.finish(identifier, result)
+
+            return self.activity(cancel, deadline, persist)
+
+        request.recorded = bool(await self._traffic_work(finish))
+        return request.recorded
+
+    def report_request_activity(self, request):
+        if request.reported:
+            return
+        request.reported = True
+        with self._recording_lock:
+            self._recording_available = request.recorded
+            if not request.recorded:
+                self._unconfirmed_requests = min(2147483647, self._unconfirmed_requests + 1)
+
+    def activity_health(self):
+        with self._recording_lock:
+            return {
+                "available": self._recording_available,
+                "unconfirmed_requests": self._unconfirmed_requests,
+                "basis": "current-listener",
+            }
+
     def unauthorized(self):
         return JSONResponse(
             {"error": "invalid_token"},
@@ -258,6 +409,9 @@ class MCPApplication:
             return None
         try:
             record = await self.db(lambda: self.verify_access(token))
+            request = REQUEST_ACTIVITY.get()
+            if record and request is not None:
+                request.identify(record)
             return record if record and "openhop:read" in record["scopes"] else None
         except (StoreError, WorkerError):
             return None

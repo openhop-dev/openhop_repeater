@@ -7,6 +7,9 @@ is a cross-boundary characterization, not a second implementation of the API.
 import json
 import os
 from pathlib import Path
+from types import SimpleNamespace
+
+from tests.test_mcp_activity import RESOURCE, raw_http, mutation_request
 
 import pytest
 import yaml
@@ -23,6 +26,9 @@ async def test_actual_owner_activity_page_is_the_ui_producer(controls, admin_htt
     # once, before its operations, and point the owner read at that same store.
     controls.path.write_text(yaml.safe_dump(controls.config))
     admin_http.config["storage"] = {"storage_dir": str(controls.store.directory.parent)}
+    admin_http.daemon.mcp_service.service = SimpleNamespace(
+        application=controls.app, store=controls.store
+    )
     monkeypatch.setattr(services, "restart_service", lambda: (True, "Service restart initiated"))
     async with controls.client("read_write") as session:
         assert (
@@ -54,16 +60,31 @@ async def test_actual_owner_activity_page_is_the_ui_producer(controls, admin_htt
     async with controls.client("read_only") as session:
         denial = await session.call_tool("set_repeater_mode", {"mode": "forward"})
         assert denial.is_error and denial.content[0].text == "forbidden"
+        public_result(await session.call_tool("get_repeater_settings"))
+    async with raw_http(controls, "read_only") as http:
+        http.headers["Authorization"] = "Bearer synthetic-invalid-token"
+        denied = await http.post(
+            RESOURCE,
+            json=mutation_request("get_repeater_settings", {}),
+            headers={"mcp-name": "get_repeater_settings"},
+        )
+        assert denied.status_code == 401
     assert controls.path.read_bytes() == before
     assert not controls.retunes
     status, headers, response = admin_http.request("activity", query="?limit=20")
     assert status == 200 and response["success"] is True
     assert headers["Cache-Control"] == "no-store"
     page = response["data"]
-    assert set(page) == {"entries", "has_more", "next_before_id"}
+    assert set(page) == {"entries", "has_more", "next_before_id", "recording"}
+    assert page["recording"] == {
+        "available": True,
+        "unconfirmed_requests": 0,
+        "basis": "current-listener",
+    }
     assert page["has_more"] is False and page["next_before_id"] is None
     entries = page["entries"]
-    assert [entry["status"] for entry in entries] == [
+    control_entries = [entry for entry in entries if entry["kind"] == "control"]
+    assert [entry["status"] for entry in control_entries] == [
         "rejected",
         "scheduled",
         "unknown",
@@ -72,7 +93,10 @@ async def test_actual_owner_activity_page_is_the_ui_producer(controls, admin_htt
     ]
     assert all(type(entry["created_at"]) is float for entry in entries)
     assert all(type(entry["updated_at"]) is float for entry in entries)
-    assert entries[0]["actor_id"] == controls.tokens["read_only"]["token_info"]["id"]
+    assert control_entries[0]["actor_id"] == controls.tokens["read_only"]["token_info"]["id"]
+    assert entries[0]["actor_verified"] is False
+    assert any(entry["kind"] == "read" and entry["status"] == "completed" for entry in entries)
+    assert any(entry["kind"] == "protocol" and entry["status"] == "completed" for entry in entries)
     assert entries[-1]["actor_id"] == controls.tokens["read_write"]["token_info"]["id"]
     assert all(entries[index]["id"] > entries[index + 1]["id"] for index in range(len(entries) - 1))
     wire = json.dumps(response)

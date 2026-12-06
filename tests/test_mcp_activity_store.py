@@ -20,6 +20,34 @@ RESULT = {
 }
 
 
+def test_unverified_identity_requires_the_exact_fixed_sentinel_pair(tmp_path):
+    from repeater.mcp.activity import UNVERIFIED_ACTOR
+
+    with pytest.raises(StoreError, match="invalid_request"):
+        store = ActivityStore(tmp_path / "activity")
+        try:
+            store.begin({**UNVERIFIED_ACTOR, "grant_name": "Spoofed token"}, "http.post", [], [])
+        finally:
+            store.close()
+
+
+def test_refinement_of_an_actually_pruned_request_is_not_durable_evidence(tmp_path):
+    now = [1700000000.125]
+    store = ActivityStore(tmp_path / "activity", clock=lambda: now[0])
+    try:
+        identifier = attempt(store)
+        now[0] += store.MAX_AGE_SECONDS + 1
+        fresh = attempt(store)
+        assert (
+            store.refine(identifier, ACTOR, "set_repeater_mode", ["repeater"], ["mode:monitor"])
+            is False
+        )
+        assert store.finish(identifier, RESULT) is False
+        assert [entry["id"] for entry in store.page()["entries"]] == [fresh]
+    finally:
+        store.close()
+
+
 def attempt(store):
     return store.begin(ACTOR, "set_repeater_mode", ["repeater"], ["mode:monitor"])
 
@@ -159,7 +187,7 @@ def test_rejects_nonallowlisted_or_unbounded_record_before_persistence(tmp_path,
 @pytest.mark.parametrize(
     "field,value",
     [
-        ("status", "completed"),
+        ("status", "not-a-known-status"),
         ("saved", 1),
         ("applied", "true"),
         ("scheduled", []),

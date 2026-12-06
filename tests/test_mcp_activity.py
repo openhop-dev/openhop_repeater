@@ -44,13 +44,16 @@ def mutation_request(name="set_repeater_mode", arguments=None):
     }
 
 
-def read_history(controls):
+def read_history(controls, *, controls_only=True):
     directory = controls.store.directory / "activity"
     if not directory.exists():
         return []
     history = ActivityStore.open_existing(directory)
     try:
-        return history.page()["entries"]
+        entries = history.page()["entries"]
+        return (
+            [entry for entry in entries if entry["kind"] == "control"] if controls_only else entries
+        )
     finally:
         history.close()
 
@@ -93,7 +96,7 @@ async def test_sdk_mode_mutation_has_durable_verified_actor_history(controls):
     finally:
         history.close()
     assert page["has_more"] is False and page["next_before_id"] is None
-    (entry,) = page["entries"]
+    (entry,) = [entry for entry in page["entries"] if entry["kind"] == "control"]
     assert entry["actor_id"] == controls.tokens["read_write"]["token_info"]["id"]
     assert entry["actor_name"] == "read_write"
     assert entry["tool"] == "set_repeater_mode"
@@ -238,6 +241,8 @@ async def test_slow_final_activity_write_cannot_hide_known_result_behind_http_de
     original = ActivityStore.finish
 
     def blocked_finish(self, identifier, result):
+        if result.get("status") == "completed":
+            return original(self, identifier, result)
         entered.set()
         assert release.wait(4)
         return original(self, identifier, result)
@@ -300,7 +305,8 @@ async def test_cancelled_asgi_request_during_durable_initial_attempt_never_hands
 
         await asyncio.wait_for(drained(), 3)
     assert controls.path.read_bytes() == before and not controls.reloads
-    (entry,) = read_history(controls)
+    (entry,) = read_history(controls, controls_only=False)
+    assert entry["tool"] == "http.post" and entry["actor_verified"] is False
     assert entry["status"] == "unknown" and entry["saved"] is None
 
 
@@ -351,7 +357,9 @@ async def test_cancelled_or_revoked_queued_mutation_never_runs_after_audit(contr
 
 
 @pytest.mark.asyncio
-async def test_read_calls_unknown_tools_and_unauthenticated_noise_create_no_history(controls):
+async def test_reads_unknown_tools_and_unauthenticated_noise_have_private_individual_history(
+    controls,
+):
     async with controls.client() as session:
         public_result(await session.call_tool("get_repeater_settings"))
         assert (await session.call_tool("arbitrary_unknown_tool", {})).is_error
@@ -359,7 +367,21 @@ async def test_read_calls_unknown_tools_and_unauthenticated_noise_create_no_hist
         http.headers["Authorization"] = "Bearer SYNTHETIC_INVALID_SECRET"
         response = await http.post(RESOURCE, json=mutation_request())
         assert response.status_code == 401
-    assert not (controls.store.directory / "activity").exists()
+    entries = read_history(controls, controls_only=False)
+    assert (
+        len(entries) == 5
+    )  # discovery, read, client validation list, unknown tool, invalid credential
+    assert {entry["tool"] for entry in entries} == {
+        "mcp.discover",
+        "get_repeater_settings",
+        "mcp.tools_list",
+        "mcp.unknown_tool",
+        "set_repeater_mode",
+    }
+    assert entries[0]["actor_verified"] is False and entries[0]["status"] == "rejected"
+    assert all(entry["actor_verified"] for entry in entries[1:])
+    assert "arbitrary_unknown_tool" not in str(entries)
+    assert "SYNTHETIC_INVALID_SECRET" not in str(entries)
 
 
 @pytest.mark.asyncio

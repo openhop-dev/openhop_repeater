@@ -8,6 +8,7 @@ from starlette.responses import JSONResponse, Response
 
 from .config import lan_peer
 from .models import HTTP_RPC_DEADLINE
+from .traffic import REQUEST_ACTIVITY, RequestActivity, outcome
 
 
 class HTTPEdge:
@@ -57,6 +58,45 @@ class HTTPEdge:
         return ("POST",) if path == self.settings.path else ()
 
     async def __call__(self, scope, receive, send):
+        if scope["type"] != "http" or not hasattr(self.application, "start_request_activity"):
+            return await self._handle(scope, receive, send)
+        request = RequestActivity.for_method(scope.get("method"))
+        current = REQUEST_ACTIVITY.set(request)
+        end = time.monotonic() + self.settings.limits.request_timeout_seconds
+        deadline = HTTP_RPC_DEADLINE.set(end)
+        started = False
+
+        async def observed_send(message):
+            nonlocal started
+            if message["type"] == "http.response.start" and not started:
+                recorded = await self.application.complete_request_activity(
+                    request, message["status"]
+                )
+                self.application.report_request_activity(request)
+                message = dict(
+                    message,
+                    headers=[
+                        *message.get("headers", []),
+                        (b"x-openhop-mcp-activity-recorded", b"true" if recorded else b"false"),
+                    ],
+                )
+                started = True
+            await send(message)
+
+        try:
+            await self.application.start_request_activity(request)
+            await self._handle(scope, receive, observed_send)
+        finally:
+            request.closed = True
+            try:
+                if not request.finalized:
+                    await self.application.complete_request_activity(request, None)
+                self.application.report_request_activity(request)
+            finally:
+                HTTP_RPC_DEADLINE.reset(deadline)
+                REQUEST_ACTIVITY.reset(current)
+
+    async def _handle(self, scope, receive, send):
         if scope["type"] != "http":
             return await self.inner(scope, receive, send)
         original_send = send
@@ -94,6 +134,9 @@ class HTTPEdge:
         if peer is None:
             # Deliberately before reading even the first credential/body byte.
             error = "lan_peer_required"
+            request = REQUEST_ACTIVITY.get()
+            if request is not None:
+                request.result = outcome("rejected", error)
             return await JSONResponse({"error": error}, status_code=403)(scope, receive, send)
         scope["mcp.peer"] = peer
         if scope["path"] != self.settings.path:
@@ -101,6 +144,9 @@ class HTTPEdge:
         origin = headers.get("origin")
         allowed = {self.settings.origin, *self.settings.allowed_origins}
         if origin is not None and origin not in allowed:
+            request = REQUEST_ACTIVITY.get()
+            if request is not None:
+                request.result = outcome("rejected", "invalid_origin")
             return await JSONResponse({"error": "invalid_origin"}, status_code=403)(
                 scope, receive, send
             )
@@ -145,9 +191,12 @@ class HTTPEdge:
             )
         self.rpc_active += 1
         timeout = limits.request_timeout_seconds
-        deadline_token = HTTP_RPC_DEADLINE.set(time.monotonic() + timeout)
+        end = min(HTTP_RPC_DEADLINE.get() or float("inf"), time.monotonic() + timeout)
+        deadline_token = HTTP_RPC_DEADLINE.set(end)
         try:
-            await asyncio.wait_for(self._request(scope, receive, send, headers), timeout)
+            await asyncio.wait_for(
+                self._request(scope, receive, send, headers), max(0, end - time.monotonic())
+            )
         except asyncio.TimeoutError:
             await JSONResponse({"error": "request_timeout"}, status_code=503)(scope, receive, send)
         except asyncio.CancelledError:
@@ -200,6 +249,8 @@ class HTTPEdge:
             body.extend(chunk)
             if not message.get("more_body", False):
                 break
+        if hasattr(self.application, "classify_request_activity"):
+            await self.application.classify_request_activity(bytes(body))
         consumed = False
 
         async def owned_receive():
@@ -229,6 +280,8 @@ class HTTPEdge:
             )
         if start is None:
             return
+        if hasattr(self.application, "classify_request_activity"):
+            await self.application.classify_request_activity(bytes(output), response=True)
         secure = [
             (b"cache-control", b"no-store"),
             (b"pragma", b"no-cache"),

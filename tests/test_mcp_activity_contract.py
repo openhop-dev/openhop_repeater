@@ -2,6 +2,8 @@
 
 from pathlib import Path
 
+from repeater.mcp.activity import OPERATION_KINDS
+
 import yaml
 
 
@@ -18,7 +20,7 @@ def test_owner_activity_page_contract_is_documented():
     schemas = document["components"]["schemas"]
     response = schemas["MCPActivityResponse"]
     data = response["properties"]["data"]
-    assert set(data["required"]) == {"entries", "has_more", "next_before_id"}
+    assert set(data["required"]) == {"entries", "has_more", "next_before_id", "recording"}
     assert data["properties"]["entries"]["items"]["$ref"].endswith("/MCPActivityEntry")
     entry = schemas["MCPActivityEntry"]
     assert set(entry["properties"]) == {
@@ -27,6 +29,8 @@ def test_owner_activity_page_contract_is_documented():
         "updated_at",
         "actor_id",
         "actor_name",
+        "actor_verified",
+        "kind",
         "tool",
         "targets",
         "summary",
@@ -38,11 +42,18 @@ def test_owner_activity_page_contract_is_documented():
         "error_code",
     }
     assert entry["additionalProperties"] is False
+    assert set(entry["properties"]["tool"]["enum"]) == set(OPERATION_KINDS)
+    assert entry["properties"]["kind"]["enum"] == ["read", "control", "protocol", "transport"]
+    assert entry["properties"]["actor_verified"] == {"type": "boolean"}
+    recording = data["properties"]["recording"]
+    assert set(recording["required"]) == {"available", "unconfirmed_requests", "basis"}
+    assert recording["properties"]["available"] == {"type": "boolean", "nullable": True}
     assert entry["properties"]["created_at"]["type"] == "number"
     assert entry["properties"]["updated_at"]["type"] == "number"
     for field in ("saved", "applied", "scheduled"):
         assert entry["properties"][field] == {"type": "boolean", "nullable": True}
     assert entry["properties"]["status"]["enum"] == [
+        "completed",
         "applied",
         "saved",
         "accepted",

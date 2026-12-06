@@ -173,7 +173,8 @@ The existing Web API exposes owner-header-JWT-only management:
   confirmed `data.saved` and effective `runtime.restart_required`. Rejects
   enablement, authentication-mode and unrelated settings fields.
 - `GET /api/mcp/tokens`: metadata only, never raw credentials or hashes.
-- `GET /api/mcp/activity`: bounded newest-first agent control history with
+- `GET /api/mcp/activity`: bounded newest-first MCP request history (reads,
+  controls, protocol and rejected traffic) with
   optional `limit` and exclusive `before_id` pagination; existing history can be
   read while the listener is disabled. See [Agent activity history](mcp-activity.md).
 - `POST /api/mcp/create_token`: explicit `name`, `access` and optional

@@ -1,80 +1,101 @@
-# Agent activity history
+# MCP activity history
 
-The MCP page includes an owner-facing history of **agent control requests**.
-It is not a packet log, a record of every monitoring read, or proof that a radio
-packet reached another device. It belongs to the same optional, manually enabled
-MCP feature described in [MCP setup](mcp.md).
+The MCP page's **Agent activity** panel covers incoming MCP HTTP requests,
+including ordinary reads. It is part of the same optional, manually enabled
+feature described in [MCP setup](mcp.md). It is request metadata, not a capture
+of network packets, returned monitoring data, or radio delivery.
 
-## What the owner can see
+## What appears
 
-Each retained entry identifies the verified agent grant and its name at the time
-of the request, the native control tool, affected radio/service IDs, a bounded
-summary of the requested action or edited field names, and the observed result.
-Agent names and IDs are labels, not bearer credentials. Revoking or expiring an
-agent token does not erase the activity that was already recorded.
+When recording is available, each request reaching the native HTTP edge has
+its own retained entry; reads are not sampled or combined:
 
-History deliberately excludes raw tool arguments, configuration documents,
-connection addresses/passwords/tokens, owner information, coordinates and raw
-exception/log text. Control arguments remain subject to the existing strict
-schemas and Read-only / Read/write enforcement. Seeing a hardware feature in
-capability discovery does not grant permission to operate it.
+- **Read:** monitoring tools and radio-change previews.
+- **Control:** settings, radio/fabric changes, adverts and restart requests.
+- **Protocol:** discovery, initialization, tool listings, notifications and other
+  recognized protocol methods, including unsupported or rejected requests.
+- **Transport:** HTTP requests rejected before protocol classification, browser
+  preflights and unsupported HTTP methods.
 
-Successful monitoring reads and topology previews are not recorded. Known
-mutators attempted directly by a valid Read-only agent can appear as rejected
-requests; the history does not mean they were allowed to change anything.
-Unauthenticated requests and arbitrary unknown tool names are not an unbounded
-activity feed.
+An SDK's internal tool lookup does not create another request entry. A client's
+actual discovery/listing requests do. Unknown method/tool names use fixed labels,
+not the client's arbitrary text. A body beyond the small classification budget
+can retain a neutral HTTP label instead of a guessed operation.
 
-## Read the result, not just the action
+Verified entries identify the dedicated agent grant and its name at verification.
+A request without verified authority is explicitly an **Unverified client**;
+client-supplied names, IDs or initialization metadata are never identity evidence.
+Early peer/policy rejections do not read credentials or bodies just to improve
+the label. Verification of a grant does not mean a request was authorized.
+Revoking or expiring a token does not erase already retained history.
 
-- **Applied:** the domain owner reported a live application. This is not
-  independent hardware-register or RF verification.
-- **Saved:** desired settings were persisted. If `restart_required` is true,
-  the running radio/fabric has not been changed by that save.
-- **Accepted:** a local operation accepted the request; an advert is not proof
-  of remote delivery.
-- **Scheduled:** a service restart request was scheduled, not confirmed complete.
-- **Rejected:** the request failed authorization or validation before the
-  requested mutation was allowed.
-- **Failed:** the domain owner explicitly reported failure. Inspect its safe
-  error code and independently read relevant current state.
-- **Unknown:** the request's final outcome was not established. A timeout,
-  cancellation, interrupted process or failed final history confirmation must
-  never be treated as permission to retry automatically.
+History excludes raw arguments/results, request IDs, headers, URLs/paths,
+connection addresses, passwords/tokens, owner information, coordinates, private
+query filters and exception/log text. Controls retain only bounded safe action,
+field and target labels. Existing schemas and Read-only / Read/write enforcement
+are unchanged; a preview or advertised capability never grants write permission.
 
-A durable initial request is recorded before an authorized mutation is handed
-through. If initial recording is unavailable, that mutation is refused without
-silently disabling monitoring. If final history confirmation fails after a
-known domain result, the result must retain what is known about persistence or
-application. Its optional `activity_id` and `activity_recorded` receipt fields
-separate history confirmation from the requested operation. Read fresh state
-before deciding what to do next.
+## Results
 
-## Storage and limits
+- **Completed:** the read/protocol request returned a successful result, not that
+  a configuration was saved or applied. Returned telemetry can still report its
+  own unavailable or unknown measurements.
+- **Applied:** the domain owner reported live application. This is not independent
+  hardware-register or RF verification.
+- **Saved:** desired settings were persisted. A restart-required save does not
+  establish that the running radio/fabric changed.
+- **Accepted:** transport acknowledgment for a notification, or local acceptance
+  of a control. Acknowledgment is not proof a notification handler ran; an advert's
+  local acceptance is not proof of remote delivery.
+- **Scheduled:** a restart was scheduled, not confirmed complete.
+- **Rejected:** authorization, policy or validation refused the request.
+- **Failed:** an observed request or domain operation failed. A successful HTTP
+  status alone does not turn a tool-error result into Completed.
+- **Unknown:** no confirmed final outcome. A timeout, cancellation or interrupted
+  write is not permission to retry a control automatically.
 
-History is held in a separate private `activity` subdirectory of Repeater's MCP
-state directory. It does not change the agent-token database schema, rotate
-credentials, replace identities, or write secrets into `config.yaml`.
+Saved/Applied/Scheduled flags describe controls only. Null means unknown, not
+false. A known saved/applied domain result is preserved even when response
+forwarding or final history confirmation fails.
 
-Retention is capped at **1,000 entries and 30 days**, with pages of at most
-50 entries. Expired entries are excluded from reads and pruned on subsequent
-writes. This is an operator convenience, not an
-immutable or complete forensic audit: old entries can be pruned, an interrupted
-request can remain unknown, and a privileged filesystem owner can replace local
-state. Keep separately managed backups when historical evidence is required.
+A verified, durable request refinement must commit **before** control handoff.
+A missing/pruned row or recording failure refuses the control. Monitoring and
+protocol operations remain usable when history alone is unavailable; they do
+not silently become confirmed recordings.
 
-The owner Web session can read existing history even while the MCP listener is
-disabled. Reading absent history does not initialize a listener, token authority
-or activity database. The ordinary YAML gate still controls whether the MCP
-page is shown; this does not add a WebUI enable switch.
+## Recording failures and bounds
 
-## Owner API
+Responses include `X-OpenHop-MCP-Activity-Recorded: true|false` to distinguish
+confirmed history from missing/unconfirmed recording. Controls can also return
+`activity_id` and `activity_recorded` receipt fields without replacing their known
+domain result. These confirmations are not proof the client received a response.
 
-`GET /api/mcp/activity?limit=20` returns the newest retained entries first.
-`limit` is 1–50. When `has_more` is true, pass `next_before_id` as the exclusive
-`before_id` on the next request to read older entries. Do not treat it as an
-offset or reconstruct missing entries. Retention and new requests can change
-which history remains available between page reads.
+The owner page includes `recording` metadata: last observed confirmation
+(`available`, or null before an observation), a saturating `unconfirmed_requests`
+count, and `basis: current-listener`. Missing admission, storage failure or an
+unconfirmed final update increments the count. The UI warns rather than treating
+an empty page with observed failures as proof of no traffic. A later successful
+recording does not erase the warning count. This metadata is in memory and resets
+with the listener; it does not reconstruct gaps from earlier listener lifetimes.
+
+History uses separate private state under the MCP `activity` directory. It does
+not change the token database schema, rotate credentials, replace identities or
+write secrets to YAML. Retention remains **1,000 entries and 30 days**, newest
+first. Reads exclude expired entries; later writes prune them. Frequent reads can
+therefore age older controls out of the retained window.
+
+Finite workers, finite disk and deadlines cannot promise lossless recording under
+unlimited traffic, storage failure or process interruption. Requests rejected by
+the network/HTTP parser before reaching the application are outside this view.
+An interrupted attempt can remain Unknown; a privileged filesystem owner can
+replace local state. This is bounded operator history, not an immutable forensic
+audit. Keep separately managed backups when long-term evidence is required.
+
+## Owner API and panel
+
+`GET /api/mcp/activity?limit=20` returns existing retained entries. `limit` is
+1–50. Pass `next_before_id` as the exclusive `before_id` when `has_more` is true;
+it is not an offset. Retention can change between pages.
 
 ```json
 {
@@ -82,16 +103,26 @@ which history remains available between page reads.
   "data": {
     "entries": [],
     "has_more": false,
-    "next_before_id": null
+    "next_before_id": null,
+    "recording": {
+      "available": null,
+      "unconfirmed_requests": 0,
+      "basis": "current-listener"
+    }
   }
 }
 ```
 
-Entry timestamps are fractional Unix **seconds**, not milliseconds. `saved`,
-`applied` and `scheduled` can be `null`; unknown does not mean false.
-The complete field definitions are in the generated OpenAPI contract.
+Entries add `kind` and `actor_verified` to fixed operation labels, safe grant
+metadata, timestamps and nullable outcomes. Timestamps are fractional Unix
+**seconds**, not milliseconds. The exact contract is in OpenAPI.
 
-Only the existing **header-authenticated owner Web session** may use this
-endpoint. Agent credentials, ordinary API keys, URL/query credentials and
-non-GET requests are rejected. Responses are `no-store`; an unavailable or
-invalid history store returns an error rather than a false empty success.
+Only a header-authenticated owner Web session may read this GET/no-store endpoint.
+Agent tokens, ordinary API keys, URL/query credentials and non-GET requests do not
+gain owner authority. Existing history remains readable while the listener is
+disabled, without initializing/repairing/pruning a database or loading the SDK.
+Invalid/unavailable stored history returns an error, never a false empty success.
+
+The manually enabled MCP page retains lazy loading, 20-row replacement pagination
+and explicit Refresh. A failed refresh labels any retained rows as the last
+verified page. There is no WebUI enable switch or background activity polling.

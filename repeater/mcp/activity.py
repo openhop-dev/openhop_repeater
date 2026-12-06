@@ -1,4 +1,4 @@
-"""Private, credential-independent MCP mutation activity (never raw arguments)."""
+"""Private, credential-independent MCP activity (never raw arguments/results)."""
 
 from __future__ import annotations
 
@@ -15,6 +15,65 @@ from .workers import WorkerError
 
 RADIO_FIELDS = controls.RADIO_FIELDS | {"preamble_length", "sync_word"}
 FABRIC_FIELDS = {"tx_mode", "repeat_on_ingress", "origin_tx"}
+READ_TOOLS = frozenset(
+    {
+        "get_repeater_status",
+        "get_repeater_settings",
+        "get_radio_configuration",
+        "preview_radio_changes",
+        "get_radio_diagnostics",
+        "get_radio_capabilities",
+        "get_sensor_readings",
+        "get_neighbor_links",
+        "query_packets",
+        "get_traffic_summary",
+    }
+)
+PROTOCOL_OPERATIONS = {
+    "server/discover": "mcp.discover",
+    "initialize": "mcp.initialize",
+    "ping": "mcp.ping",
+    "tools/list": "mcp.tools_list",
+    "resources/list": "mcp.resources_list",
+    "resources/templates/list": "mcp.resource_templates_list",
+    "resources/read": "mcp.resources_read",
+    "resources/subscribe": "mcp.resources_subscribe",
+    "resources/unsubscribe": "mcp.resources_unsubscribe",
+    "prompts/list": "mcp.prompts_list",
+    "prompts/get": "mcp.prompts_get",
+    "completion/complete": "mcp.complete",
+    "logging/setLevel": "mcp.logging_level",
+    "notifications/initialized": "mcp.initialized",
+    "notifications/cancelled": "mcp.cancelled",
+    "notifications/progress": "mcp.progress",
+    "notifications/roots/list_changed": "mcp.roots_changed",
+}
+HTTP_OPERATIONS = frozenset(
+    "http." + name
+    for name in (
+        "get",
+        "post",
+        "head",
+        "options",
+        "delete",
+        "put",
+        "patch",
+        "trace",
+        "connect",
+        "other",
+    )
+)
+OPERATION_KINDS = {
+    **dict.fromkeys(READ_TOOLS, "read"),
+    **dict.fromkeys(controls.WRITE_TOOLS, "control"),
+    **dict.fromkeys(PROTOCOL_OPERATIONS.values(), "protocol"),
+    **dict.fromkeys(
+        {"mcp.unknown_tool", "mcp.unknown_method", "mcp.invalid_request", "mcp.response"},
+        "protocol",
+    ),
+    **dict.fromkeys(HTTP_OPERATIONS, "transport"),
+}
+UNVERIFIED_ACTOR = {"grant_id": "unverified-client", "grant_name": "Unverified client"}
 PATCH_FIELDS = {
     "update_repeater_settings": controls.REPEATER_FIELDS - {"mode"},
     "update_radio_settings": RADIO_FIELDS,
@@ -27,7 +86,9 @@ SUMMARY_VALUES = frozenset(
     | {"field:" + field for fields in PATCH_FIELDS.values() for field in fields}
     | {"field:" + field for field in FABRIC_FIELDS}
 )
-STATUSES = frozenset({"applied", "saved", "accepted", "scheduled", "rejected", "failed", "unknown"})
+STATUSES = frozenset(
+    {"completed", "applied", "saved", "accepted", "scheduled", "rejected", "failed", "unknown"}
+)
 ERROR_CODES = WorkerError._CODES | {
     "save_failed",
     "save_unconfirmed",
@@ -35,6 +96,18 @@ ERROR_CODES = WorkerError._CODES | {
     "schedule_failed",
     "no_tx",
     "outcome_unknown",
+    "invalid_request",
+    "invalid_token",
+    "invalid_host",
+    "invalid_origin",
+    "lan_peer_required",
+    "not_found",
+    "method_not_allowed",
+    "request_too_large",
+    "request_timeout",
+    "request_interrupted",
+    "rpc_error",
+    "temporarily_unavailable",
 }
 MAX_ID = 9223372036854775807
 
@@ -54,6 +127,30 @@ def projection(daemon, tool, arguments):
     """
     args = arguments if type(arguments) is dict else {}
     targets, summary = [], []
+
+    if tool in READ_TOOLS:
+        # Read filters and returned data can contain private text and endpoints.
+        # Only the fixed operation/category is retained, never their values.
+        category = (
+            "radios"
+            if tool
+            in {
+                "get_radio_configuration",
+                "preview_radio_changes",
+                "get_radio_diagnostics",
+                "get_radio_capabilities",
+            }
+            else "sensors"
+            if tool == "get_sensor_readings"
+            else "neighbors"
+            if tool == "get_neighbor_links"
+            else "packet_history"
+            if tool == "query_packets"
+            else "traffic"
+            if tool == "get_traffic_summary"
+            else "repeater"
+        )
+        return [category], []
 
     def target(value):
         if safe_target(value) and value not in targets and len(targets) < 32:
@@ -118,8 +215,12 @@ def _record_fields(actor, tool, targets, summary):
         or type(actor.get("grant_name")) is not str
         or not 1 <= len(actor["grant_name"]) <= 128
         or any(unicodedata.category(char).startswith("C") for char in actor["grant_name"])
+        or (
+            actor["grant_id"] == UNVERIFIED_ACTOR["grant_id"]
+            and actor["grant_name"] != UNVERIFIED_ACTOR["grant_name"]
+        )
         or type(tool) is not str
-        or tool not in controls.WRITE_TOOLS
+        or tool not in OPERATION_KINDS
         or type(targets) is not list
         or len(targets) > 32
         or any(not safe_target(target) for target in targets)
@@ -289,6 +390,28 @@ class ActivityStore(CredentialStore):
             self._cleanup(db)
             return cursor.lastrowid
 
+    def refine(self, identifier, actor, tool, targets, summary):
+        """Commit verified metadata on the existing request before any control handoff."""
+        _bounds(1, identifier)
+        if identifier is None:
+            raise StoreError("invalid_request")
+        _record_fields(actor, tool, targets, summary)
+        with self._transaction(auth=False) as db:
+            return (
+                db.execute(
+                    "UPDATE activity SET actor_id=?,actor_name=?,tool=?,targets=?,summary=? WHERE id=?",
+                    (
+                        actor["grant_id"],
+                        actor["grant_name"],
+                        tool,
+                        json.dumps(targets),
+                        json.dumps(summary),
+                        identifier,
+                    ),
+                ).rowcount
+                == 1
+            )
+
     def finish(self, identifier, result):
         _bounds(1, identifier)
         if identifier is None:
@@ -355,6 +478,8 @@ class ActivityStore(CredentialStore):
                         raise ValueError
                 except (ValueError, TypeError, StoreError):
                     raise StoreError("state_invalid") from None
+                entry["kind"] = OPERATION_KINDS[entry["tool"]]
+                entry["actor_verified"] = entry["actor_id"] != UNVERIFIED_ACTOR["grant_id"]
                 entries.append(entry)
         more = len(rows) > limit
         return {

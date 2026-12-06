@@ -16,7 +16,16 @@ def test_owner_absent_history_is_empty_without_initialization(admin_http):
     assert headers["Cache-Control"] == "no-store"
     assert result == {
         "success": True,
-        "data": {"entries": [], "has_more": False, "next_before_id": None},
+        "data": {
+            "entries": [],
+            "has_more": False,
+            "next_before_id": None,
+            "recording": {
+                "available": None,
+                "unconfirmed_requests": 0,
+                "basis": "current-listener",
+            },
+        },
     }
     assert not (admin_http.path.parent / "state").exists()
 
@@ -41,8 +50,17 @@ async def test_owner_disabled_listener_reads_real_sdk_producer_page(
         "activity", query=f"?limit=2&before_id={first['next_before_id']}"
     )
     assert status == 200
-    assert len(response["data"]["entries"]) == 1
+    assert len(response["data"]["entries"]) == 2 and response["data"]["has_more"] is True
+    collected = [*first["entries"], *response["data"]["entries"]]
+    status, _, response = admin_http.request(
+        "activity", query=f"?limit=2&before_id={response['data']['next_before_id']}"
+    )
+    assert status == 200 and len(response["data"]["entries"]) == 1
     assert response["data"]["has_more"] is False and response["data"]["next_before_id"] is None
+    collected.extend(response["data"]["entries"])
+    assert len(collected) == len({row["id"] for row in collected}) == 5
+    assert sum(row["kind"] == "control" for row in collected) == 3
+    assert sum(row["kind"] == "protocol" for row in collected) == 2
     entry = response["data"]["entries"][0]
     assert type(entry["created_at"]) is float and entry["created_at"] % 1 != 0
     assert entry["actor_id"] == controls.tokens["read_write"]["token_info"]["id"]
@@ -52,6 +70,8 @@ async def test_owner_disabled_listener_reads_real_sdk_producer_page(
         "updated_at",
         "actor_id",
         "actor_name",
+        "actor_verified",
+        "kind",
         "tool",
         "targets",
         "summary",
