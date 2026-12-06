@@ -32,8 +32,11 @@ async def test_real_replace_failure_leaves_file_memory_and_metadata_unchanged(
     tcp_controls, monkeypatch
 ):
     import repeater.config_manager as persistence
+    from repeater.mcp.activity import ActivityStore
 
     fixture = tcp_controls
+    # Fault the real configuration transaction, not first-time audit setup.
+    ActivityStore(fixture.store.directory / "activity").close()
     before, memory = fixture.path.read_bytes(), copy.deepcopy(fixture.config)
     old_stat = fixture.path.stat()
     async with fixture.client() as session:

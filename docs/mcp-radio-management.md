@@ -135,10 +135,19 @@ is additionally capped at **64 radio rows**. The time window is half-open
   modem/sensor commands or hardware property getters are used. Missing fields,
   AUTH readiness and unrecorded observation times remain `null`/unknown.
   A stored TCP socket object is not proof of a connected or authenticated modem.
-- Noise-floor samples may have no per-radio sample timestamp; their unknown age
-  is explicit. Raw exception strings, logs, tokens and arbitrary driver fields
-  are not exported. A per-radio recent-error log is not currently retained;
-  cached degraded/CRC state is not such a log.
+- Noise-floor values accepted by the existing sampler now carry a detached
+  sample value, observation time and monotonic age. Failed polls keep the last
+  accepted value **and its old time**; legacy scalar-only caches remain
+  time-unknown. This marks sampler acceptance, not an independent on-device
+  measurement or proof of link readiness. The MCP read never initiates a poll.
+- Cached connection state includes fixed reasons such as `reconnecting`,
+  `transport_closed`, `link_degraded` and `initialization_incomplete`, with an
+  explicit evidence basis. These are current cache projections, **not a last
+  error log**. TCP authentication and connection-transition times remain unknown:
+  current Core does not retain authoritative evidence for them. USB/KISS/native
+  SPI authentication is labelled not applicable, not authenticated.
+- Raw exception strings, logs, tokens and arbitrary driver fields are not
+  exported. Cached degraded/CRC state is not a recent-error history.
 - Physical-egress history uses a read-only, cancellable SQLite transaction and
   at most **10,000 matching records**. It counts local attempts, successes,
   failures and unknown outcomes, plus the last recorded local outcome/time.
@@ -153,3 +162,40 @@ is additionally capped at **64 radio rows**. The time window is half-open
 
 A successful local send is **not remote receipt**. RF reception, forwarding,
 physical egress and remote delivery are distinct evidence layers.
+
+## Loaded per-radio capabilities
+
+Use `get_radio_capabilities` before proposing backend-specific edits. It accepts
+an optional exact loaded `radio_id` and bounded `limit`; selection is capped at
+64 rows and the normal response-byte budget still applies. It never constructs
+a driver, opens a device, performs a handshake, queries a modem or changes RF.
+Pending desired configuration cannot replace the loaded implementation's identity.
+
+- `rf_settings.fields` describes configuration the recognized loaded backend
+  implements; `configuration_only_fields` identifies accepted settings it does
+  not currently apply. For example, native SX1262 and modern KISS do not apply
+  the supplied sync word. The legacy serial KISS command does include sync word
+  but does not apply preamble length or transmit power. Saving RF remains
+  restart-required; this tool does not add live retuning.
+- `legacy_update_fields` is the older MCP update tool's accepted field set,
+  **not** a hardware-application guarantee. `add_definition_fields` describes
+  allowed new-radio definition keys; changing an existing connection/hardware
+  definition requires explicit replacement, not a hidden transport edit.
+- `configuration_limits` and its `limits_basis` describe MCP input validation,
+  not a hardware frequency range, radiated power, regional approval or proof
+  that a device will accept the setting. A driver-declared chip power ceiling
+  is separately named `hardware_limits.driver_max_tx_power_dbm`; external PA
+  output and unsupported device limits stay unknown.
+- `device_features` projects only recognized drivers' stored advertisement bits
+  for AGC interval, FEM gain and boosted RX gain. `supported`, `not_advertised`,
+  `not_implemented` and `unknown` are distinct. A retained bit is not current-link
+  evidence; its observation time remains unknown when no producer retained one.
+  An AGC input range is the implementation's encoding range, not a verified
+  device capability. `mcp_write_exposed: false` means this discovery has **not**
+  introduced a control operation for that feature.
+
+Unknown/Null drivers never inherit working capability claims from desired YAML
+or similarly named attributes. Read-only tokens may use this discovery without
+obtaining any new write authority.
+
+Owner-visible control outcomes are described in [Agent activity history](mcp-activity.md).

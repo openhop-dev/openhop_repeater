@@ -127,6 +127,54 @@ paths:
         '503':
           description: Configuration unavailable or save not confirmed; data.saved can remain true after known persistence
 
+  /mcp/activity:
+    get:
+      tags: [MCP]
+      summary: Read recent agent control activity
+      description: >-
+        Owner header Web session only; API keys and agent credentials are not accepted.
+        Returns newest-first bounded persistent control-request history, not monitoring calls
+        or raw arguments. Existing history remains readable while MCP is disabled; an absent
+        store is empty and is not created by this read. Use next_before_id for an older page.
+        Entries can be pruned by retention. Unknown outcomes must be inspected, never retried
+        automatically; saved, scheduled and accepted do not prove live application, completed
+        restart or remote RF delivery. Responses use Cache-Control no-store.
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: limit
+          in: query
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 50
+            default: 20
+        - name: before_id
+          in: query
+          description: Exclusive positive activity ID from the preceding page, not an offset.
+          schema:
+            type: integer
+            format: int64
+            minimum: 1
+            maximum: 9223372036854775807
+      responses:
+        '200':
+          description: Verified history page or genuinely empty absent history
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MCPActivityResponse'
+        '400':
+          description: Invalid pagination or unknown query parameter
+        '401':
+          description: Missing or invalid Web session
+        '403':
+          description: Header Web session required
+        '405':
+          description: GET required
+        '503':
+          description: Activity storage unavailable; no empty-history success is implied
+
   /mcp/tokens:
     get:
       tags: [MCP]
@@ -6385,6 +6433,83 @@ components:
                 type: string
                 enum: [unknown]
   schemas:
+    MCPActivityEntry:
+      type: object
+      additionalProperties: false
+      required: [id, created_at, updated_at, actor_id, actor_name, tool, targets, summary, status, saved, applied, scheduled, restart_required, error_code]
+      properties:
+        id:
+          type: integer
+          format: int64
+          minimum: 1
+        created_at:
+          type: number
+          description: Unix seconds at durable request recording, retaining fractional precision.
+        updated_at:
+          type: number
+          description: Unix seconds of the last durable result update, retaining fractional precision.
+        actor_id:
+          type: string
+          maxLength: 128
+          description: Verified dedicated agent grant identifier, never its bearer secret.
+        actor_name:
+          type: string
+          maxLength: 128
+        tool:
+          type: string
+          enum: [set_repeater_mode, update_repeater_settings, update_radio_settings, set_duty_cycle, send_advert, restart_repeater, apply_radio_changes]
+        targets:
+          type: array
+          maxItems: 32
+          items:
+            type: string
+            maxLength: 128
+        summary:
+          type: array
+          items:
+            type: string
+        status:
+          type: string
+          enum: [applied, saved, accepted, scheduled, rejected, failed, unknown]
+        saved:
+          type: boolean
+          nullable: true
+        applied:
+          type: boolean
+          nullable: true
+        scheduled:
+          type: boolean
+          nullable: true
+        restart_required:
+          type: boolean
+        error_code:
+          type: string
+          nullable: true
+    MCPActivityResponse:
+      type: object
+      additionalProperties: false
+      required: [success, data]
+      properties:
+        success:
+          type: boolean
+        data:
+          type: object
+          additionalProperties: false
+          required: [entries, has_more, next_before_id]
+          properties:
+            entries:
+              type: array
+              maxItems: 50
+              items:
+                $ref: '#/components/schemas/MCPActivityEntry'
+            has_more:
+              type: boolean
+            next_before_id:
+              type: integer
+              format: int64
+              minimum: 1
+              nullable: true
+
     MCPAgentToken:
       type: object
       additionalProperties: false

@@ -275,7 +275,12 @@ async def test_failed_config_save_keeps_memory_disk_and_runtime_unchanged(
     controls, monkeypatch, boundary
 ):
     import repeater.config_manager as module
+    from repeater.mcp.activity import ActivityStore
 
+    # This regression injects a configuration-writer fault. Initialize the
+    # independent history before patching process-global os functions; initial
+    # audit durability has its own pre-handoff failure regression.
+    ActivityStore(controls.store.directory / "activity").close()
     before, memory = controls.path.read_bytes(), copy.deepcopy(controls.config)
 
     def failed_replace(*args):

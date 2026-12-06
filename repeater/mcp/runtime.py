@@ -21,7 +21,7 @@ from .models import (
     parse_rfc3339,
     utc_string,
 )
-from . import controls, diagnostics
+from . import capabilities, controls, diagnostics
 from .workers import WorkerError, WorkerLane
 
 
@@ -83,6 +83,7 @@ class MCPRuntime:
             "query_packets": {"start_time", "end_time", "packet_type", "route", "limit"},
             "get_traffic_summary": {"hours"},
             "get_radio_diagnostics": {"radio_id", "start_time", "end_time", "limit"},
+            "get_radio_capabilities": {"radio_id", "limit"},
         }
         if name not in allowed:
             raise RuntimeReadError("unknown_tool")
@@ -94,6 +95,7 @@ class MCPRuntime:
             "get_neighbor_links",
             "query_packets",
             "get_radio_diagnostics",
+            "get_radio_capabilities",
         ):
             maximum = min(1000, self.settings.limits.max_rows)
             limit = args.get("limit", min(50, maximum))
@@ -102,7 +104,7 @@ class MCPRuntime:
             # Accept the configured public schema range while independently
             # capping source selection at its hard ceiling, not just output bytes.
             out["limit"] = min(limit, maximum)
-            if name == "get_radio_diagnostics":
+            if name in ("get_radio_diagnostics", "get_radio_capabilities"):
                 out["limit"] = min(out["limit"], diagnostics.MAX_RADIOS)
                 if args.get("radio_id") is not None:
                     controls.text(args["radio_id"], maximum=128, name=True)
@@ -302,7 +304,15 @@ class MCPRuntime:
                     self.settings.limits.max_response_bytes,
                 )
             data, observed_at = {}, None
-            if name == "get_radio_diagnostics":
+            if name == "get_radio_capabilities":
+                data = capabilities.snapshot(
+                    self.daemon,
+                    **args,
+                    cancel_event=cancel_event,
+                    deadline=deadline,
+                )
+                available = data["availability"] == "available"
+            elif name == "get_radio_diagnostics":
                 data = diagnostics.snapshot(
                     self.daemon,
                     **args,

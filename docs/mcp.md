@@ -119,6 +119,10 @@ its model provider; that is a separate client data-sharing decision.
   without saving, hardware I/O, restart or transmission.
 - `get_radio_diagnostics`: loaded endpoint caches and bounded physical-egress
   history, with explicit unknown readiness/freshness and local-only outcomes.
+- `get_radio_capabilities`: loaded backend identity, supported configuration
+  fields, restart requirements, application input bounds, driver-declared limits
+  and cached device feature advertisements, without probing hardware. Hardware
+  support does not grant MCP write authority.
 - `get_sensor_readings`: cached readings, optional names and a bounded row limit;
   no active polling or package installation.
 - `get_neighbor_links`: observed link samples with bounded recency/row limits;
@@ -169,6 +173,9 @@ The existing Web API exposes owner-header-JWT-only management:
   confirmed `data.saved` and effective `runtime.restart_required`. Rejects
   enablement, authentication-mode and unrelated settings fields.
 - `GET /api/mcp/tokens`: metadata only, never raw credentials or hashes.
+- `GET /api/mcp/activity`: bounded newest-first agent control history with
+  optional `limit` and exclusive `before_id` pagination; existing history can be
+  read while the listener is disabled. See [Agent activity history](mcp-activity.md).
 - `POST /api/mcp/create_token`: explicit `name`, `access` and optional
   `expires_days`; returns the new raw token once with no-store headers.
 - `POST /api/mcp/revoke_token`: revoke by metadata `id`.

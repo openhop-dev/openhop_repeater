@@ -237,6 +237,7 @@ class MCPTokenStore(CredentialStore):
                 db.execute("UPDATE agent_tokens SET last_used_at=? WHERE id=?", (now, row["id"]))
             return {
                 "grant_id": row["id"],
+                "grant_name": row["name"],
                 "client_id": row["id"],
                 "resource": row["resource"],
                 "scopes": self.SCOPES[row["access"]].split(),

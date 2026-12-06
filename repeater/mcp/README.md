@@ -17,6 +17,7 @@ separate from backend source tests; earlier evidence remains historical.
 - [Secret-free copyable agent prompt and client examples](../../docs/mcp-agent-setup.md#copyable-agent-setup-prompt)
 - [Acceptance status](../../docs/mcp-client-acceptance.md)
 - [Radio management, pending configuration and diagnostics](../../docs/mcp-radio-management.md)
+- [Owner-visible agent activity history](../../docs/mcp-activity.md)
 - [Canonical configuration example](../../config.yaml.example)
 
 For normal setup, upgrade through the WebUI, manually set `mcp.enabled: true`
@@ -67,6 +68,7 @@ Both access choices can use these read-only tools:
 - `get_radio_configuration` (fresh saved versus loaded definition, revision and safe connection references)
 - `preview_radio_changes` (non-mutating validation of bounded typed radio/fabric edits)
 - `get_radio_diagnostics` (loaded-radio caches and bounded local physical-egress history)
+- `get_radio_capabilities` (backend/configuration constraints and cached hardware features, not active probes or extra write authority)
 - `get_sensor_readings`
 - `get_neighbor_links`
 - `query_packets`

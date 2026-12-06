@@ -4,8 +4,8 @@
     "assets/CADCalibration-DJLKVgpM.css": "7fa62b29b9e28f29026e651f66da4d1b16e9658cebb310827f9532626c589f07",
     "assets/ChartCard-BTXtcZ93.js": "097691e7a2e49d879d3eac783d16c3b4f664a930ab24142c1602e2da0980ff41",
     "assets/Companions-09plhRAf.js": "87861da805966668dbf1b389a16a52eb5349804edecbdc41c52556a25f35b343",
+    "assets/Configuration-DAymUTBT.js": "ca68f02199b581bc9d9840617fcdf4291b6ce9b6b7067bb874f753aca7d6388b",
     "assets/Configuration-a8UQCK2C.css": "cda2a23519118c3dc3532734ad26aa3d3766be8280f228fe155d68f3bcf896c5",
-    "assets/Configuration-wGLFQCaT.js": "c67202376779d2c54103186815cf2a884edc8600e49b94e08b3b5be916c07b24",
     "assets/ConfirmDialog-D888w8ar.js": "dff178929d9a9952bce982df6f598965cdaf17c639192be6894d7af2e11db802",
     "assets/CopyLabel-kLPgvq_j.js": "e16bec6a152cc5d5c4b73bc63d0f506180ef2eb86afc8a65d40a8a2d7567ba31",
     "assets/Dashboard-CnyKxu85.css": "139615e6635e87ae2c5c2adc1d8618c1878d4f92ea181651cfd80a5e3165619c",
@@ -45,7 +45,7 @@
     "assets/Terminal-DX3-65Pp.css": "32d9c3e669649656cc4f696c7a5fc825040201f83e1589b4119b279262f8d385",
     "assets/Terminal-eIzW-335.js": "f7e4928e696219a4d6d179aded44b6d01b2581782372ab7a6a3b431208119db7",
     "assets/TxPowerNoticeModal-DYv2CihX.js": "d0e42557bee3439742c10d4d1bd0fceecc1aa29d40235ad45b10252757abc95d",
-    "assets/api-DWBCoIbm.js": "67f8117f1036b8ed6b3bb68e675cfef0e16e64e0ade48fb155124ebd8061c71a",
+    "assets/api-DajCPQdD.js": "88bb28dc3ffa20b9e9e3d0cef369bdb8b05d5699796b442a1d49bda18907f20c",
     "assets/chartjs-adapter-date-fns.esm-BfuwDDev.js": "eb93c736239f88fae9a260d3a23d43368489f5b5ec9d47351fa093dd8b2d0e68",
     "assets/dataService-BDpLOmFr.js": "5b53d27822defaf9564253baa92b9e776d0e11323cf8cd5ecc93354dca546a06",
     "assets/index-C4a-hd5h.js": "665f4bb8ec1737503bde7a3ec3fffe3a6517480b05e17432b658238a1675c333",
@@ -65,12 +65,12 @@
     "assets/streamingFetch-CPNkJIsd.js": "a5efbadf179acc78c40bbb8abd087702db8512a5708f62d3e57f6ff7bef6a7fb",
     "assets/system-BAqrnr4p.js": "dca7224d391cf5a25201f2711654eb2f1e07be6860fcd71f05926a723de81257",
     "favicon.ico": "9f5d28377086cc6e7a5d51ca462f5aaa3dfc9ed95d2af2f57279b6f2da6be78f",
-    "importmap.json": "731be62505e46f40bb2a629254ecf53a19b64d8116cad04c44d752a2024c3bd2",
-    "index.html": "f2f36cace720fd7c2d36492c723ed212e54e39131a4c308b61a2d5606657a119"
+    "importmap.json": "047a9df0ac44b19157589862350819857473fe481117802b5f84b157d5304f31",
+    "index.html": "5697c9d52fe6310e74015082f0a76c5fa2609ad5f7440531a237e47cbd2c27b3"
   },
   "schema_version": 1,
   "source": {
-    "commit": "d333e088337072bb675cee3aea31c66e51699d9c",
+    "commit": "05d454bcd4379ef25806d04f7a01cdf784ab7fd5",
     "package_lock_sha256": "a9da6458ed87c05a00b40fb8284afab1e749c6e777210a9401f1848e979c33cd",
     "repository": "https://github.com/openhop-dev/openHop_RepeaterUI"
   }

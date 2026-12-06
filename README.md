@@ -20,6 +20,7 @@ integrations.
 - [Optional LAN MCP access](repeater/mcp/README.md)
 - [MCP agent setup prompt and client configuration](docs/mcp-agent-setup.md)
 - [Native MCP radio management and diagnostics](docs/mcp-radio-management.md)
+- [MCP agent activity history](docs/mcp-activity.md)
 - [Policy Engine](https://docs.openhop.dev/projects/openhop-repeater/web-dashboard/)
 - [Upgrading](https://docs.openhop.dev/projects/openhop-repeater/installation/#upgrading-an-older-pymc-installation)
 - [Proxmox LXC Installation](https://docs.openhop.dev/projects/openhop-repeater/installation/#proxmox-lxc-with-ch341)

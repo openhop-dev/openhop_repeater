@@ -117,6 +117,7 @@ async def test_two_agents_execute_unchanged_tools_and_revocation_is_immediate(wi
                     "get_radio_configuration",
                     "preview_radio_changes",
                     "get_radio_diagnostics",
+                    "get_radio_capabilities",
                     "get_sensor_readings",
                     "get_neighbor_links",
                     "query_packets",

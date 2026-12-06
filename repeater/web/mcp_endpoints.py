@@ -318,6 +318,49 @@ class MCPAdminAPI:
 
     @cherrypy.expose
     @cherrypy.tools.json_out()
+    def activity(self, **kwargs):
+        if not self._owner():
+            return self._error("owner_session_required", "Log in to the WebUI to manage MCP.", 403)
+        if cherrypy.request.method != "GET":
+            cherrypy.response.headers["Allow"] = "GET"
+            return self._error("method_not_allowed", "This endpoint requires GET.", 405)
+        if set(kwargs) - {"limit", "before_id"}:
+            return self._error("invalid_request", "Use only limit and before_id.")
+
+        def positive(value, maximum):
+            if (
+                type(value) is not str
+                or not 1 <= len(value) <= 19
+                or not value.isascii()
+                or not value.isdecimal()
+            ):
+                raise ValueError
+            number = int(value)
+            if not 1 <= number <= maximum:
+                raise ValueError
+            return number
+
+        try:
+            limit = positive(kwargs.get("limit", "20"), 50)
+            before = (
+                positive(kwargs["before_id"], 9223372036854775807)
+                if "before_id" in kwargs
+                else None
+            )
+        except ValueError:
+            return self._error("invalid_request", "Use limit 1–50 and a positive before_id.")
+        try:
+            from repeater.mcp.activity import ActivityStore
+
+            page = ActivityStore.existing_page(
+                self._directory() / "activity", limit=limit, before_id=before
+            )
+        except Exception:
+            return self._error("activity_unavailable", "MCP activity storage is unavailable.", 503)
+        return {"success": True, "data": page}
+
+    @cherrypy.expose
+    @cherrypy.tools.json_out()
     def tokens(self, **kwargs):
         if not self._owner():
             return self._error("owner_session_required", "Log in to the WebUI to manage MCP.", 403)

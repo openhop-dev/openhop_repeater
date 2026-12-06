@@ -95,6 +95,7 @@ def test_loaded_fabric_map_wins_over_pending_config_without_touching_hardware():
     assert first["runtime"]["noise_floor"] == {
         "dbm": -117.25,
         "observed_at": None,
+        "age_seconds": None,
         "basis": "sampler-cache-time-unknown",
     }
     assert first["egress"]["availability"] == "unavailable"

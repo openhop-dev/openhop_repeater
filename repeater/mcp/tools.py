@@ -9,6 +9,7 @@ from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, with_config
 from typing_extensions import TypedDict
 
 from .models import RuntimeReadError
+
 from .radio_schemas import RadioChanges
 from .controls import WRITE_TOOLS
 from .workers import WorkerError
@@ -73,6 +74,8 @@ class ControlOutput(BaseModel):
     restart_required: bool
     scheduled: bool | None
     error_code: str | None
+    activity_id: int | None = Field(default=None, exclude_if=lambda value: value is None)
+    activity_recorded: bool | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 class RadioChangeOutput(ControlOutput):
@@ -115,6 +118,7 @@ def register_tools(application):
             return bool(record and scope in record["scopes"])
 
         def admit(cancel, deadline):
+
             # Runs on the existing bounded tool worker, after ConfigManager's
             # lock wait. Never await the event loop while holding its write lock.
             if not permitted():
@@ -131,6 +135,7 @@ def register_tools(application):
             result = await application.runtime.call(
                 name, arguments, authorize=authorize, admit=admit
             )
+
             output = (
                 RadioChangeOutput
                 if name == "apply_radio_changes"
@@ -169,6 +174,14 @@ def register_tools(application):
                 "limit": limit,
             },
         )
+
+    @sdk.tool(annotations=annotations, structured_output=True)
+    async def get_radio_capabilities(
+        radio_id: Annotated[str | None, Field(min_length=1, max_length=128)] = None,
+        limit: RowLimit = min(20, settings.limits.max_rows),
+    ) -> MonitoringOutput:
+        """Inspect loaded driver/configuration bounds and cached modem feature advertisements without probing. Input bounds are not hardware/regulatory approval; no extra write authority."""
+        return await invoke("get_radio_capabilities", {"radio_id": radio_id, "limit": limit})
 
     @sdk.tool(annotations=annotations, structured_output=True)
     async def preview_radio_changes(operations: RadioChanges) -> MonitoringOutput:

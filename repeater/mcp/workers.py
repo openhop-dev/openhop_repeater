@@ -38,6 +38,7 @@ class WorkerError(Exception):
             "invalid_connection_reference",
             "credential_endpoint_mismatch",
             "pending_radio_configuration",
+            "activity_unavailable",
         }
     )
 
