@@ -263,6 +263,62 @@ async def test_runtime_traffic_hours_enum_defaults_and_excludes_future(history, 
 
 
 @pytest.mark.asyncio
+async def test_incident_traffic_window_and_sparse_buckets(history):
+    runtime = packet_runtime(history, max_rows=3)
+    start = "1970-01-01T00:01:38.250000Z"
+    end = "1970-01-01T00:01:43.250000Z"
+    args = {"start_time": start, "end_time": end}
+    try:
+        data = (await runtime.call("get_traffic_summary", {**args, "bucket_seconds": 2}))["data"]
+        assert data["window"] == args and data["hours"] is None
+        assert data["totals"]["record_count"] == 4  # row at end excluded
+        assert [
+            (b["start_timestamp"], b["record_count"], b["duplicate_count"]) for b in data["buckets"]
+        ] == [(100.25, 3, 1), (102.25, 1, 0)]
+        assert sum(b["local_tx_recorded_count"] for b in data["buckets"]) == 1
+        assert sum(b["not_transmitted_count"] for b in data["buckets"]) == 3
+        assert "buckets" not in (await runtime.call("get_traffic_summary", args))["data"]
+        for invalid in (
+            {"start_time": start},
+            {"end_time": end},
+            {**args, "hours": 1},
+            {**args, "bucket_seconds": 1},
+            {**args, "bucket_seconds": True},
+            {**args, "bucket_seconds": 0},
+            {**args, "start_time": end},
+        ):
+            with pytest.raises(RuntimeReadError, match="invalid_arguments"):
+                await runtime.call("get_traffic_summary", invalid)
+    finally:
+        await runtime.close()
+
+
+@pytest.mark.asyncio
+async def test_bucket_boundary_does_not_round_packet_into_wrong_interval(history):
+    with history._connect() as conn:
+        conn.executemany(
+            "INSERT INTO packets(timestamp,type,route,length,transmitted,is_duplicate) VALUES (?,1,1,10,0,0)",
+            [(1.3999999999999997,), (1.4,)],
+        )
+    runtime = packet_runtime(history)
+    try:
+        result = await runtime.call(
+            "get_traffic_summary",
+            {
+                "start_time": "1970-01-01T00:00:00.4Z",
+                "end_time": "1970-01-01T00:00:02.4Z",
+                "bucket_seconds": 1,
+            },
+        )
+        assert [(b["start_timestamp"], b["record_count"]) for b in result["data"]["buckets"]] == [
+            (0.4, 1),
+            (1.4, 1),
+        ]
+    finally:
+        await runtime.close()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("stop_mode", ["cancel_caller", "close_lane"])
 async def test_real_recursive_sql_is_cancelled_by_progress_handler_and_connection_closed(
     history, monkeypatch, stop_mode

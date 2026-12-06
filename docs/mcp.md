@@ -130,7 +130,10 @@ its model provider; that is a separate client data-sharing decision.
 - `query_packets`: metadata only, not packet bodies or decrypted content; optional
   aware RFC3339 half-open time bounds, packet type, route and row limit.
 - `get_traffic_summary`: coherent observed traffic aggregates for a supported
-  rolling hour window (`1`, `6`, `24`, `48`, `168`).
+  rolling hour window (`1`, `6`, `24`, `48`, `168`) or an explicit half-open
+  RFC3339 `start_time` and `end_time` pair. Optional `bucket_seconds` groups the
+  same counts from the window start, oldest first, omitting empty buckets.
+  Choose a width that fits the configured row limit.
 
 Hard monitoring ceilings are **200 rows** and **168 hours**; configuration may
 lower them. Envelopes identify source, generation/observation time, data source,
