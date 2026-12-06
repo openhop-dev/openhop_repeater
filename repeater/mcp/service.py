@@ -10,6 +10,7 @@ import uvicorn
 
 from repeater.config import resolve_storage_dir
 from .runtime import MCPRuntime
+from .buffer import ActivityBuffer
 from .server import MCPApplication
 from .store import StoreError
 from .tokens import MCPTokenStore
@@ -34,6 +35,7 @@ class MCPService:
         self._resource_thread = None
         self._resource_close_failed = False
         self._accepting = True
+        self.activity_buffer = None
         self.auth_lane = WorkerLane(
             settings.limits.max_concurrent_auth_requests,
             0,
@@ -111,6 +113,9 @@ class MCPService:
                         return
                     self.store = store
                     self._check_startup(cancel, deadline)
+                    self.activity_buffer = ActivityBuffer(directory / "activity")
+                    self.activity_buffer.start()
+                    self._check_startup(cancel, deadline)
                 finally:
                     if (
                         cancel.is_set()
@@ -134,7 +139,12 @@ class MCPService:
                 return
             self.runtime = MCPRuntime(self.daemon, self.settings)
             self.application = MCPApplication(
-                self.daemon, self.settings, self.store, self.auth_lane, self.runtime
+                self.daemon,
+                self.settings,
+                self.store,
+                self.auth_lane,
+                self.runtime,
+                activity_buffer=self.activity_buffer,
             )
             self.server = EmbeddedServer(
                 uvicorn.Config(
@@ -195,6 +205,8 @@ class MCPService:
             self._health = {"state": "stopping", "reason": "stopping"}
         if self.runtime is not None:
             self.runtime.stop_admission()
+        if self.activity_buffer is not None:
+            self.activity_buffer.stop_admission()
         self.auth_lane.stop_admission()
 
     def _reclaim_resources(self):
@@ -211,8 +223,13 @@ class MCPService:
                 if self.listener is not None:
                     self.listener.close()
             finally:
-                if self.store is not None:
-                    self.store.close()
+                try:
+                    if self.activity_buffer is not None:
+                        self.activity_buffer.shutdown(timeout=2)
+                        self.activity_buffer.wait_closed()
+                finally:
+                    if self.store is not None:
+                        self.store.close()
         except Exception:
             self._resource_close_failed = True
             self._health = {"state": "failed", "reason": "resource_close_failed"}

@@ -40,8 +40,10 @@ def test_owner_activity_page_contract_is_documented():
         "scheduled",
         "restart_required",
         "error_code",
+        "recording_state",
     }
     assert entry["additionalProperties"] is False
+    assert entry["properties"]["recording_state"]["enum"] == ["pending", "durable", "uncertain"]
     assert set(entry["properties"]["tool"]["enum"]) == set(OPERATION_KINDS)
     assert entry["properties"]["kind"]["enum"] == ["read", "control", "protocol", "transport"]
     assert entry["properties"]["actor_verified"] == {"type": "boolean"}

@@ -128,7 +128,13 @@ def harness(monkeypatch, tmp_path, *, stop_at=None, ready=True):
     )
     monkeypatch.setattr(service_module, "MCPTokenStore", store_factory, raising=False)
     monkeypatch.setattr(service_module, "MCPRuntime", Runtime)
-    monkeypatch.setattr(service_module, "MCPApplication", lambda *args: SimpleNamespace(app=None))
+    monkeypatch.setattr(
+        service_module,
+        "MCPApplication",
+        lambda *args, **kwargs: SimpleNamespace(
+            app=None, activity_buffer=kwargs["activity_buffer"]
+        ),
+    )
     monkeypatch.setattr(service_module, "EmbeddedServer", Server)
     state.service = MCPService(daemon, parse_settings(config))
     return state
@@ -147,6 +153,9 @@ async def test_token_profile_constructs_and_owns_only_agent_state(monkeypatch, t
             assert state.service.health()["state"] == "running"
         else:
             assert "runtime_created" not in state.events
+            assert state.service.activity_buffer is None, (
+                "cancelled startup must not start new history ownership"
+            )
         await state.service.stop()
         assert_released(state)
     finally:
@@ -172,6 +181,12 @@ def assert_released(state):
     assert state.service.auth_lane.active_count == 0
     assert state.service.auth_lane.pending_count == 0
     assert state.service.task is None or state.service.task.done()
+    if state.service.activity_buffer is not None:
+        assert state.service.activity_buffer.wait_closed(0)
+        assert (
+            state.service.application is None
+            or state.service.application.activity_buffer is state.service.activity_buffer
+        )
     assert not any(thread.name.startswith("mcp-auth") for thread in threading.enumerate())
     for store in state.stores:
         fd = os.open(store.directory / store.LOCK_NAME, os.O_RDWR)

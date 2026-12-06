@@ -78,6 +78,10 @@ class HTTPEdge:
                     headers=[
                         *message.get("headers", []),
                         (b"x-openhop-mcp-activity-recorded", b"true" if recorded else b"false"),
+                        (
+                            b"x-openhop-mcp-activity-state",
+                            self.application.request_activity_state(request).encode("ascii"),
+                        ),
                     ],
                 )
                 started = True
@@ -157,7 +161,10 @@ class HTTPEdge:
                 (b"vary", b"Origin"),
                 (b"access-control-allow-methods", ", ".join(methods).encode("ascii")),
                 (b"access-control-allow-headers", ", ".join(self.CORS_HEADERS).encode("ascii")),
-                (b"access-control-expose-headers", b"WWW-Authenticate, MCP-Protocol-Version"),
+                (
+                    b"access-control-expose-headers",
+                    b"WWW-Authenticate, MCP-Protocol-Version, X-OpenHop-MCP-Activity-Recorded, X-OpenHop-MCP-Activity-State",
+                ),
             ]
         if self.application.daemon._stop_requested:
             return await JSONResponse({"error": "temporarily_unavailable"}, status_code=503)(

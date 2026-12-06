@@ -6480,7 +6480,7 @@ components:
     MCPActivityEntry:
       type: object
       additionalProperties: false
-      required: [id, created_at, updated_at, actor_id, actor_name, actor_verified, kind, tool, targets, summary, status, saved, applied, scheduled, restart_required, error_code]
+      required: [id, created_at, updated_at, actor_id, actor_name, actor_verified, kind, tool, targets, summary, status, saved, applied, scheduled, restart_required, error_code, recording_state]
       properties:
         id:
           type: integer
@@ -6488,10 +6488,10 @@ components:
           minimum: 1
         created_at:
           type: number
-          description: Unix seconds at durable request recording, retaining fractional precision.
+          description: Unix seconds at request admission, retaining fractional precision; recording_state reports durability.
         updated_at:
           type: number
-          description: Unix seconds of the last durable result update, retaining fractional precision.
+          description: Unix seconds of the captured metadata/outcome update, retaining fractional precision.
         actor_id:
           type: string
           maxLength: 128
@@ -6535,6 +6535,10 @@ components:
         error_code:
           type: string
           nullable: true
+        recording_state:
+          type: string
+          enum: [pending, durable, uncertain]
+          description: Durability of every field in this displayed row; pending activity is visible in bounded RAM and may be lost on power loss.
     MCPActivityResponse:
       type: object
       additionalProperties: false
@@ -6563,6 +6567,29 @@ components:
                 basis:
                   type: string
                   enum: [current-listener]
+                buffered:
+                  type: boolean
+                  enum: [true]
+                  description: Present only while an owned buffering listener exists; owner GET never starts a writer.
+                pending_requests:
+                  type: integer
+                  minimum: 0
+                  maximum: 256
+                flush_interval_seconds:
+                  type: number
+                  minimum: 0
+                  description: Healthy oldest-dirty flush target, not a hard power-loss bound.
+                oldest_pending_age_seconds:
+                  type: number
+                  minimum: 0
+                failure_code:
+                  type: string
+                  nullable: true
+                  enum: [temporarily_unavailable, state_invalid, null]
+                generation:
+                  type: string
+                  maxLength: 128
+                  description: Nonsecret listener-buffer generation; discard pending pages/cursors when it changes.
             entries:
               type: array
               maxItems: 50

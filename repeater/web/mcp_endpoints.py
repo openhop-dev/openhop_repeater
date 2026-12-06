@@ -349,16 +349,23 @@ class MCPAdminAPI:
             )
         except ValueError:
             return self._error("invalid_request", "Use limit 1–50 and a positive before_id.")
+        service = getattr(getattr(self.daemon, "mcp_service", None), "service", None)
+        application = getattr(service, "application", None)
+        buffer = getattr(application, "activity_buffer", None)
         try:
             from repeater.mcp.activity import ActivityStore
 
-            page = ActivityStore.existing_page(
-                self._directory() / "activity", limit=limit, before_id=before
+            page = (
+                buffer.page(limit=limit, before_id=before)
+                if buffer is not None
+                else ActivityStore.existing_page(
+                    self._directory() / "activity", limit=limit, before_id=before
+                )
             )
+            for entry in page["entries"]:
+                entry.setdefault("recording_state", "durable")
         except Exception:
             return self._error("activity_unavailable", "MCP activity storage is unavailable.", 503)
-        service = getattr(getattr(self.daemon, "mcp_service", None), "service", None)
-        application = getattr(service, "application", None)
         recording = (
             application.activity_health()
             if application is not None

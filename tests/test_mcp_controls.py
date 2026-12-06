@@ -42,7 +42,7 @@ WRITE_TOOLS = {
 
 
 @pytest_asyncio.fixture
-async def controls(tmp_path, monkeypatch):
+async def controls(tmp_path, monkeypatch, request):
     import repeater.service_utils as services
 
     def no_real_restart():
@@ -114,6 +114,14 @@ async def controls(tmp_path, monkeypatch):
     runtime = MCPRuntime(daemon, settings)
     lane = WorkerLane(4, 0, 2, "synthetic-control-auth")
     app = MCPApplication(daemon, settings, store, lane, runtime)
+    activity_buffer = None
+    if getattr(request, "param", {}).get("buffered"):
+        from repeater.mcp.buffer import ActivityBuffer
+
+        activity_buffer = ActivityBuffer(store.directory / "activity")
+        activity_buffer.start()
+        assert await asyncio.to_thread(activity_buffer.wait_ready, 2)
+        app.activity_buffer = activity_buffer
 
     @asynccontextmanager
     async def client(access="read_write"):
@@ -157,6 +165,9 @@ async def controls(tmp_path, monkeypatch):
         await lifecycle
         await runtime.close()
         await lane.close()
+        if activity_buffer is not None:
+            activity_buffer.shutdown(timeout=2)
+            assert await asyncio.to_thread(activity_buffer.wait_closed, 3)
         store.close()
 
 

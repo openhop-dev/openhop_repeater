@@ -140,8 +140,9 @@ class MonitoringMCPServer(MCPServer):
 
 
 class MCPApplication:
-    def __init__(self, daemon, settings, store, auth_lane, runtime):
+    def __init__(self, daemon, settings, store, auth_lane, runtime, *, activity_buffer=None):
         self.daemon, self.settings, self.store = daemon, settings, store
+        self.activity_buffer = activity_buffer
         self.auth_lane, self.runtime = auth_lane, runtime
         self._activity_mutex = threading.Lock()
         self._recording_lock = threading.Lock()
@@ -232,6 +233,7 @@ class MCPApplication:
             raise StoreError("temporarily_unavailable")
         existing_id = current.identifier if current is not None else None
         http_deadline = HTTP_RPC_DEADLINE.get() or float("inf")
+        authorized_control = [False]
 
         def begin(cancel, deadline):
             deadline = min(deadline, http_deadline)
@@ -245,8 +247,16 @@ class MCPApplication:
                 if existing_id is not None:
                     if not history.refine(existing_id, actor, name, targets, summary):
                         raise StoreError("state_invalid")
-                    return existing_id
-                return history.begin(actor, name, targets, summary)
+                    identifier = existing_id
+                else:
+                    identifier = history.begin(actor, name, targets, summary)
+                if name in WRITE_TOOLS and "openhop:write" in actor["scopes"]:
+                    if self.activity_buffer is not None and not history.flush(
+                        identifier, cancel=cancel, deadline=deadline
+                    ):
+                        raise StoreError("temporarily_unavailable")
+                    authorized_control[0] = True
+                return identifier
 
             return self.activity(cancel, min(deadline, http_deadline), persist)
 
@@ -255,6 +265,7 @@ class MCPApplication:
             raise StoreError("temporarily_unavailable")
         if current is not None and identifier is not None:
             current.identifier = identifier
+            current.durable_control = authorized_control[0]
             current.operation = name
             current.targets, current.summary = projection(self.daemon, name, arguments)
         return identifier
@@ -273,8 +284,25 @@ class MCPApplication:
             )
         recorded = await self._finish_activity(identifier, result)
         if request is not None and owned:
-            request.recorded = recorded
-        return recorded
+            self._activity_receipt(request, recorded)
+            return request.recorded
+        return bool(recorded)
+
+    def _activity_receipt(self, request, recorded):
+        if self.activity_buffer is None:
+            request.recorded = bool(recorded)
+            return
+        # False is an accepted pending version; None is a lost/failed capture.
+        request.recording_state = (
+            self.activity_buffer.state(request.identifier)
+            if recorded is not None
+            else "unavailable"
+        )
+        request.recorded = recorded is not None and request.recording_state == "durable"
+
+    @staticmethod
+    def request_activity_state(request):
+        return request.recording_state or ("durable" if request.recorded else "unavailable")
 
     async def _finish_activity(self, identifier, result):
         try:
@@ -283,23 +311,38 @@ class MCPApplication:
             if http_deadline is not None:
                 remaining = min(remaining, http_deadline - time.monotonic() - 0.1)
             if remaining <= 0:
-                return False
+                return None if self.activity_buffer is not None else False
+
+            def finish(cancel, deadline):
+                deadline = min(deadline, http_deadline or float("inf"))
+
+                def persist(history):
+                    recorded = history.finish(identifier, result)
+                    request = REQUEST_ACTIVITY.get()
+                    if (
+                        self.activity_buffer is not None
+                        and request is not None
+                        and request.durable_control
+                    ):
+                        return history.flush(identifier, cancel=cancel, deadline=deadline)
+                    return recorded
+
+                return self.activity(cancel, deadline, persist)
+
             return await asyncio.wait_for(
-                self.auth_lane.run(
-                    lambda cancel, deadline: self.activity(
-                        cancel,
-                        min(deadline, http_deadline or float("inf")),
-                        lambda history: history.finish(identifier, result),
-                    )
-                ),
+                self.auth_lane.run(finish),
                 remaining,
             )
         except (StoreError, WorkerError, asyncio.TimeoutError):
             # Mutation already happened. Do not replace its known result with a
             # retry-shaped storage error; the durable initial attempt stays unknown.
-            return False
+            return None if self.activity_buffer is not None else False
 
     def activity(self, cancel, deadline, operation):
+        if self.activity_buffer is not None:
+            if cancel.is_set() or time.monotonic() >= deadline:
+                raise StoreError("temporarily_unavailable")
+            return operation(self.activity_buffer)
         # Each bounded worker owns its handle and releases it in its own finally.
         # No event-loop I/O, retained store, or detached per-call cleanup task.
         while not self._activity_mutex.acquire(timeout=0.02):
@@ -374,7 +417,7 @@ class MCPApplication:
 
             return self.activity(cancel, deadline, persist)
 
-        request.recorded = bool(await self._traffic_work(finish))
+        self._activity_receipt(request, await self._traffic_work(finish))
         return request.recorded
 
     def report_request_activity(self, request):
@@ -382,17 +425,21 @@ class MCPApplication:
             return
         request.reported = True
         with self._recording_lock:
-            self._recording_available = request.recorded
-            if not request.recorded:
+            pending = request.recording_state == "pending"
+            self._recording_available = request.recorded or pending
+            if not request.recorded and not pending:
                 self._unconfirmed_requests = min(2147483647, self._unconfirmed_requests + 1)
 
     def activity_health(self):
         with self._recording_lock:
-            return {
+            result = {
                 "available": self._recording_available,
                 "unconfirmed_requests": self._unconfirmed_requests,
                 "basis": "current-listener",
             }
+        if self.activity_buffer is not None:
+            result.update(self.activity_buffer.health())
+        return result
 
     def unauthorized(self):
         return JSONResponse(

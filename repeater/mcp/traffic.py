@@ -98,6 +98,8 @@ class RequestActivity:
     recorded: bool = False
     reported: bool = False
     closed: bool = False
+    recording_state: str | None = None
+    durable_control: bool = False
 
     @classmethod
     def for_method(cls, method):
