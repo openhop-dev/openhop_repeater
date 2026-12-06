@@ -364,7 +364,10 @@ paths:
     post:
       tags: [Authentication]
       summary: Refresh JWT token
-      description: Extend session by refreshing JWT token
+      description: |
+        Extend an existing Web session. Only a valid Web JWT in the Authorization
+        header is accepted; an API key cannot be exchanged for a JWT. A JWT issued
+        before the admin password last changed is no longer valid.
       security:
         - BearerAuth: []
       requestBody:
@@ -393,6 +396,8 @@ paths:
                     type: integer
                   username:
                     type: string
+        '401':
+          description: Missing, expired or superseded Web JWT; API keys are not accepted
 
   /auth/verify:
     get:
@@ -5106,6 +5111,11 @@ paths:
     get:
       tags: [System]
       summary: Export configuration
+      description: |
+        Secrets are redacted unless include_secrets=true. A backup that includes
+        secrets requires an owner session, a Web JWT in the Authorization header;
+        API keys and query-string JWTs receive 403 with
+        error_code=owner_session_required and may still take the redacted export.
       parameters:
         - name: include_secrets
           in: query
@@ -5143,16 +5153,28 @@ paths:
                         type: object
                   error:
                     type: string
+        '403':
+          description: include_secrets=true without an owner session; success=false and error_code=owner_session_required.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
 
   /config_import:
     post:
       tags: [System]
       summary: Import configuration
       description: |
-        Merge supported sections into the authoritative config file. Any request
-        containing mcp requires an authenticated web user, including during setup.
-        BearerAuth and ApiKeyAuth here are web API credentials, not MCP credentials.
-        Legacy first-run imports without mcp retain their setup exception.
+        Merge supported sections into the authoritative config file. Adding or
+        changing mcp, or replacing the admin password or JWT secret, requires an
+        owner session: a Web JWT in the Authorization header. API keys and
+        query-string JWTs receive 403 with error_code=owner_session_required for
+        those changes and may import everything else, including an unchanged mcp
+        section. BearerAuth and ApiKeyAuth here are web API credentials, not MCP
+        credentials. First-run imports retain their setup exception; an mcp
+        section that only repeats the disabled defaults is ignored there and the
+        local section kept, while an enabled or customized one is refused.
+        repeater.security.credential_epoch is device-local and never imported.
         Enabled MCP is strictly validated before persistence; errors return safe
         field/rule messages and error_code, never submitted values. Disabled MCP
         bypasses validation of its inactive fields. MCP settings are restart-only:
@@ -5181,7 +5203,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/ConfigImportResult'
         '403':
-          description: Authentication required for MCP import or completed setup
+          description: Authentication required for MCP import or completed setup, or an owner session required (error_code=owner_session_required)
         '409':
           description: Radio-bearing import conflicts with pending native radio settings; success=false and error_code=pending_radio_configuration.
           content:

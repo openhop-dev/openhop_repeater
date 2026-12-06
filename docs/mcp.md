@@ -93,6 +93,11 @@ can administer tokens, owner credentials, arbitrary REST endpoints, shell
 commands, plugins, package installs, full configuration or private keys.
 Web JWTs/API keys and MCP agent tokens are separate authentication namespaces.
 Changing the local administrator credential invalidates agent-token authority.
+Every committed password change (WebUI, CLI, setup or configuration import)
+replaces `repeater.security.credential_epoch`, a device-local marker that is
+never exported or imported. Web JWTs and agent tokens are bound to the password
+and that marker, so existing sessions and tokens stop working at once and are
+not revived by changing back to an earlier password, even while MCP is disabled.
 Automatic-mode tokens are tied to the local authority and MCP path, not its
 current DHCP address. They survive a newly detected IP after restart. Explicit
 URL overrides retain exact resource binding: changing an override or switching
@@ -184,6 +189,17 @@ The existing Web API exposes owner-header-JWT-only management:
 Query JWTs, generic API keys and agent bearers do not authorize these owner
 operations. Owner list/revoke use existing-only store handles while MCP is off;
 a missing initialized database is an error, not a fresh empty authority.
+
+An API key cannot become an owner session. `POST /auth/refresh` only extends an
+existing Web JWT. The same header-JWT owner session is required to export a
+backup with `include_secrets=true`, to import a configuration that adds or
+changes `mcp` or replaces the admin password or JWT secret, and to run the web
+CLI `password` command; other callers receive HTTP 403 with
+`error_code: owner_session_required`. Redacted exports and imports that leave
+those values unchanged keep working with an API key. First-run setup may restore
+a backup whose `mcp` section only repeats the disabled defaults: the section is
+ignored and the local one kept. An enabled or customized `mcp` section is still
+refused until an owner is logged in.
 
 Optional YAML `permissions.monitoring` defaults true and gates MCP tool admission,
 including controls. Write scope is still required independently. Limits include

@@ -291,40 +291,23 @@ class AuthEndpoints:
         try:
             import json
 
-            # Manual authentication check (can't use @require_auth since we need to handle OPTIONS)
+            # Manual authentication check (can't use @require_auth since we need to handle OPTIONS).
+            # Only an existing Web session may be extended. An API key must never
+            # mint a JWT: /api/mcp/* treats a header JWT as the password-holding owner.
             auth_header = cherrypy.request.headers.get("Authorization", "")
-            api_key = cherrypy.request.headers.get("X-API-Key", "")
-
             jwt_handler = cherrypy.config.get("jwt_handler")
-            token_manager = cherrypy.config.get("token_manager")
 
-            user_info = None
+            payload = None
+            if jwt_handler and auth_header.startswith("Bearer "):
+                payload = jwt_handler.verify_jwt(auth_header[7:])
 
-            # Check JWT first
-            if auth_header.startswith("Bearer "):
-                token = auth_header[7:]
-                payload = jwt_handler.verify_jwt(token)
-                if payload:
-                    user_info = {
-                        "username": payload["sub"],
-                        "client_id": payload.get("client_id"),
-                        "auth_method": "jwt",
-                    }
-
-            # Check API token
-            if not user_info and api_key:
-                token_data = token_manager.verify_token(api_key)
-                if token_data:
-                    user_info = {
-                        "username": "admin",
-                        "token_id": token_data["id"],
-                        "auth_method": "api_token",
-                    }
-
-            if not user_info:
+            if not payload:
+                cherrypy.response.status = 401
                 return json.dumps(
-                    {"success": False, "error": "Unauthorized - Valid JWT or API token required"}
+                    {"success": False, "error": "Unauthorized - Valid session token required"}
                 ).encode("utf-8")
+
+            user_info = {"username": payload["sub"], "client_id": payload.get("client_id")}
 
             # Parse request body
             body = cherrypy.request.body.read().decode("utf-8")
@@ -470,7 +453,8 @@ class AuthEndpoints:
 
             self.config["repeater"]["security"]["admin_password"] = new_password
 
-            # Save to config file using ConfigManager
+            # Save to config file using ConfigManager. The committed change also
+            # rotates the credential epoch, ending every Web session and MCP token.
             if self.config_manager:
                 if self.config_manager.save_to_file():
                     logger.info(f"Admin password changed successfully by user {user['username']}")
@@ -481,11 +465,14 @@ class AuthEndpoints:
                         }
                     ).encode("utf-8")
                 else:
+                    # Never leave an uncommitted password active in memory.
+                    self.config["repeater"]["security"]["admin_password"] = config_password
                     cherrypy.response.status = 500
                     return json.dumps(
                         {"success": False, "error": "Failed to save password to config file"}
                     ).encode("utf-8")
             else:
+                self.config["repeater"]["security"]["admin_password"] = config_password
                 cherrypy.response.status = 500
                 return json.dumps(
                     {"success": False, "error": "Config manager not available"}

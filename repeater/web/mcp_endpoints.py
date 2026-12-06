@@ -13,9 +13,12 @@ from pathlib import Path
 import cherrypy
 import yaml
 
+from repeater.authentication import admin_credential_state
 from repeater.config import resolve_storage_dir
 from repeater.config_manager import ConfigManager, _CONFIG_WRITE_LOCK
 from repeater.mcp.config import ConfigError, MCPSettings, _url, parse_settings
+
+from .auth.middleware import is_owner_session
 
 
 def _error_page(status, message, traceback, version):
@@ -60,15 +63,7 @@ class MCPAdminAPI:
         cherrypy.response.status = status
         return {"success": False, "error": message, "error_code": code}
 
-    @staticmethod
-    def _owner():
-        user = getattr(cherrypy.request, "user", None)
-        return (
-            isinstance(user, dict)
-            and user.get("auth_type") == "jwt"
-            and cherrypy.request.headers.get("Authorization", "").startswith("Bearer ")
-            and "token" not in cherrypy.request.params
-        )
+    _owner = staticmethod(is_owner_session)
 
     @classmethod
     def _safe_overlay(cls, defaults, source):
@@ -262,11 +257,7 @@ class MCPAdminAPI:
         return resolve_storage_dir(self.config, config_path=self.config_path) / "mcp"
 
     def _credential(self):
-        try:
-            value = self.config["repeater"]["security"]["admin_password"]
-            return value if type(value) is str and value else None
-        except (KeyError, TypeError):
-            return None
+        return admin_credential_state(self.config)
 
     def _store_call(self, operation, absent):
         directory = self._directory()
