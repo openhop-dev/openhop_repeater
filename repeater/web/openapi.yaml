@@ -5720,6 +5720,50 @@ paths:
         '200':
           description: Event stream
 
+  /update/release_notes:
+    get:
+      tags: [System]
+      summary: Get offline release notes bundled with this installation
+      description: >-
+        Returns null when the resource is missing or malformed. Applicable is true
+        only for an exact stable installed version match, ignoring an optional v
+        prefix. Development, prerelease and local versions are preview only.
+      security:
+        - BearerAuth: []
+        - ApiKeyAuth: []
+      responses:
+        '200':
+          description: Bundled release notes and installed-version applicability
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [success, installed, applicable, release]
+                properties:
+                  success:
+                    type: boolean
+                    enum: [true]
+                  installed:
+                    type: string
+                  applicable:
+                    type: boolean
+                  release:
+                    oneOf:
+                      - $ref: '#/components/schemas/ReleaseNotes'
+                      - type: object
+                        nullable: true
+                        enum: [null]
+        '401':
+          description: Authentication required
+        '405':
+          description: Only GET and OPTIONS are accepted
+    options:
+      tags: [System]
+      summary: Release notes CORS preflight
+      responses:
+        '204':
+          description: Preflight accepted
+
   /update/status:
     get:
       tags: [System]
@@ -6791,6 +6835,78 @@ components:
           minimum: 1024
           maximum: 1048576
           default: 65536
+    ReleaseNotes:
+      type: object
+      required: [schema_version, id, version, core_version, content, contributors, changelog_url]
+      properties:
+        schema_version:
+          type: integer
+          enum: [1]
+        id:
+          type: string
+          description: Stable identifier persisted as seen by the browser
+        version:
+          type: string
+        core_version:
+          type: string
+        content:
+          type: object
+          required: [en, de]
+          properties:
+            en:
+              $ref: '#/components/schemas/ReleaseContent'
+            de:
+              $ref: '#/components/schemas/ReleaseContent'
+        contributors:
+          type: array
+          items:
+            type: object
+            required: [login, url]
+            properties:
+              login:
+                type: string
+              url:
+                type: string
+        changelog_url:
+          type: string
+          description: External GitHub HTTPS links are rendered only after client validation
+
+    ReleaseContent:
+      type: object
+      required: [summary, highlights, fixes, changes, thanks]
+      properties:
+        summary:
+          type: string
+        highlights:
+          type: array
+          items:
+            type: object
+            required: [id, title, description]
+            properties:
+              id:
+                type: string
+                description: Known icon IDs are languages, mobile, radio and features; others use a generic icon
+              title:
+                type: string
+              description:
+                type: string
+        fixes:
+          type: array
+          items:
+            type: string
+        changes:
+          type: array
+          items:
+            type: object
+            required: [text]
+            properties:
+              text:
+                type: string
+              url:
+                type: string
+        thanks:
+          type: string
+
 
     NetworkUsageInterface:
       type: object
