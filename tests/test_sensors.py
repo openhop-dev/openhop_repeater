@@ -2,6 +2,7 @@ import importlib.util
 import json
 import sys
 import types
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -872,3 +873,385 @@ def test_i2c_sensor_schema_defaults_build_the_sensor_its_code_defaults_build(
 
     assert from_schema.i2c_address == from_code.i2c_address
     assert from_schema.bus_number == from_code.bus_number
+
+
+@pytest.fixture
+def sgp40_module(monkeypatch):
+    # Import registration and any test factories stay in a temporary registry.
+    monkeypatch.setattr(SensorRegistry, "_factories", dict(SensorRegistry._factories))
+    from repeater.sensors import sgp40 as module
+
+    SensorRegistry.register("sgp40", module.SGP40Sensor)
+    monkeypatch.setattr(SensorBase, "ensure_python_modules", lambda self, modules: True)
+    clock = [0.0]
+
+    def sleep(seconds):
+        clock[0] += seconds
+
+    monkeypatch.setattr(
+        module, "time", types.SimpleNamespace(monotonic=lambda: clock[0], sleep=sleep)
+    )
+    return module
+
+
+def _make_sgp40_response(raw_value, sgp40_module):
+    """Build a valid 3-byte SGP40 response [MSB, LSB, CRC8]."""
+    data = [(raw_value >> 8) & 0xFF, raw_value & 0xFF]
+    return data + [sgp40_module._crc8(data)]
+
+
+def _install_fake_sgp40_deps(monkeypatch, sgp40_module, raw_value=31500, bad_crc=False):
+    """Stub both dependencies, capturing commands without opening hardware."""
+    writes = []
+
+    class _Msg:
+        def __init__(self, addr, payload, *, is_read=False):
+            self.addr = addr
+            self.payload = list(payload)
+            self.is_read = is_read
+
+        def __iter__(self):
+            return iter(self.payload)
+
+    class _I2CMsg:
+        @staticmethod
+        def write(addr, data):
+            return _Msg(addr, data)
+
+        @staticmethod
+        def read(addr, length):
+            assert length == 3
+            return _Msg(addr, [0] * length, is_read=True)
+
+    class _Bus:
+        def __init__(self, bus_number):
+            assert bus_number == 1
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def i2c_rdwr(self, msg):
+            assert msg.addr == 0x59
+            if msg.is_read:
+                msg.payload[:] = _make_sgp40_response(raw_value, sgp40_module)
+                if bad_crc:
+                    msg.payload[2] ^= 0xFF
+            else:
+                writes.append(list(msg.payload))
+
+    _install_fake_smbus2(monkeypatch, _Bus, i2c_msg=_I2CMsg)
+    fake_algo_pkg = types.ModuleType("sensirion_gas_index_algorithm")
+    fake_algo_pkg.__path__ = []
+    fake_voc_mod = types.ModuleType("sensirion_gas_index_algorithm.voc_algorithm")
+
+    class _VocAlgorithm:
+        def __init__(self, sampling_interval=10.0):
+            assert sampling_interval == 10.0
+
+        def process(self, sraw):
+            assert sraw == raw_value
+            return 100 if sraw > 0 else 0
+
+    fake_voc_mod.VocAlgorithm = _VocAlgorithm
+    fake_algo_pkg.voc_algorithm = fake_voc_mod
+    monkeypatch.setitem(sys.modules, "sensirion_gas_index_algorithm", fake_algo_pkg)
+    monkeypatch.setitem(sys.modules, "sensirion_gas_index_algorithm.voc_algorithm", fake_voc_mod)
+    return writes
+
+
+def test_sgp40_loads_and_reads_with_fallback(monkeypatch, sgp40_module):
+    writes = _install_fake_sgp40_deps(monkeypatch, sgp40_module, raw_value=31650)
+    config = {
+        "sensors": {
+            "enabled": True,
+            "definitions": [
+                {
+                    "name": "air-quality",
+                    "type": "sgp40",
+                    "settings": {"i2c_address": "0x59", "bus_number": 1},
+                }
+            ],
+        }
+    }
+    manager = SensorManager(config)
+    readings = manager.read_all()
+
+    assert len(manager.sensors) == 1
+    assert len(readings) == 1
+    assert readings[0]["ok"] is True
+    assert readings[0]["data"] == {
+        "gas_raw": 31650,
+        "voc_index": 100,
+        "comp_source": "fallback",
+        "comp_temperature_c": 22.0,
+        "comp_humidity_pct": 50.0,
+    }
+    assert writes[0][:2] == [0x26, 0x0F]
+    assert writes[0][2:4] == [0x80, 0x00]  # 50% fallback humidity
+
+
+def test_sgp40_reports_configured_fallback_values(monkeypatch, sgp40_module):
+    _install_fake_sgp40_deps(monkeypatch, sgp40_module)
+    sensor = sgp40_module.SGP40Sensor(
+        "air-quality", {"settings": {"temperature_c": 18.5, "humidity_pct": 42.0}}
+    )
+    result = sensor.read()
+    assert result["ok"] is True
+    assert result["data"]["comp_source"] == "fallback"
+    assert result["data"]["comp_temperature_c"] == 18.5
+    assert result["data"]["comp_humidity_pct"] == 42.0
+
+
+def test_sgp40_uses_sibling_ambient_sensor_compensation(monkeypatch, sgp40_module):
+    writes = _install_fake_sgp40_deps(monkeypatch, sgp40_module, raw_value=31700)
+    config = {
+        "sensors": {
+            "enabled": True,
+            "definitions": [
+                {
+                    "name": "air-quality",
+                    "type": "sgp40",
+                    "settings": {"read_timeout_seconds": 0.1},
+                }
+            ],
+        }
+    }
+    manager = SensorManager(config)
+    with manager._readings_lock:
+        manager._latest_readings = [
+            {
+                "name": "BME680",
+                "type": "bme680",
+                "ok": True,
+                "timestamp": datetime.now(timezone.utc).isoformat(),
+                "data": {"temperature_c": 23.4, "humidity_pct": 47.8},
+            }
+        ]
+    readings = manager.read_all()
+    assert len(readings) == 1
+    assert readings[0]["ok"] is True
+    assert readings[0]["data"] == {
+        "gas_raw": 31700,
+        "voc_index": 100,
+        "comp_source": "bme680",
+        "comp_temperature_c": 23.4,
+        "comp_humidity_pct": 47.8,
+    }
+    humidity_ticks = round(47.8 * 65535 / 100)
+    temperature_ticks = round((23.4 + 45) * 65535 / 175)
+    assert writes[0][2:4] == [humidity_ticks >> 8, humidity_ticks & 0xFF]
+    assert writes[0][5:7] == [temperature_ticks >> 8, temperature_ticks & 0xFF]
+    assert writes[0][4] == sgp40_module._crc8(writes[0][2:4])
+    assert writes[0][7] == sgp40_module._crc8(writes[0][5:7])
+
+
+def test_sgp40_crc_error_returns_ok_false(monkeypatch, sgp40_module):
+    writes = _install_fake_sgp40_deps(monkeypatch, sgp40_module, raw_value=31650, bad_crc=True)
+    sensor = sgp40_module.SGP40Sensor(
+        name="air-quality", config={"settings": {"read_timeout_seconds": 0.05}}
+    )
+    result = sensor.read()
+
+    assert result["ok"] is False
+    assert "CRC mismatch" in result["error"]
+    assert len(writes) == 1
+
+
+def test_sgp40_missing_dependencies_reports_unavailable(monkeypatch, sgp40_module):
+    monkeypatch.setattr(SensorBase, "ensure_python_modules", lambda self, modules: False)
+    sensor = sgp40_module.SGP40Sensor("air-quality")
+
+    assert sensor.available is False
+    result = sensor.read()
+    assert result["ok"] is False
+    assert "not available" in result["error"]
+
+
+def _ambient_reading(*, temperature=23.4, humidity=47.8, age=0, name="ambient"):
+    return {
+        "name": name,
+        "ok": True,
+        "timestamp": (datetime.now(timezone.utc) - timedelta(seconds=age)).isoformat(),
+        "data": {"temperature_c": temperature, "humidity_pct": humidity},
+    }
+
+
+def test_sgp40_provider_absent_and_scheduler(monkeypatch, sgp40_module):
+    monkeypatch.setattr(SensorBase, "ensure_python_modules", lambda self, modules: False)
+    sensor = sgp40_module.SGP40Sensor("air-quality")
+    assert sensor._get_ambient_compensation() == (22.0, 50.0, "fallback")
+    assert SensorManager._sensor_poll_interval(sensor, 30.0) == 10.0
+    assert sgp40_module._crc8([0xBE, 0xEF]) == 0x92
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"temperature": True},
+        {"temperature": float("nan")},
+        {"temperature": float("inf")},
+        {"temperature": -46},
+        {"temperature": 131},
+        {"temperature": "23"},
+        {"humidity": False},
+        {"humidity": float("nan")},
+        {"humidity": -1},
+        {"humidity": 101},
+        {"age": 61},
+        {"age": -10},
+    ],
+)
+def test_sgp40_invalid_or_stale_compensation(monkeypatch, sgp40_module, changes):
+    monkeypatch.setattr(SensorBase, "ensure_python_modules", lambda self, modules: False)
+    sensor = sgp40_module.SGP40Sensor("air-quality")
+    sensor.set_readings_provider(lambda: [_ambient_reading(**changes)])
+    assert sensor._get_ambient_compensation() == (22.0, 50.0, "fallback")
+
+
+@pytest.mark.parametrize("timestamp", [None, "invalid", "2026-01-01T12:00:00"])
+def test_sgp40_invalid_timestamp(monkeypatch, sgp40_module, timestamp):
+    monkeypatch.setattr(SensorBase, "ensure_python_modules", lambda self, modules: False)
+    sensor = sgp40_module.SGP40Sensor("air-quality")
+    reading = _ambient_reading()
+    reading["timestamp"] = timestamp
+    sensor.set_readings_provider(lambda: [reading])
+    assert sensor._get_ambient_compensation()[2] == "fallback"
+
+
+def test_sgp40_failed_reading_and_provider_error(monkeypatch, sgp40_module):
+    monkeypatch.setattr(SensorBase, "ensure_python_modules", lambda self, modules: False)
+    sensor = sgp40_module.SGP40Sensor("air-quality")
+    reading = _ambient_reading()
+    reading["ok"] = False
+    sensor.set_readings_provider(lambda: [reading, {"ok": True}])
+    assert sensor._get_ambient_compensation()[2] == "fallback"
+
+    def broken_provider():
+        raise RuntimeError("provider failed")
+
+    sensor.set_readings_provider(broken_provider)
+    with pytest.raises(RuntimeError, match="provider failed"):
+        sensor._get_ambient_compensation()
+
+
+def test_sgp40_malformed_sibling_candidates(monkeypatch, sgp40_module):
+    monkeypatch.setattr(SensorBase, "ensure_python_modules", lambda self, modules: False)
+    sensor = sgp40_module.SGP40Sensor("air-quality")
+    monkeypatch.setattr(sensor, "get_sibling_readings", lambda: [None, [], {"ok": True}])
+    assert sensor._get_ambient_compensation()[2] == "fallback"
+
+
+def test_sgp40_utc_z_timestamp(monkeypatch, sgp40_module):
+    monkeypatch.setattr(SensorBase, "ensure_python_modules", lambda self, modules: False)
+    sensor = sgp40_module.SGP40Sensor("air-quality")
+    reading = _ambient_reading()
+    reading["timestamp"] = reading["timestamp"].replace("+00:00", "Z")
+    sensor.set_readings_provider(lambda: [reading])
+    assert sensor._get_ambient_compensation() == (23.4, 47.8, "ambient")
+
+
+def test_sgp40_latest_candidate_and_name_tie(monkeypatch, sgp40_module):
+    monkeypatch.setattr(SensorBase, "ensure_python_modules", lambda self, modules: False)
+    sensor = sgp40_module.SGP40Sensor("air-quality")
+    latest = _ambient_reading(name="z", temperature=25)
+    tied = {**latest, "name": "a"}
+    older = _ambient_reading(name="older", age=30)
+    for readings in ([older, latest, tied], [tied, latest, older]):
+        sensor.set_readings_provider(lambda: readings)
+        assert sensor._get_ambient_compensation() == (25.0, 47.8, "z")
+
+
+@pytest.mark.parametrize(
+    "key,value",
+    [
+        ("sampling_interval_seconds", 0.9),
+        ("sampling_interval_seconds", 10.1),
+        ("sampling_interval_seconds", float("nan")),
+        ("read_timeout_seconds", 0),
+        ("read_timeout_seconds", 5.1),
+        ("read_timeout_seconds", float("inf")),
+        ("temperature_c", -46),
+        ("temperature_c", 131),
+        ("humidity_pct", -1),
+        ("humidity_pct", 101),
+        ("humidity_pct", True),
+        ("compensation_max_age_seconds", 0),
+        ("compensation_max_age_seconds", float("nan")),
+        ("i2c_address", "0x58"),
+        ("i2c_address", True),
+        ("bus_number", True),
+        ("bus_number", -1),
+        ("bus_number", 1.5),
+        ("bus_number", "1.5"),
+        ("bus_number", float("inf")),
+    ],
+)
+def test_sgp40_config_rejected_before_dependencies(monkeypatch, sgp40_module, key, value):
+    dependency_check = MagicMock(side_effect=AssertionError("dependencies must not be checked"))
+    monkeypatch.setattr(SensorBase, "ensure_python_modules", dependency_check)
+    with pytest.raises(ValueError, match=key):
+        sgp40_module.SGP40Sensor("air-quality", {"settings": {key: value}})
+    dependency_check.assert_not_called()
+
+
+@pytest.mark.parametrize("interval,temperature,humidity,bus", [(1, -45, 0, 0), (10, 130, 100, "1")])
+def test_sgp40_config_boundaries(monkeypatch, sgp40_module, interval, temperature, humidity, bus):
+    monkeypatch.setattr(SensorBase, "ensure_python_modules", lambda self, modules: False)
+    sensor = sgp40_module.SGP40Sensor(
+        "air-quality",
+        {
+            "settings": {
+                "sampling_interval_seconds": interval,
+                "temperature_c": temperature,
+                "humidity_pct": humidity,
+                "bus_number": bus,
+                "read_timeout_seconds": 5,
+            }
+        },
+    )
+    assert sensor.poll_interval_seconds == interval
+    assert sensor.default_temperature == temperature
+    assert sensor.default_humidity == humidity
+    assert sensor.bus_number == int(bus)
+
+
+def test_sgp40_manager_ownership_cache_and_lifecycle(monkeypatch, sgp40_module):
+    _install_fake_sgp40_deps(monkeypatch, sgp40_module)
+    config = {"sensors": {"definitions": [{"type": "sgp40", "name": "air-quality"}]}}
+    first, second = SensorManager(config), SensorManager(config)
+    for manager, temperature in ((first, 20), (second, 30)):
+        with manager._readings_lock:
+            manager._latest_readings = [
+                _ambient_reading(temperature=temperature),
+                _ambient_reading(name="air-quality", temperature=100),
+            ]
+        assert manager.sensors[0]._get_ambient_compensation() == (temperature, 47.8, "ambient")
+        cached = manager.get_cached_readings()
+        cached[0]["data"]["temperature_c"] = 99
+        cached[0]["name"] = "changed"
+        cached.clear()
+        assert manager.get_cached_readings()[0]["data"]["temperature_c"] == temperature
+        assert manager.get_cached_readings()[0]["name"] == "ambient"
+    first.reload()
+    assert first.get_cached_readings() == []
+    second.stop()
+    assert second.get_cached_readings() == []
+
+
+def test_sgp40_bus_init_failure_reports_unavailable(monkeypatch, sgp40_module):
+    _install_fake_sgp40_deps(monkeypatch, sgp40_module)
+
+    class _BrokenBus:
+        def __init__(self, bus_number):
+            raise OSError("test bus unavailable")
+
+    monkeypatch.setattr(sys.modules["smbus2"], "SMBus", _BrokenBus)
+    sensor = sgp40_module.SGP40Sensor("air-quality")
+
+    assert sensor.available is False
+    result = sensor.read()
+    assert result["ok"] is False
+    assert "not available" in result["error"]

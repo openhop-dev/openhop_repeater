@@ -329,6 +329,20 @@ sensors:
     #     heater_temp_c: 320
     #     heater_ms: 150
 
+    # Example Sensirion SGP40 VOC air quality sensor (e.g. RAK12047)
+    # - type: sgp40
+    #   name: air-quality
+    #   enabled: true
+    #   auto_install_packages: true
+    #   settings:
+    #     i2c_address: 0x59
+    #     bus_number: 1
+    #     temperature_c: 22.0
+    #     humidity_pct: 50.0
+    #     sampling_interval_seconds: 10.0  # Actual per-sensor polling interval (1–10 s)
+    #     compensation_max_age_seconds: 60.0  # Older/invalid ambient readings use fallback
+    #     read_timeout_seconds: 1.0
+
     # Example Waveshare UPS D Hat 
     # - type: waveshare_ups_d
     #   name: battery
