@@ -87,7 +87,18 @@ def bound_envelope(envelope: dict, max_response_bytes: int) -> dict:
     """Reserve SDK text duplication/metadata headroom, shrinking detached lists only."""
     budget = max_response_bytes // 3 - 1
     data = envelope["data"]
-    while len(json.dumps(envelope, allow_nan=False).encode("utf-8")) > budget:
+    while True:
+        if "readings" in data:
+            # Trimming sensor rows can change both the latest time and its encoded length.
+            times = []
+            for reading in data["readings"]:
+                try:
+                    times.append(parse_rfc3339(reading.get("timestamp")))
+                except RuntimeReadError:
+                    pass
+            envelope["observed_at"] = utc_string(max(times)) if times else None
+        if len(json.dumps(envelope, allow_nan=False).encode("utf-8")) <= budget:
+            return envelope
         envelope["truncated"] = True
         lists = [value for value in data.values() if isinstance(value, list) and value]
         if not lists:
@@ -100,4 +111,3 @@ def bound_envelope(envelope: dict, max_response_bytes: int) -> dict:
             raise RuntimeReadError("response_too_large")
         largest = max(lists, key=lambda value: len(json.dumps(value)))
         del largest[len(largest) // 2 :]
-    return envelope

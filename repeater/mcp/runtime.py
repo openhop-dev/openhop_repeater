@@ -18,7 +18,6 @@ from .models import (
     RuntimeReadError,
     bound_envelope,
     packet_window,
-    parse_rfc3339,
     utc_string,
 )
 from . import capabilities, controls, diagnostics
@@ -335,13 +334,6 @@ class MCPRuntime:
                 available = manager is not None
                 if available:
                     data = manager.get_monitoring_readings(**args)
-                    times = []
-                    for reading in data["readings"]:
-                        try:
-                            times.append(parse_rfc3339(reading.get("timestamp")))
-                        except RuntimeReadError:
-                            pass
-                    observed_at = utc_string(max(times)) if times else None
             elif name == "get_neighbor_links":
                 handler = getattr(self.daemon, "repeater_handler", None)
                 tracker = getattr(handler, "neighbour_link_tracker", None)
