@@ -184,6 +184,8 @@ class ConfigManager:
         values until restart.
         """
         with _CONFIG_WRITE_LOCK:
+            if pending_radio_configuration(self.config_path) is not None:
+                return False
             snapshot = {
                 k: copy.deepcopy(self.config[k])
                 for k in self._FRONTEND_SNAPSHOT_KEYS
@@ -586,11 +588,27 @@ class ConfigManager:
         )
         return True
 
-    def save_to_file(self) -> bool:
-        """Atomically save current config, normalizing shared state only on success."""
+    def save_to_file(self, sections: Optional[List[str]] = None) -> bool:
+        """Atomically save current config, normalizing shared state only on success.
+
+        When ``sections`` is provided and a pending radio configuration exists,
+        only those non-radio sections are merged onto the saved on-disk config,
+        keeping unrelated non-radio saves resilient.
+        """
         with _CONFIG_WRITE_LOCK:
             try:
-                candidate = copy.deepcopy(self.config)
+                pending = pending_radio_configuration(self.config_path)
+                if pending is not None and sections is not None:
+                    if set(sections).intersection(RADIO_CONFIG_KEYS):
+                        return False
+                    candidate = read_pending_saved_config(self.config_path)
+                    for section in sections:
+                        if section in self.config:
+                            candidate[section] = copy.deepcopy(self.config[section])
+                        else:
+                            candidate.pop(section, None)
+                else:
+                    candidate = copy.deepcopy(self.config)
                 if not self._persist_config(candidate):
                     return False
                 normalize_modem_config_in_place(self.config)

@@ -1,4 +1,5 @@
 import asyncio
+import copy
 import functools
 import logging
 import os
@@ -27,9 +28,8 @@ from repeater.config import (
     disconnected_modems,
     load_config,
     resolve_storage_dir,
-    save_config,
 )
-from repeater.config_manager import ConfigManager
+from repeater.config_manager import _CONFIG_WRITE_LOCK, ConfigManager
 from repeater.data_acquisition.glass_handler import GlassHandler
 from repeater.data_acquisition.gps_service import GPSService
 from repeater.engine import RepeaterHandler
@@ -936,20 +936,7 @@ class RepeaterDaemon:
                     """Return a callback that syncs node_name to config for this companion (binds name at creation)."""
 
                     def _sync(new_node_name: str) -> None:
-                        try:
-                            validated = validate_companion_node_name(new_node_name)
-                        except ValueError:
-                            return
-                        companions = (self.config.get("identities") or {}).get("companions") or []
-                        for entry in companions:
-                            if entry.get("name") == companion_name:
-                                if "settings" not in entry:
-                                    entry["settings"] = {}
-                                entry["settings"]["node_name"] = validated
-                                config_path = getattr(self, "config_path", None)
-                                if config_path:
-                                    save_config(self.config, config_path)
-                                break
+                        self._sync_companion_node_name_to_config(companion_name, new_node_name)
 
                     return _sync
 
@@ -2004,6 +1991,55 @@ class RepeaterDaemon:
             longitude,
         )
         return True
+
+    def _sync_companion_node_name_to_config(self, companion_name: str, new_node_name: str) -> bool:
+        """Persist a companion's node_name via ConfigManager while preserving pending radio config."""
+        try:
+            validated = validate_companion_node_name(new_node_name)
+        except ValueError:
+            return False
+
+        with _CONFIG_WRITE_LOCK:
+            identities = self.config.get("identities")
+            companions = identities.get("companions") if isinstance(identities, dict) else None
+            if not isinstance(companions, list):
+                return False
+
+            updated_companions = copy.deepcopy(companions)
+            matched = False
+            for entry in updated_companions:
+                if isinstance(entry, dict) and entry.get("name") == companion_name:
+                    settings = entry.get("settings")
+                    if not isinstance(settings, dict):
+                        settings = {}
+                        entry["settings"] = settings
+                    settings["node_name"] = validated
+                    matched = True
+                    break
+            if not matched:
+                return False
+
+            manager = getattr(self, "config_manager", None)
+            if manager is None:
+                config_path = getattr(self, "config_path", None)
+                if config_path:
+                    manager = ConfigManager(config_path, self.config, self)
+
+            if manager is not None:
+                result = manager.update_and_save(
+                    updates={"identities": {"companions": updated_companions}},
+                    live_update=True,
+                    live_update_sections=["identities"],
+                )
+                return bool(result.get("success"))
+
+            for entry in companions:
+                if isinstance(entry, dict) and entry.get("name") == companion_name:
+                    if not isinstance(entry.get("settings"), dict):
+                        entry["settings"] = {}
+                    entry["settings"]["node_name"] = validated
+                    return True
+            return False
 
     def _signal_shutdown(self, sig, loop):
         """Handle SIGTERM/SIGINT by scheduling async shutdown."""

@@ -273,7 +273,9 @@ class MCPRuntime:
                                 )
                             else:
                                 ids, default, _ = controls.radio_targets(self.daemon)
-                                target = args.get("radio_id") or default
+                                target = (
+                                    default if args.get("radio_id") is None else args["radio_id"]
+                                )
                                 if target not in ids:
                                     raise RuntimeReadError("invalid_arguments")
                                 result = self.radio_configuration.update_rf(
