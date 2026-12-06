@@ -4,6 +4,7 @@ import asyncio
 import sqlite3
 import threading
 import time
+from collections import Counter
 from datetime import datetime, timezone
 from types import SimpleNamespace
 
@@ -87,6 +88,41 @@ def test_packet_metadata_read_is_half_open_stable_and_never_selects_bodies(histo
     assert not any(forbidden.intersection(row) for row in result["packets"])
     assert "sensitive" not in str(result) and "PRIVATE" not in str(result)
     assert opened and all(conn.closed for conn in opened)
+
+
+def test_monitoring_rows_and_summary_share_safe_drop_reasons(history):
+    cases = [
+        ("FLOOD loop detected (strict)", "FLOOD loop detected (strict)"),
+        ("Max flood hops limit reached (62/48)", "Max flood hops limit reached"),
+        ("Max flood hops limit reached (53/48)", "Max flood hops limit reached"),
+        ("Path would exceed MAX_PATH_SIZE", "Path would exceed MAX_PATH_SIZE"),
+        ("advert penalty box active (90.0s remaining)", "advert penalty box active"),
+        ("advert min-interval hit (14.61s < 30.00s)", "advert min-interval hit"),
+        ("advert rate limit exceeded", "advert rate limit exceeded"),
+        ("trace_received", "trace_received"),
+        ("FLOOD loop detected (private text)", "Other recorded reason"),
+        ("private failure", "Other recorded reason"),
+        ("", None),
+        (None, None),
+    ]
+    with history._connect() as conn:
+        conn.executemany(
+            "INSERT INTO packets(timestamp,type,route,length,transmitted,is_duplicate,drop_reason) "
+            "VALUES (200,1,1,20,0,0,?)",
+            [(reason,) for reason, _ in cases],
+        )
+    window = {
+        "start_timestamp": 200,
+        "end_timestamp": 201,
+        "cancel_event": threading.Event(),
+        "deadline": time.monotonic() + 2,
+    }
+    packets = history.query_packet_metadata(**window)["packets"]
+    assert [p["drop_reason"] for p in reversed(packets)] == [label for _, label in cases]
+    groups = history.get_monitoring_traffic(**window)["not_transmitted_reasons"]
+    assert {g["reason"]: g["record_count"] for g in groups} == Counter(
+        label or "No recorded reason" for _, label in cases
+    )
 
 
 def test_traffic_summary_reads_one_coherent_wal_snapshot(history, monkeypatch):
