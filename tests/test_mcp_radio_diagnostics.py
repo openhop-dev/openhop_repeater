@@ -310,6 +310,44 @@ def test_missing_dispatcher_uses_only_bounded_boot_ids_not_desired_config():
     assert missing["topology_source"] == "unavailable"
 
 
+@pytest.mark.parametrize("legacy", [False, True], ids=["one-radio-fabric", "legacy-radio"])
+def test_single_radio_egress_distinguishes_missing_evidence_from_recorded_sends(
+    stored_daemon, legacy
+):
+    _, store = stored_daemon
+    daemon = daemon_with_radios("alpha")
+    if legacy:
+        daemon.dispatcher.radio = CacheOnlyRadio()
+        daemon.radio_stack_meta = {"radio_ids": ["alpha"]}
+    daemon.repeater_handler.storage = store
+    # Rows from an earlier multi-radio configuration remain useful.
+    result = take_snapshot(daemon)
+    assert result["radios"][0]["egress"]["local_send_count"] == 2
+    with sqlite3.connect(store.sqlite_path) as connection:
+        connection.execute("DELETE FROM packet_egress WHERE radio_id='alpha'")
+    result = take_snapshot(daemon)
+    assert result["history"]["rows_considered"] == 0
+    assert result["radios"][0]["egress"] == {
+        "availability": "unavailable",
+        "reason": "current-topology-single-radio",
+    }
+    assert result["history"]["collection_policy"] == "multi-radio-only"
+
+
+def test_empty_egress_uses_loaded_topology_not_selected_or_boot_radio_count(stored_daemon):
+    daemon, _ = stored_daemon
+    daemon.dispatcher.radio._radio.fabric._radios["new"] = CacheOnlyRadio()
+    selected = take_snapshot(daemon, radio_id="new")
+    assert selected["radios"][0]["egress"]["local_send_count"] == 0
+    daemon.dispatcher = None
+    daemon.radio_stack_meta = {"radio_ids": ["new"]}
+    boot = take_snapshot(daemon)
+    assert boot["radios"][0]["egress"] == {
+        "availability": "unavailable",
+        "reason": "current-topology-unknown",
+    }
+
+
 def test_an_empty_loaded_fabric_does_not_resurrect_stale_boot_endpoints():
     daemon = daemon_with_radios("alpha", "B")
     daemon.dispatcher.radio._radio.fabric._radios.clear()
