@@ -181,6 +181,46 @@ def packet_runtime(history, **overrides):
 
 
 @pytest.mark.asyncio
+async def test_exact_hash_pages_resume_from_last_visible_packet(history):
+    conn = history._connect()
+    conn.execute("UPDATE packets SET packet_hash='other-hash' WHERE id=4")
+    conn.commit()
+    runtime = packet_runtime(history, max_response_bytes=2350)
+    window = {"start_time": "1970-01-01T00:01:40Z", "end_time": "1970-01-01T00:01:44Z"}
+    args = {**window, "packet_hash": "same-hash", "limit": 3}
+    seen = []
+    try:
+        for _ in range(4):
+            result = await runtime.call("query_packets", args)
+            rows = result["data"]["packets"]
+            assert rows and all(row["packet_hash"] == "same-hash" for row in rows)
+            if not seen:
+                assert len(rows) < args["limit"]  # byte budget, not only the SQL row limit
+            seen.extend(row["id"] for row in rows)
+            if not result["truncated"]:
+                break
+            args["before"] = {k: rows[-1][k] for k in ("timestamp", "id")}
+        assert seen == [5, 3, 2, 1]  # 3 and 2 share a timestamp
+        assert not result["truncated"]
+        missing = await runtime.call("query_packets", {**window, "packet_hash": "same"})
+        assert not missing["data"]["packets"]
+        runtime.settings.limits.max_response_bytes = 1300
+        with pytest.raises(RuntimeReadError, match="response_too_large"):
+            await runtime.call("query_packets", window)
+        for bad in (
+            {"before": {"timestamp": 101.25, "id": 2}},
+            {**window, "before": {"timestamp": float("nan"), "id": 2}},
+            {**window, "before": {"timestamp": 101.25, "id": 2**63}},
+            {**window, "before": {"timestamp": 101.25, "id": True}},
+            {**window, "packet_hash": "x" * 65},
+        ):
+            with pytest.raises(RuntimeReadError, match="invalid_arguments"):
+                await runtime.call("query_packets", bad)
+    finally:
+        await runtime.close()
+
+
+@pytest.mark.asyncio
 async def test_runtime_packet_query_validates_aware_window_and_preserves_duplicate_records(history):
     runtime = packet_runtime(history)
     try:
