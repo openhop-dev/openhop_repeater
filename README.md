@@ -542,6 +542,9 @@ the build, provenance and real-wheel verification steps. Do not hand-edit genera
 JavaScript. Optional Console installation is managed through the plugin catalogue,
 independently of image builds.
 
+The dashboard’s **What’s new** dialog uses release notes bundled with the package.
+See [Maintaining release notes](docs/release-notes.md) when preparing a release.
+
 Back up both config and data volumes before upgrading. Do **not** use
 `docker compose down -v` if you want to retain configuration and plugins.
 The default data volume contains plugin releases, retained wheels, venvs,

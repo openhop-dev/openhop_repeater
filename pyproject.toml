@@ -71,6 +71,7 @@ include = ["repeater*"]
 
 [tool.setuptools.package-data]
 repeater = [
+    "release_notes.json",
     "web/html/*.html",
     "web/html/*.ico",
     "web/html/frontend-build.json",
