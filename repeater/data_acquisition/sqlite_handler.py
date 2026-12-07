@@ -829,6 +829,8 @@ class SQLiteHandler:
         end_timestamp,
         packet_type=None,
         route=None,
+        packet_hash=None,
+        before=None,
         limit=50,
         cancel_event,
         deadline,
@@ -836,7 +838,17 @@ class SQLiteHandler:
         """Strict half-open metadata-only SQL read; never deserialize packet bodies."""
         if type(limit) is not int or not 1 <= limit <= 1000:
             raise ValueError("invalid row limit")
+        filters = " AND timestamp < ?"
+        params = [start_timestamp, end_timestamp]
+        if before is not None and before["timestamp"] < end_timestamp:
+            # Make the cursor the index seek bound instead of rescanning earlier pages.
+            filters = " AND (timestamp, id) < (?, ?)"
+            params = [start_timestamp, before["timestamp"], before["id"]]
+        if packet_hash is not None:
+            filters += " AND packet_hash = ?"
+            params.append(packet_hash)
         with self.monitoring_read_connection(cancel_event=cancel_event, deadline=deadline) as conn:
+            # The query fragments are fixed; every caller-supplied value is bound.
             rows = conn.execute(
                 f"""SELECT id, timestamp, type, route, length, rssi, snr, score,
                     transmitted, is_duplicate, payload_length,
@@ -844,10 +856,10 @@ class SQLiteHandler:
                     substr(rx_radio_id,1,128) AS rx_radio_id,
                     substr(tx_radio_id,1,128) AS tx_radio_id,
                     {_MONITORING_DROP_REASON} AS drop_reason
-                    FROM packets WHERE timestamp >= ? AND timestamp < ?
+                    FROM packets WHERE timestamp >= ?{filters}
                         AND (? IS NULL OR type = ?) AND (? IS NULL OR route = ?)
                     ORDER BY timestamp DESC, id DESC LIMIT ?""",  # nosec B608
-                (start_timestamp, end_timestamp, packet_type, packet_type, route, route, limit + 1),
+                (*params, packet_type, packet_type, route, route, limit + 1),
             ).fetchall()
             return {"packets": [dict(row) for row in rows[:limit]], "truncated": len(rows) > limit}
 

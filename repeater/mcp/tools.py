@@ -41,6 +41,12 @@ class MonitoringOutput(BaseModel):
 
 
 @with_config(ConfigDict(extra="forbid", strict=True))
+class PacketPosition(TypedDict):
+    timestamp: Annotated[float, Field(allow_inf_nan=False)]
+    id: Annotated[int, Field(ge=1, le=2**63 - 1)]
+
+
+@with_config(ConfigDict(extra="forbid", strict=True))
 class RepeaterSettingsPatch(TypedDict, total=False):
     node_name: Annotated[str, Field(max_length=31)]
     owner_info: Annotated[str, Field(max_length=1024)]
@@ -308,8 +314,10 @@ def register_tools(application):
         packet_type: Annotated[int, Field(strict=True, ge=0, le=15)] | None = None,
         route: Annotated[int, Field(strict=True, ge=0, le=3)] | None = None,
         limit: RowLimit = min(50, settings.limits.max_rows),
+        packet_hash: Annotated[str, Field(min_length=1, max_length=64)] | None = None,
+        before: PacketPosition | None = None,
     ) -> MonitoringOutput:
-        """Read metadata only in a half-open aware RFC3339 window (default last hour); duplicates keep their row IDs."""
+        """Read newest packet metadata by exact stored hash or other filters. To page, repeat the returned RFC3339 window and filters, passing the last row's timestamp and id as before."""
         return await invoke(
             "query_packets",
             {
@@ -318,6 +326,8 @@ def register_tools(application):
                 "packet_type": packet_type,
                 "route": route,
                 "limit": limit,
+                "packet_hash": packet_hash,
+                "before": before,
             },
         )
 
