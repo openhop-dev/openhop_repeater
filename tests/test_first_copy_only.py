@@ -1,0 +1,392 @@
+"""A packet is handled once by the identities hosted on the node; a repeat is not (#601).
+
+MeshCore's Mesh::onRecvPacket wraps the handling of TXT_MSG, PATH, REQ, RESPONSE and ANON_REQ
+in a seen-table check: the first copy wins. Here a copy relayed back by a neighbour was handled
+again. A hosted room's own post reached the companion hosted beside it a second time, and the
+route that companion answered with replaced the direct one.
+
+The first half drives the router alone; the second half puts the real forwarding engine and
+the real dispatcher behind it, on a radio that records what goes on the air.
+"""
+
+import asyncio
+import logging
+import time
+from unittest.mock import AsyncMock, MagicMock, patch
+
+import pytest
+from openhop_core.node.dispatcher import Dispatcher
+from openhop_core.node.handlers.login_response import LoginResponseHandler
+from openhop_core.node.handlers.path import PathHandler
+from openhop_core.node.handlers.result import HandlerResult
+from openhop_core.node.handlers.text import TextMessageHandler
+from openhop_core.protocol import Packet
+from openhop_core.protocol.constants import (
+    PAYLOAD_TYPE_ANON_REQ,
+    PAYLOAD_TYPE_GRP_TXT,
+    PAYLOAD_TYPE_PATH,
+    PAYLOAD_TYPE_REQ,
+    PAYLOAD_TYPE_RESPONSE,
+    PAYLOAD_TYPE_TXT_MSG,
+    PH_TYPE_SHIFT,
+    ROUTE_TYPE_FLOOD,
+)
+from openhop_core.protocol.packet_filter import PacketFilter
+from openhop_core.protocol.packet_utils import PathUtils
+
+import repeater.packet_router as packet_router
+from repeater.engine import DropReason, RepeaterHandler
+from repeater.packet_router import PacketRouter
+
+US = bytes.fromhex("0abcaf")
+COMPANION, ROOM = 0x85, 0x48
+HELPERS = (
+    "trace_helper",
+    "discovery_helper",
+    "advert_helper",
+    "login_helper",
+    "text_helper",
+    "path_helper",
+    "protocol_request_helper",
+    "neighbor_scope_helper",
+)
+
+
+class Engine:
+    """The forwarding engine, reduced to what the router asks of it: what it has seen."""
+
+    def __init__(self):
+        self.seen = set()
+        self.given = []
+        self.local_hash_bytes = US
+        self.policy_engine = None
+        self.record_packet_only = MagicMock()
+
+    def is_duplicate(self, packet, packet_hash=None):
+        return bytes(packet.calculate_packet_hash()) in self.seen
+
+    def mark_seen(self, packet, packet_hash=None):
+        self.seen.add(bytes(packet.calculate_packet_hash()))
+
+    async def __call__(self, packet, metadata=None, local_transmission=False):
+        self.given.append(packet)
+        first = not self.is_duplicate(packet)
+        self.mark_seen(packet)
+        return first
+
+
+def a_node(bridges=None, engine=None, **helpers):
+    daemon = MagicMock()
+    daemon.repeater_handler = engine or Engine()
+    for name in HELPERS:
+        setattr(daemon, name, helpers.get(name))
+    daemon.companion_bridges = bridges or {}
+    daemon.companion_frame_servers = []
+    daemon._on_raw_rx_for_companions = AsyncMock()
+    daemon.local_hash = US[0]
+    daemon.dispatcher = MagicMock()
+    daemon.dispatcher._register_ack_received = AsyncMock()
+    return daemon
+
+
+def a_bridge(authenticates=True):
+    bridge = MagicMock()
+    result = HandlerResult.consumed() if authenticates else HandlerResult.not_for_us()
+    bridge.process_received_packet = AsyncMock(return_value=result)
+    return bridge
+
+
+def a_packet(path=b"", body=b"x" * 18, kind=None, route=ROUTE_TYPE_FLOOD, dest=COMPANION, src=ROOM):
+    packet = Packet()
+    kind = TextMessageHandler.payload_type() if kind is None else kind
+    packet.header = (kind << PH_TYPE_SHIFT) | route
+    packet.path = bytearray(path)
+    packet.path_len = PathUtils.encode_path_len(1, len(path))
+    packet.payload = bytearray(bytes([dest, src]) + body)
+    packet.payload_len = len(packet.payload)
+    return packet
+
+
+def hear(daemon, packet):
+    asyncio.run(PacketRouter(daemon)._route_packet(packet))
+
+
+def test_the_types_the_firmware_handles_once_are_all_named():
+    # Two handler classes carry the PATH number, which once hid that RESPONSE was missing.
+    assert packet_router._FIRST_COPY_ONLY_TYPES == {
+        PAYLOAD_TYPE_REQ,
+        PAYLOAD_TYPE_RESPONSE,
+        PAYLOAD_TYPE_TXT_MSG,
+        PAYLOAD_TYPE_ANON_REQ,
+        PAYLOAD_TYPE_PATH,
+    }
+
+
+def test_the_first_copy_reaches_the_companion_and_the_relayed_one_does_not():
+    companion = a_bridge()
+    daemon = a_node({COMPANION: companion})
+    hear(daemon, a_packet())
+    companion.process_received_packet.assert_awaited_once()
+    assert daemon.repeater_handler.given == []  # it arrived: nothing to relay
+
+    relayed = a_packet(path=b"\xaa")  # the same packet, back from a neighbour
+    hear(daemon, relayed)
+    companion.process_received_packet.assert_awaited_once()  # still once
+    assert daemon.repeater_handler.given == [relayed]  # the engine records the repeat
+
+
+def test_a_post_sent_from_here_is_not_handed_back_when_a_neighbour_relays_it():
+    """Issue 601: the room's post was delivered in the process, then heard again over the air."""
+    companion = a_bridge()
+    text_helper = MagicMock()
+    text_helper.handlers = {COMPANION: MagicMock()}
+    text_helper.process_text_packet = AsyncMock(return_value=True)
+    daemon = a_node({COMPANION: companion}, text_helper=text_helper)
+    daemon.repeater_handler.mark_seen(a_packet())  # what sending it did
+
+    hear(daemon, a_packet(path=b"\xaa"))
+    companion.process_received_packet.assert_not_awaited()
+    text_helper.process_text_packet.assert_not_awaited()
+
+
+def test_a_route_answer_is_read_once():
+    path_helper = MagicMock()
+    path_helper.process_path_packet = AsyncMock(return_value=True)
+    daemon = a_node(path_helper=path_helper)
+    kind = PathHandler.payload_type()
+    hear(daemon, a_packet(kind=kind, dest=ROOM, src=COMPANION))
+    hear(daemon, a_packet(kind=kind, dest=ROOM, src=COMPANION, path=b"\xaa"))
+    path_helper.process_path_packet.assert_awaited_once()
+
+
+def test_an_answer_is_handed_over_once():
+    companion = a_bridge()
+    daemon = a_node({COMPANION: companion})
+    kind = LoginResponseHandler.payload_type()
+    assert kind == PAYLOAD_TYPE_RESPONSE
+    hear(daemon, a_packet(kind=kind))
+    hear(daemon, a_packet(kind=kind, path=b"\xaa"))
+    companion.process_received_packet.assert_awaited_once()
+
+
+def test_another_packet_is_a_first_copy_of_its_own():
+    companion = a_bridge()
+    daemon = a_node({COMPANION: companion})
+    hear(daemon, a_packet(body=b"a" * 18))
+    hear(daemon, a_packet(body=b"b" * 18))
+    assert companion.process_received_packet.await_count == 2
+
+
+def test_what_this_node_sends_is_still_delivered_to_its_own_identities():
+    """A packet on its way out is not a repeat, although sending it has marked it as seen."""
+    companion = a_bridge()
+    daemon = a_node({COMPANION: companion})
+    packet = a_packet()
+    packet._injected_for_tx = True
+    daemon.repeater_handler.mark_seen(packet)
+    hear(daemon, packet)
+    companion.process_received_packet.assert_awaited_once()
+
+
+def test_a_channel_message_is_left_as_it_was():
+    """Outside the five types nothing changes: companions sort channel copies themselves."""
+    companion = a_bridge()
+    daemon = a_node({COMPANION: companion})
+    hear(daemon, a_packet(kind=PAYLOAD_TYPE_GRP_TXT))
+    hear(daemon, a_packet(kind=PAYLOAD_TYPE_GRP_TXT, path=b"\xaa"))
+    assert companion.process_received_packet.await_count == 2
+
+
+# --- Two copies at once ---------------------------------------------------------------------
+#
+# The router handles several packets at a time, and an identity that answers on the air holds
+# the first copy for longer than a neighbour takes to relay the packet back.
+
+
+async def _spin(turns=20):
+    for _ in range(turns):
+        await asyncio.sleep(0)
+
+
+@pytest.mark.asyncio
+async def test_a_copy_that_arrives_while_the_first_is_in_hand_waits_and_is_not_handled():
+    handling, let_go = asyncio.Event(), asyncio.Event()
+    companion = a_bridge()
+
+    async def slow(packet):
+        handling.set()
+        await let_go.wait()
+        return HandlerResult.consumed()
+
+    companion.process_received_packet = AsyncMock(side_effect=slow)
+    daemon = a_node({COMPANION: companion})
+    router = PacketRouter(daemon)
+    relayed = a_packet(path=b"\xaa")
+
+    first = asyncio.create_task(router._route_packet(a_packet()))
+    await handling.wait()
+    second = asyncio.create_task(router._route_packet(relayed))
+    await _spin()
+    assert not second.done() and daemon.repeater_handler.given == []  # it waits its turn
+
+    let_go.set()
+    await asyncio.gather(first, second)
+    companion.process_received_packet.assert_awaited_once()
+    assert daemon.repeater_handler.given == [relayed]  # as a repeat, once the engine knows
+    assert router._first_copies == {}
+
+
+@pytest.mark.asyncio
+async def test_the_wait_for_a_first_copy_is_bounded(monkeypatch):
+    monkeypatch.setattr(packet_router, "_FIRST_COPY_WAIT_S", 0.05)
+    handling, let_go = asyncio.Event(), asyncio.Event()
+    companion = a_bridge()
+
+    async def stuck(packet):
+        handling.set()
+        await let_go.wait()
+        return HandlerResult.consumed()
+
+    companion.process_received_packet = AsyncMock(side_effect=stuck)
+    daemon = a_node({COMPANION: companion})
+    router = PacketRouter(daemon)
+    relayed = a_packet(path=b"\xaa")
+
+    first = asyncio.create_task(router._route_packet(a_packet()))
+    await handling.wait()
+    await asyncio.wait_for(router._route_packet(relayed), timeout=2.0)
+    companion.process_received_packet.assert_awaited_once()  # the repeat was not handled
+    assert daemon.repeater_handler.given == [relayed]
+
+    let_go.set()
+    await first
+    assert router._first_copies == {}
+
+
+@pytest.mark.asyncio
+async def test_a_handler_that_fails_does_not_keep_the_packet_in_hand():
+    text_helper = MagicMock()
+    text_helper.handlers = {ROOM: MagicMock()}
+    text_helper.process_text_packet = AsyncMock(side_effect=[RuntimeError("broken"), True])
+    daemon = a_node(text_helper=text_helper)
+    router = PacketRouter(daemon)
+    with pytest.raises(RuntimeError):
+        await router._route_packet(a_packet(dest=ROOM, src=COMPANION))
+    assert router._first_copies == {}
+    # Nothing was handled, so nothing is remembered: the next copy gets its chance, at once.
+    await asyncio.wait_for(
+        router._route_packet(a_packet(dest=ROOM, src=COMPANION, path=b"\xaa")), timeout=2.0
+    )
+    assert text_helper.process_text_packet.await_count == 2
+    assert router._first_copies == {}
+
+
+# --- With the real engine and the real dispatcher -------------------------------------------
+
+
+class Radio:
+    """A radio that records what is sent on the air."""
+
+    def __init__(self):
+        self.frames = []
+        self.rx_callback = None
+        self.is_connected = True
+        self.is_degraded = False
+
+    def set_rx_callback(self, cb):
+        self.rx_callback = cb
+
+    async def send(self, data: bytes):
+        self.frames.append(bytes(data))
+        return {"ok": True}
+
+
+CONFIG = {
+    "repeater": {"mode": "forward", "cache_ttl": 3600, "send_advert_interval_hours": 0},
+    "mesh": {"unscoped_flood_allow": True, "loop_detect": "off"},
+    "delays": {
+        "tx_delay_factor": 1.0,
+        "direct_tx_delay_factor": 0.5,
+        "local_tx_link_wait_seconds": 0.2,
+    },
+    "duty_cycle": {"max_airtime_per_minute": 3600, "enforcement_enabled": True},
+    "radio": {"spreading_factor": 7, "bandwidth": 62500, "coding_rate": 5, "preamble_length": 16},
+}
+
+
+class RealNode:
+    def __init__(self, bridges):
+        self.radio = Radio()
+        dispatcher = Dispatcher(radio=self.radio, packet_filter=PacketFilter())
+        with (
+            patch("repeater.engine.StorageCollector"),
+            patch("repeater.engine.RepeaterHandler._start_background_tasks"),
+        ):
+            self.engine = RepeaterHandler(CONFIG, dispatcher, US[0], local_hash_bytes=US)
+        self.engine._calculate_tx_delay = lambda packet, snr=0.0: 0.0
+        daemon = a_node(bridges, engine=self.engine)
+        daemon.dispatcher = dispatcher
+        daemon.config = CONFIG
+        self.router = PacketRouter(daemon)
+
+    def stored(self):
+        return [c.args[0] for c in self.engine.storage.record_packet.call_args_list]
+
+    async def settle(self, frames, timeout=3.0):
+        """Wait until that many frames are on the air, then a little more for a frame too many."""
+        deadline = time.monotonic() + timeout
+        while len(self.radio.frames) < frames:
+            assert time.monotonic() < deadline, f"{len(self.radio.frames)} frame(s), not {frames}"
+            await asyncio.sleep(0.005)
+        await asyncio.sleep(0.15)
+        assert len(self.radio.frames) == frames
+
+
+def heard(packet):
+    packet._rssi, packet._snr = -80, 5.0
+    return packet
+
+
+@pytest.mark.asyncio
+async def test_real_engine_a_post_sent_from_here_and_relayed_back_reaches_the_companion_once(
+    caplog,
+):
+    companion = a_bridge()
+    node = RealNode({COMPANION: companion})
+    post = a_packet()  # the room hosted here writes to the companion hosted beside it
+
+    assert await node.router.inject_packet(post, origin_hash=f"0x{ROOM:02x}") is True
+    await node.router._route_packet(node.router.queue.get_nowait())
+    companion.process_received_packet.assert_awaited_once()
+    await node.settle(frames=1)  # the post, on the air once
+
+    with caplog.at_level(logging.WARNING):
+        await node.router._route_packet(heard(a_packet(path=b"\xaa")))  # a neighbour relays it
+    await node.settle(frames=1)  # nothing more on the air
+    companion.process_received_packet.assert_awaited_once()  # and not handed over again
+    assert node.stored()[-1]["drop_reason"] == DropReason.DUPLICATE
+    assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
+
+
+@pytest.mark.asyncio
+async def test_real_engine_a_packet_that_arrived_here_is_not_relayed_when_its_copy_comes():
+    companion = a_bridge()
+    node = RealNode({COMPANION: companion})
+
+    await node.router._route_packet(heard(a_packet()))
+    await node.router._route_packet(heard(a_packet(path=b"\xaa")))
+    await node.settle(frames=0)  # it was for an identity hosted here: neither copy is relayed
+    companion.process_received_packet.assert_awaited_once()
+    assert node.stored()[-1]["drop_reason"] == DropReason.DUPLICATE
+
+
+@pytest.mark.asyncio
+async def test_real_engine_a_packet_for_someone_else_is_still_relayed_once():
+    stranger = a_bridge(authenticates=False)  # shares the one-byte hash, cannot read the packet
+    node = RealNode({COMPANION: stranger})
+
+    await node.router._route_packet(heard(a_packet()))
+    await node.settle(frames=1)  # relayed, as before
+    await node.router._route_packet(heard(a_packet(path=b"\xaa\xbb")))
+    await node.settle(frames=1)  # the copy is not relayed
+    stranger.process_received_packet.assert_awaited_once()  # nor offered a second time
