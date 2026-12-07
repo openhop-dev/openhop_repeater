@@ -25,7 +25,7 @@ from repeater.handler_helpers.acl import (
 from repeater.handler_helpers.path import PathHelper
 from repeater.handler_helpers.mesh_cli import MeshCLI
 from repeater.handler_helpers.protocol_request import ProtocolRequestHelper
-from repeater.handler_helpers.text import CORE_ACCEPTS_ACK_POLICY, TextHelper, _may_ack
+from repeater.handler_helpers.text import TextHelper, _may_ack
 
 # ---------------------------------------------------------------------------
 # Real-crypto collision scaffolding (BUG-053 "try all local candidates").
@@ -992,9 +992,6 @@ async def test_guest_plain_post_earns_no_ack_on_the_wire(permissions, expect_ack
 
     simple_room_server::onPeerDataRecv gives a guest neither storage nor ACK.
     """
-    if not CORE_ACCEPTS_ACK_POLICY:
-        pytest.skip("installed openhop_core has no should_ack_fn hook")
-
     server, sender = _distinct_identities(2)
     acl = ACL()
     client = ClientInfo(Identity(sender.get_public_key()), permissions=permissions)
@@ -1037,11 +1034,6 @@ async def test_flooded_room_post_gets_a_four_byte_server_ack(out_path):
     """simple_room_server: createAck(sha256(data[:5+strlen], client)[:4]),
     flooded with no saved path and direct along it otherwise; never the
     six-byte ACK in a PATH return that a chat node sends."""
-    from repeater.handler_helpers.text import CORE_ACCEPTS_SERVER_ACKS
-
-    if not CORE_ACCEPTS_SERVER_ACKS:
-        pytest.skip("installed openhop_core has no server_acks option")
-
     server, sender = _distinct_identities(2)
     acl = ACL()
     client = ClientInfo(Identity(sender.get_public_key()), permissions=PERM_ACL_READ_WRITE)
@@ -1095,31 +1087,6 @@ async def test_flooded_room_post_gets_a_four_byte_server_ack(out_path):
         assert bytes(acks[0].path) == out_path
 
 
-def test_register_identity_survives_a_core_without_the_ack_hook():
-    """[fails pre-fix] An older core must not take the node off the air.
-
-    Even with a pinned baseline, running against a core that predates
-    should_ack_fn can happen. Passing the argument regardless raises TypeError
-    out of register_identity, which leaves the node with no text handler at all
-    -- a far worse outcome than an ACK it should have withheld.
-    """
-    acl = _FakeACL([_FakeClient(pubkey=bytes([0x35]) + b"x" * 31, shared_secret=b"k" * 32)])
-    helper = TextHelper(
-        identity_manager=MagicMock(), packet_injector=AsyncMock(), acl_dict={0x35: acl}
-    )
-    identity = _FakeId(bytes([0x35]) + b"x" * 31)
-
-    with (
-        patch("repeater.handler_helpers.text.CORE_ACCEPTS_ACK_POLICY", False),
-        patch("repeater.handler_helpers.text.TextMessageHandler") as tmh,
-        patch("repeater.handler_helpers.text.MeshCLI", return_value=MagicMock()),
-    ):
-        helper.register_identity("rep", identity, identity_type="repeater", radio_config={})
-
-    assert "should_ack_fn" not in tmh.call_args.kwargs
-    assert 0x35 in helper.handlers
-
-
 def test_register_identity_hands_the_core_handler_an_ack_policy():
     """The policy has to reach the handler, or none of the above applies.
 
@@ -1140,11 +1107,7 @@ def test_register_identity_hands_the_core_handler_an_ack_policy():
     )
     identity = _FakeId(bytes([0x33]) + b"x" * 31)
 
-    # Pin the capability flag: this test is about what the policy decides, not
-    # about which core happens to be importable, and indexing the kwarg would
-    # KeyError under an older one.
     with (
-        patch("repeater.handler_helpers.text.CORE_ACCEPTS_ACK_POLICY", True),
         patch("repeater.handler_helpers.text.TextMessageHandler") as tmh,
         patch("repeater.handler_helpers.text.MeshCLI", return_value=MagicMock()),
     ):
@@ -1311,10 +1274,6 @@ async def test_send_cli_reply_does_not_log_the_reply_body(caplog):
 
     with (
         caplog.at_level(logging.DEBUG),
-        patch(
-            "openhop_core.protocol.PacketBuilder.create_datagram",
-            return_value=SimpleNamespace(path=bytearray(), path_len=0),
-        ),
         patch("repeater.handler_helpers.text.asyncio.sleep", new_callable=AsyncMock),
     ):
         await helper._send_cli_reply(
@@ -1330,6 +1289,52 @@ async def test_send_cli_reply_does_not_log_the_reply_body(caplog):
 # ---------------------------------------------------------------------------
 # Real-crypto collision integration tests (BUG-053).
 # ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("publish_sender_key", [True, False])
+async def test_text_resolves_the_authenticated_client_on_source_hash_collision(publish_sender_key):
+    local = LocalIdentity()
+    sender = LocalIdentity(seed=b"\x06" * 32)
+    decoy = LocalIdentity(seed=b"\x01" * 32)
+    sender_key, decoy_key = sender.get_public_key(), decoy.get_public_key()
+    assert sender_key != decoy_key and sender_key[0] == decoy_key[0]
+    acl = ACL()
+    client = ClientInfo(Identity(sender_key), permissions=PERM_ACL_ADMIN)
+    acl.clients = {
+        decoy_key: ClientInfo(Identity(decoy_key), permissions=PERM_ACL_READ_WRITE),
+        sender_key: client,
+    }
+    local_hash = local.get_public_key()[0]
+    helper = TextHelper(identity_manager=MagicMock(), acl_dict={local_hash: acl})
+    helper.register_identity("room", local, identity_type="room_server")
+    room = MagicMock()
+    helper.room_servers[local_hash] = room
+    helper._send_cli_reply = AsyncMock()
+    handler_info = helper.handlers[local_hash]
+    core_handler = handler_info["handler"]
+
+    async def handler_without_sender_key(packet):
+        result = await core_handler(packet)
+        packet.decrypted.pop("sender_pubkey", None)
+        return result
+
+    if not publish_sender_key:
+        handler_info["handler"] = handler_without_sender_key
+    packet, _ = PacketBuilder.create_text_message(
+        _SendDest(local.get_public_key()), sender, "get name", txt_type=TXT_TYPE_CLI_DATA
+    )
+
+    with patch.object(
+        helper, "_resolve_sender_client", wraps=helper._resolve_sender_client
+    ) as resolve:
+        assert await helper.process_text_packet(packet) is True
+
+    assert resolve.call_count == (0 if publish_sender_key else 1)
+    room.cli.handle_command.assert_called_once_with(
+        sender_pubkey=sender_key, command="get name", is_admin=True
+    )
+    assert helper._send_cli_reply.await_args.kwargs["sender_client"] is client
 
 
 @pytest.mark.asyncio

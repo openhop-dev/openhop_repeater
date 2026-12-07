@@ -8,13 +8,13 @@ Also handles CLI commands for admin users on the repeater identity.
 
 import asyncio
 import functools
-import inspect
 import logging
 import time
 
 from openhop_core.node.handlers.text import TextMessageHandler
 from openhop_core.protocol import CryptoUtils, Identity
 from openhop_core.protocol.constants import ERR_EVENT_DIAG1
+from openhop_core.protocol.region_map import prepare_flood_reply
 from openhop_core.protocol.text_guard import ReplyEchoGuard
 
 from .acl import PERM_ACL_GUEST, PERM_ACL_ROLE_MASK, is_admin_permissions
@@ -23,55 +23,6 @@ from .room_server import RoomServer
 
 logger = logging.getLogger("TextHelper")
 
-
-def _core_accepts_ack_policy() -> bool:
-    """Does the installed openhop_core's text handler take ``should_ack_fn``?
-
-    Passing an argument an older core does not know raises TypeError from
-    ``register_identity`` -- which would leave the node with no text handler at
-    all, i.e. off the air. Repeater pinning can change over time, so an older
-    core remains an ordinary state to be in, not an error.
-    """
-    try:
-        return "should_ack_fn" in inspect.signature(TextMessageHandler.__init__).parameters
-    except (TypeError, ValueError):  # pragma: no cover - exotic/absent signature
-        return False
-
-
-CORE_ACCEPTS_ACK_POLICY = _core_accepts_ack_policy()
-
-
-def _core_accepts_text_gates() -> bool:
-    """Does the installed core take the MeshCore 1.19 text hooks?"""
-    try:
-        params = inspect.signature(TextMessageHandler.__init__).parameters
-    except (TypeError, ValueError):  # pragma: no cover
-        return False
-    return {"plaintext_gate_fn", "plaintext_veto_fn", "on_invalid_text_fn"} <= set(params)
-
-
-CORE_ACCEPTS_TEXT_GATES = _core_accepts_text_gates()
-
-
-def _core_accepts_server_acks() -> bool:
-    """Does the installed core build firmware's 4-byte server ACK?"""
-    try:
-        return "server_acks" in inspect.signature(TextMessageHandler.__init__).parameters
-    except (TypeError, ValueError):  # pragma: no cover
-        return False
-
-
-CORE_ACCEPTS_SERVER_ACKS = _core_accepts_server_acks()
-
-
-def _core_defers_acks() -> bool:
-    """May ``should_ack_fn`` answer later, with an awaitable?"""
-    from openhop_core.node.handlers import text as core_text
-
-    return hasattr(core_text, "ACK_GATE_TIMEOUT_S")
-
-
-CORE_DEFERS_ACKS = _core_defers_acks()
 
 # A room post's ACK waits for its store; an answer nobody gives expires here.
 ROOM_POST_ACK_GATE_TTL_S = 15.0
@@ -280,37 +231,20 @@ class TextHelper:
         # Create a contacts wrapper from this identity's ACL
         acl_contacts = self._create_acl_contacts_wrapper(identity_acl)
 
-        # Create TextMessageHandler for this identity
-        handler_kwargs = {
-            "local_identity": identity,
-            "contacts": acl_contacts,
-            "log_fn": self.log_fn,
-            "send_packet_fn": self._send_packet,
-            "radio_config": radio_config,
-        }
-        if CORE_ACCEPTS_TEXT_GATES:
-            guard = ReplyEchoGuard()
-            self._echo_guards[hash_byte] = guard
-            handler_kwargs["plaintext_gate_fn"] = self._make_text_gate(hash_byte, identity_type)
-            handler_kwargs["on_invalid_text_fn"] = functools.partial(
-                self._note_invalid_text, hash_byte
-            )
-            handler_kwargs["plaintext_veto_fn"] = functools.partial(self._is_own_reply, guard)
-        if CORE_ACCEPTS_ACK_POLICY:
-            # The handler's own rule is BaseChatMesh's, which over-answers for a
-            # server: without this, a signed post, a non-admin command or a
-            # guest's post is ACKed there and only then refused here.
-            handler_kwargs["should_ack_fn"] = self._make_ack_policy(hash_byte, identity_type)
-        else:
-            logger.warning(
-                "openhop_core's text handler takes no should_ack_fn: it will "
-                "acknowledge messages this server then refuses. Upgrade openhop_core."
-            )
-        if CORE_ACCEPTS_SERVER_ACKS:
-            # Firmware servers ACK a post or legacy command with 4 bytes along
-            # the saved return path, not a chat node's PATH return.
-            handler_kwargs["server_acks"] = True
-        handler = TextMessageHandler(**handler_kwargs)
+        guard = ReplyEchoGuard()
+        self._echo_guards[hash_byte] = guard
+        handler = TextMessageHandler(
+            local_identity=identity,
+            contacts=acl_contacts,
+            log_fn=self.log_fn,
+            send_packet_fn=self._send_packet,
+            radio_config=radio_config,
+            plaintext_gate_fn=self._make_text_gate(hash_byte, identity_type),
+            on_invalid_text_fn=functools.partial(self._note_invalid_text, hash_byte),
+            plaintext_veto_fn=functools.partial(self._is_own_reply, guard),
+            should_ack_fn=self._make_ack_policy(hash_byte, identity_type),
+            server_acks=True,
+        )
 
         # Register by dest hash
         hash_byte = identity.get_public_key()[0]
@@ -471,12 +405,7 @@ class TextHelper:
                 logger.error(f"Cannot start room server '{name}': no event loop available")
 
     def _client_by_pubkey(self, identity_hash: int, pubkey: bytes):
-        """The ACL client for an already-authenticated public key.
-
-        Core hands the ACK policy the key it actually decrypted with, so this
-        is an exact lookup rather than the hash-collision search
-        ``_resolve_sender_client`` has to do from the wire.
-        """
+        """Look up an authenticated sender by full key in this identity's ACL."""
         identity_acl = self.acl_dict.get(identity_hash)
         if not identity_acl:
             return None
@@ -537,7 +466,6 @@ class TextHelper:
                 return False
             if (
                 identity_type == "room_server"
-                and CORE_DEFERS_ACKS
                 and txt_type == TXT_TYPE_PLAIN
                 and sender_timestamp is not None
             ):
@@ -699,7 +627,11 @@ class TextHelper:
                 )
                 return
 
-            sender_client = self._resolve_sender_client(dest_hash, src_hash, packet)
+            sender_pubkey = packet.decrypted.get("sender_pubkey")
+            if sender_pubkey is not None:
+                sender_client = self._client_by_pubkey(dest_hash, sender_pubkey)
+            else:
+                sender_client = self._resolve_sender_client(dest_hash, src_hash, packet)
             previous_watermark = getattr(sender_client, "last_timestamp", None)
 
             # Firmware checks the type, then the replay watermark, and only then
@@ -1104,26 +1036,6 @@ class TextHelper:
 
         return None
 
-    @staticmethod
-    def _scope_flood_reply(reply_packet, request_packet) -> None:
-        """sendFloodReply(reply, delay, packet->getPathHashSize()): a flooded
-        reply keeps the request's scope and path hash width, so it travels
-        the region the request came from rather than the node default."""
-        from openhop_core.protocol import PathUtils
-        from openhop_core.protocol.region_map import apply_reply_scope
-
-        in_path_len = getattr(request_packet, "path_len", 0) or 0
-        hash_size = (
-            PathUtils.get_path_hash_size(in_path_len)
-            if PathUtils.is_valid_path_len(in_path_len)
-            else 1
-        )
-        try:
-            reply_packet.apply_path_hash_mode(hash_size - 1, mark_applied=True)
-        except (AttributeError, TypeError) as e:  # pragma: no cover - older core
-            logger.debug(f"CLI reply keeps the default hash width: {e}")
-        apply_reply_scope(reply_packet, request_packet)
-
     async def _send_cli_reply(
         self,
         original_packet,
@@ -1222,7 +1134,7 @@ class TextHelper:
             )
 
             if route_type == "flood":
-                self._scope_flood_reply(reply_packet, original_packet)
+                prepare_flood_reply(reply_packet, original_packet)
 
             # Add path for direct routing if available from PATH packets
             if client.out_path_len >= 0 and len(client.out_path) > 0:

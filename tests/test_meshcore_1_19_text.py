@@ -8,7 +8,6 @@ from openhop_core.protocol.text_guard import ReplyEchoGuard
 
 from repeater.handler_helpers.mesh_cli import CLI_REPLY_TEXT_MAX, MeshCLI, _cut_utf8_text
 from repeater.handler_helpers.text import (
-    CORE_ACCEPTS_TEXT_GATES,
     TXT_TYPE_CLI_DATA,
     TXT_TYPE_PLAIN,
     TXT_TYPE_SIGNED_PLAIN,
@@ -22,10 +21,6 @@ def _helper(client=None):
     helper._echo_guards = {}
     helper._client_by_pubkey = lambda _h, _pk: client
     return helper
-
-
-def test_core_offers_the_text_gates():
-    assert CORE_ACCEPTS_TEXT_GATES
 
 
 def test_repeater_gate_admits_only_admin_supported_types():

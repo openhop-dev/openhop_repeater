@@ -12,7 +12,7 @@ from openhop_core.protocol.packet_builder import PacketBuilder
 
 from repeater.handler_helpers.acl import ACL, PERM_ACL_READ_WRITE, ClientInfo
 from repeater.handler_helpers.room_server import RoomServer
-from repeater.handler_helpers.text import CORE_DEFERS_ACKS, TextHelper
+from repeater.handler_helpers.text import TextHelper
 
 from .test_handler_helpers_path_protocol_text import (
     _FakeACL,
@@ -75,8 +75,6 @@ async def test_a_post_the_room_could_not_store_is_not_acked_and_its_resend_is_ne
     """[fails pre-fix] simple_room_server adds the post, then ACKs it. A store
     that fails must not confirm delivery, and the sender's resend (same
     timestamp) must be stored rather than taken as a retry of a kept post."""
-    if not CORE_DEFERS_ACKS:
-        pytest.skip("installed openhop_core cannot defer an ACK")
     add_post = AsyncMock(side_effect=[False, True])
     server, sender, client, helper, injector, room = _room_setup(add_post)
 
@@ -93,8 +91,6 @@ async def test_a_post_the_room_could_not_store_is_not_acked_and_its_resend_is_ne
 
 @pytest.mark.asyncio
 async def test_a_stored_post_and_its_retry_are_both_acked():
-    if not CORE_DEFERS_ACKS:
-        pytest.skip("installed openhop_core cannot defer an ACK")
     add_post = AsyncMock(return_value=True)
     server, sender, client, helper, injector, room = _room_setup(add_post)
 
