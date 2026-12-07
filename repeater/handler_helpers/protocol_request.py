@@ -22,6 +22,7 @@ from openhop_core.node.handlers.protocol_request import (
     SERVER_RESPONSE_DELAY_MS,
     ProtocolRequestHandler,
 )
+from openhop_core.protocol import PathUtils
 from openhop_core.protocol.cayenne_lpp import (
     TELEM_CHANNEL_SELF,
     encode_barometric_pressure,
@@ -31,11 +32,22 @@ from openhop_core.protocol.cayenne_lpp import (
     encode_temperature,
     encode_voltage,
 )
-from openhop_core.protocol.constants import TELEM_PERM_ENVIRONMENT
+from openhop_core.protocol.constants import (
+    CIPHER_BLOCK_SIZE,
+    CIPHER_MAC_SIZE,
+    MAX_PACKET_PAYLOAD,
+    TELEM_PERM_ENVIRONMENT,
+)
 
 from repeater import telemetry_subscriptions
 
 logger = logging.getLogger("ProtocolRequestHelper")
+
+_ACCESS_LIST_ENTRY_SIZE = 7
+_RESPONSE_TAG_SIZE = 4
+# Two address bytes and the MAC sit outside the block-aligned plaintext.
+_DATAGRAM_CIPHER_BLOCKS = (MAX_PACKET_PAYLOAD - 2 - CIPHER_MAC_SIZE) // CIPHER_BLOCK_SIZE
+_ACCESS_LIST_MAX_DATA = _DATAGRAM_CIPHER_BLOCKS * CIPHER_BLOCK_SIZE - _RESPONSE_TAG_SIZE
 
 # Counters that ``clear stats`` resets for one identity (firmware clearStats:
 # radio, Dispatcher and duplicate-table counters; air time and uptime stay).
@@ -287,10 +299,14 @@ class ProtocolRequestHelper:
                 noise_floor = int(cached() or 0)
             else:
                 noise_floor = int(getattr(self.radio, "get_noise_floor", lambda: 0)() or 0)
-            if callable(getattr(self.radio, "get_last_rssi", None)):
-                last_rssi = int(self.radio.get_last_rssi() or -120)
-            else:
-                last_rssi = int(getattr(self.radio, "last_rssi", -120) or -120)
+            get_rssi = getattr(self.radio, "get_last_rssi", None)
+            rssi = get_rssi() if callable(get_rssi) else getattr(self.radio, "last_rssi", None)
+            try:
+                last_rssi = int(rssi or -120)
+            except (TypeError, ValueError, OverflowError):
+                last_rssi = -120
+            if last_rssi <= -200:
+                last_rssi = -120
             if callable(getattr(self.radio, "get_last_snr", None)):
                 last_snr = int((self.radio.get_last_snr() or 0) * 4)
             else:
@@ -638,9 +654,9 @@ class ProtocolRequestHelper:
     def _make_handle_get_access_list(self, identity_acl, admins_only: bool = False):
         """Create a closure for GET_ACCESS_LIST bound to a specific identity ACL."""
 
-        def _handler(client, timestamp: int, req_data: bytes):
+        def _handler(client, timestamp: int, req_data: bytes, *, packet=None):
             return self._handle_get_access_list(
-                client, timestamp, req_data, identity_acl, admins_only=admins_only
+                client, timestamp, req_data, identity_acl, admins_only=admins_only, packet=packet
             )
 
         return _handler
@@ -652,6 +668,8 @@ class ProtocolRequestHelper:
         req_data: bytes,
         identity_acl,
         admins_only: bool = False,
+        *,
+        packet=None,
     ):
         """Return ACL entries: [pub_key_prefix(6) + permissions(1)] per client.
 
@@ -666,8 +684,22 @@ class ProtocolRequestHelper:
             logger.debug("GET_ACCESS_LIST: reserved bytes non-zero, ignoring")
             return None
 
+        max_data = _ACCESS_LIST_MAX_DATA
+        if packet is not None and packet.is_route_flood():
+            path_len = (
+                PathUtils.get_path_byte_len(packet.path_len)
+                if PathUtils.is_valid_path_len(packet.path_len)
+                else 0
+            )
+            # Match create_path_return's combined path and extra-data limit.
+            max_data = (
+                MAX_PACKET_PAYLOAD - 2 - CIPHER_BLOCK_SIZE - 5 - path_len - _RESPONSE_TAG_SIZE
+            )
+
         result = bytearray()
         for ci in identity_acl.get_all_clients():
+            if len(result) + _ACCESS_LIST_ENTRY_SIZE > max_data:
+                break
             if admins_only and not ci.is_admin():
                 continue  # simple_room_server lists admins only
             if ci.permissions == 0:
@@ -679,7 +711,9 @@ class ProtocolRequestHelper:
             result.extend(pubkey[:6])  # 6-byte pub_key prefix
             result.append(ci.permissions & 0xFF)
 
-        logger.debug("GET_ACCESS_LIST: returning %d entries", len(result) // 7)
+        logger.debug(
+            "GET_ACCESS_LIST: returning %d entries", len(result) // _ACCESS_LIST_ENTRY_SIZE
+        )
         return bytes(result)
 
     def _handle_get_neighbours(self, client, timestamp: int, req_data: bytes):

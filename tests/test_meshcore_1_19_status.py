@@ -7,20 +7,22 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from openhop_core.node.handlers.protocol_request import (
+    REQ_TYPE_GET_ACCESS_LIST,
     REQ_TYPE_GET_NEIGHBOURS,
     REQ_TYPE_GET_STATUS,
     REQ_TYPE_KEEP_ALIVE,
 )
-from openhop_core.protocol import LocalIdentity
-from openhop_core.protocol.constants import ERR_EVENT_DIAG1
+from openhop_core.node.handlers.protocol_response import ProtocolResponseHandler
+from openhop_core.protocol import Identity, LocalIdentity, Packet, PacketBuilder
+from openhop_core.protocol.constants import ERR_EVENT_DIAG1, MAX_PACKET_PAYLOAD
 from openhop_core.protocol.crypto import CryptoUtils
 
-from repeater.handler_helpers.acl import ClientInfo
+from repeater.handler_helpers.acl import ACL, PERM_ACL_ADMIN, PERM_ACL_READ_WRITE, ClientInfo
 from repeater.handler_helpers.mesh_cli import MeshCLI
 from repeater.handler_helpers.protocol_request import ProtocolRequestHelper
 from repeater.handler_helpers.room_server import RoomServer
 
-from .test_handler_helpers_path_protocol_text import _status_engine, _status_radio
+from .test_handler_helpers_path_protocol_text import _SendDest, _status_engine, _status_radio
 
 
 def _helper(engine=None, room=None):
@@ -48,6 +50,28 @@ def test_queue_length_comes_from_the_engine():
     helper = _helper(_status_engine(pending_tx_count=3))
     data = bytes(helper._handle_get_status(None, 0, b"", hash_byte=1))
     assert struct.unpack_from("<H", data, 2)[0] == 3
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("use_getter", [True, False])
+@pytest.mark.parametrize(
+    "reading,expected", [(-999, -120), (-200, -120), ("unknown", -120), (-199, -199)]
+)
+async def test_status_reply_with_unknown_rssi_is_decoded(use_getter, reading, expected):
+    helper = _helper()
+    if use_getter:
+        helper.radio = SimpleNamespace(get_last_rssi=lambda: reading)
+    else:
+        helper.radio = SimpleNamespace(last_rssi=reading)
+    handler, _ = _register(helper, "repeater")
+
+    reply = await handler._handle_request(None, 1, REQ_TYPE_GET_STATUS, b"")
+
+    parser = ProtocolResponseHandler(MagicMock(), handler.local_identity, None)
+    stats = parser._parse_stats_response(reply)
+    assert stats is not None
+    assert stats["type"] == "stats"
+    assert stats["raw"]["last_rssi"] == expected
 
 
 def test_clear_stats_restarts_counters_and_flags_for_one_identity():
@@ -108,6 +132,50 @@ def test_room_access_list_has_admins_only():
 
     out = handler(admin, 0, b"\x00\x00")
     assert out == admin.id.get_public_key()[:6] + bytes([0x03])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("identity_type", ["repeater", "room_server"])
+@pytest.mark.parametrize("route,entry_count", [("direct", 24), ("flood", 22)])
+async def test_large_access_list_fits_the_reply(identity_type, route, entry_count):
+    helper = _helper()
+    server, sender = LocalIdentity(), LocalIdentity()
+    server_hash = server.get_public_key()[0]
+    acl = ACL()
+    admins = [ClientInfo(sender, permissions=PERM_ACL_ADMIN)]
+    admins.extend(ClientInfo(LocalIdentity(), permissions=PERM_ACL_ADMIN) for _ in range(29))
+    member = ClientInfo(LocalIdentity(), permissions=PERM_ACL_READ_WRITE)
+    clients = [member, *admins] if identity_type == "room_server" else admins
+    acl.clients = {client.id.get_public_key(): client for client in clients}
+    secret = Identity(sender.get_public_key()).calc_shared_secret(server.get_private_key())
+    admins[0].shared_secret = secret
+    helper.acl_dict = {server_hash: acl}
+    helper.register_identity("x", server, identity_type=identity_type)
+    request, tag = PacketBuilder.create_protocol_request(
+        _SendDest(server.get_public_key()),
+        sender,
+        REQ_TYPE_GET_ACCESS_LIST,
+        b"\x00\x00",
+        route_type=route,
+    )
+    if route == "flood":
+        request.set_path(b"\xaa\xbb", 2)
+
+    result = await helper.handlers[server_hash]["handler"](request)
+
+    assert result.response is not None
+    assert result.response.payload_len <= MAX_PACKET_PAYLOAD
+    reply = Packet()
+    assert reply.read_from(result.response.write_to())
+    data = CryptoUtils.mac_then_decrypt(secret[:16], secret, bytes(reply.payload[2:]))
+    assert data is not None
+    if route == "flood":
+        assert data[:3] == b"\x02\xaa\xbb"
+        data = data[4:]  # PATH length, path and extra type
+    expected = b"".join(
+        admin.id.get_public_key()[:6] + bytes([admin.permissions]) for admin in admins[:entry_count]
+    )
+    assert data.rstrip(b"\x00") == struct.pack("<I", tag) + expected
 
 
 def test_accepted_room_request_resets_push_failures():
