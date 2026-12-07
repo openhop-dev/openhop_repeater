@@ -219,11 +219,11 @@ def test_failed_save_of_a_new_password_removes_it():
     assert "ro_password" not in cfg["repeater"]["security"]
 
 
-@pytest.mark.parametrize("value", ["-1", "9.5", "abc", "nan", "inf", "1e999", ""])
+@pytest.mark.parametrize("value", ["-1", "99.5", "100", "abc", "nan", "inf", "1e999", ""])
 def test_af_out_of_range(value):
     cli, cfg = _cli()
     assert _run(cli, f"set af {value}".rstrip()) in (
-        "ERROR: af must be 0-9",
+        "ERROR: af must be 0-99",
         "Error: Missing value",
     )
     assert cfg["repeater"]["airtime_factor"] == 1.0
@@ -232,7 +232,7 @@ def test_af_out_of_range(value):
 
 @pytest.mark.parametrize(
     "value, max_airtime",
-    [("0", 60000), ("1", 30000), ("9", 6000), ("2.5x", 17143), (" .5", 40000)],
+    [("0", 60000), ("1", 30000), ("9", 6000), ("99", 600), ("2.5x", 17143), (" .5", 40000)],
 )
 def test_af_in_range(value, max_airtime):
     cli, cfg = _cli()
@@ -240,6 +240,13 @@ def test_af_in_range(value, max_airtime):
     assert cfg["duty_cycle"]["max_airtime_per_minute"] == max_airtime
     assert cfg["repeater"]["airtime_factor"] == 1.0
     cli.config_manager.live_update_daemon.assert_called_once_with(["duty_cycle"])
+
+
+def test_af_round_trips_the_default_budget():
+    cli, _ = _cli()
+    assert _run(cli, "get af") == "> 15.67"
+    assert _run(cli, "set af 15.67") == "OK"
+    assert _run(cli, "get af") == "> 15.67"
 
 
 def test_dutycycle_get_and_set():

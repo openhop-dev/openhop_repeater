@@ -484,7 +484,7 @@ class MeshCLI:
                 "  set radio <f> <bw> <sf> <cr>  Set radio (restart required)\n"
                 "  set freq <mhz>         Set frequency (restart required)\n"
                 "  set tx <power>         Set TX power\n"
-                "  set af <factor>        Airtime factor (0-9)\n"
+                "  set af <factor>        Airtime factor (0-99)\n"
                 "  set dutycycle <pct>    Duty cycle 1-100 (sets TX budget)\n"
                 "  set repeat on|off      Enable/disable repeating\n"
                 "  set lat <deg>          Latitude\n"
@@ -979,8 +979,8 @@ class MeshCLI:
         try:
             if key == "af":
                 af = _leading_float(value)
-                if af is None or not math.isfinite(af) or af < 0 or af > 9:
-                    return "ERROR: af must be 0-9"
+                if af is None or not math.isfinite(af) or af < 0 or af > 99:
+                    return "ERROR: af must be 0-99"
                 if not self._save_setting(
                     self.config.setdefault("duty_cycle", {}),
                     "max_airtime_per_minute",
