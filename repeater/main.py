@@ -1,5 +1,6 @@
 import asyncio
 import functools
+import json
 import logging
 import os
 import signal
@@ -1676,14 +1677,61 @@ class RepeaterDaemon:
     def _periodic_advert_due(self, stream_key: str, interval_hours: int, now: float) -> bool:
         """Return True when this stream should send now.
 
-        Streams start their cadence at daemon start, matching the historical
-        repeater timer behavior (first periodic advert after one full interval).
+        A stream that has never been seen starts its cadence now (first periodic
+        advert after one full interval). The cadence is kept across restarts.
         """
         if interval_hours <= 0:
             return False
         interval_seconds = float(interval_hours) * 3600.0
-        last_sent = self._periodic_advert_last_sent.setdefault(stream_key, now)
+        last_sent = self._periodic_advert_last_sent.get(stream_key)
+        if last_sent is None:
+            # First look at this stream since the daemon started: pick the cadence up where
+            # the previous run left it. Without this, a daemon restarted more often than the
+            # interval (updates, watchdog, config pushes) never sends a periodic advert.
+            saved = self._load_periodic_advert_state().get(stream_key)
+            last_sent = saved if isinstance(saved, (int, float)) and 0 < saved <= now else now
+            self._periodic_advert_last_sent[stream_key] = float(last_sent)
+            if last_sent == now:
+                self._save_periodic_advert_state()
         return (now - last_sent) >= interval_seconds
+
+    def _periodic_advert_state_path(self) -> "str | None":
+        storage_dir = self._companion_storage_dir()
+        return os.path.join(storage_dir, "periodic_adverts.json") if storage_dir else None
+
+    def _load_periodic_advert_state(self) -> dict:
+        """Last send time of each periodic advert stream, kept across restarts."""
+        cached = getattr(self, "_periodic_advert_saved", None)
+        if cached is not None:
+            return cached
+        state: dict = {}
+        path = self._periodic_advert_state_path()
+        if path:
+            try:
+                with open(path, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                if isinstance(data, dict):
+                    state = {
+                        str(k): float(v) for k, v in data.items() if isinstance(v, (int, float))
+                    }
+            except FileNotFoundError:
+                pass
+            except (OSError, ValueError) as exc:
+                logger.warning("Periodic advert state unreadable (%s): starting a new cadence", exc)
+        self._periodic_advert_saved = state
+        return state
+
+    def _save_periodic_advert_state(self) -> None:
+        path = self._periodic_advert_state_path()
+        if not path:
+            return
+        try:
+            tmp = path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(self._periodic_advert_last_sent, f)
+            os.replace(tmp, path)
+        except OSError as exc:
+            logger.debug("Periodic advert state not saved: %s", exc)
 
     async def _send_room_server_advert(
         self,
@@ -1858,6 +1906,7 @@ class RepeaterDaemon:
 
             stream_key = item["key"]
             self._periodic_advert_last_sent[stream_key] = time.time()
+            self._save_periodic_advert_state()
             try:
                 ok = await item["sender"]()
                 if ok:
