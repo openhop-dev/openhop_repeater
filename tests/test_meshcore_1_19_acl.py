@@ -69,9 +69,29 @@ def test_login_order_is_admin_then_read_only_then_guest():
     assert _login(acl, LocalIdentity(), "same", 1) == (True, PERM_ACL_READ_ONLY)
 
 
-def test_unset_read_only_password_matches_nothing():
-    acl = _acl(ro_password="", guest_password="guestpw")
+@pytest.mark.parametrize("stored", [None, ""])
+def test_unset_passwords_match_nothing_and_keep_blank_guest_login(stored):
+    acl = _acl(admin_password=stored, guest_password=stored, ro_password=stored)
     assert _login(acl, LocalIdentity(), "ropw", 1) == (False, 0)
+    assert _login(acl, LocalIdentity(), "", 1) == (True, PERM_ACL_GUEST)
+
+
+@pytest.mark.parametrize(
+    "field, room, role",
+    [
+        ("admin_password", False, PERM_ACL_ADMIN),
+        ("ro_password", False, PERM_ACL_READ_ONLY),
+        ("guest_password", False, PERM_ACL_GUEST),
+        ("admin_password", True, PERM_ACL_ADMIN),
+        ("guest_password", True, PERM_ACL_READ_WRITE),
+    ],
+)
+def test_non_ascii_login_passwords(field, room, role):
+    password = "mot-de-pässé"
+    acl = _acl(**{field: password}, allow_read_only=False)
+    config = {**ROOM, "settings": {**ROOM["settings"], field: password}} if room else None
+    assert _login(acl, LocalIdentity(), "mot-de-passe", 1, config) == (False, 0)
+    assert _login(acl, LocalIdentity(), password, 1, config) == (True, role)
 
 
 def test_a_long_read_only_password_matches_what_a_companion_sends():

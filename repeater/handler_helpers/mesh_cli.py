@@ -11,6 +11,7 @@ import openhop_core
 from repeater import __version__ as repeater_version
 from repeater.config import AGC_RESET_INTERVAL_MAX_SEC, agc_reset_interval_error
 from repeater.config_manager import _CONFIG_WRITE_LOCK
+from repeater.passwords import password_matches
 
 # _save_setting: saved, but the live repeater ACL still checks the old password.
 _NOT_ACTIVE = object()
@@ -631,9 +632,9 @@ class MeshCLI:
             return "Error: Password cannot be empty"
 
         def check(security):
-            ro = security.get("ro_password") or ""
-            if _pw15(new_password) == _pw15(security.get("guest_password")) or (
-                ro and _pw15(new_password) == _pw15(ro)
+            password = _pw15(new_password)
+            if password_matches(password, _pw15(security.get("guest_password"))) or (
+                password_matches(password, _pw15(security.get("ro_password")))
             ):
                 return "Error, must differ from guest and ro passwords"
             return None
@@ -755,9 +756,10 @@ class MeshCLI:
         value = _pw15(value).decode("utf-8", errors="ignore")
 
         def check(settings):
-            if value and (
-                _pw15(value) == _pw15(settings.get("admin_password"))
-                or _pw15(value) == _pw15(settings.get("guest_password"))
+            password = _pw15(value)
+            if password and (
+                password_matches(password, _pw15(settings.get("admin_password")))
+                or password_matches(password, _pw15(settings.get("guest_password")))
             ):
                 return "Error, must differ from admin and guest passwords"
             return None
@@ -1102,9 +1104,10 @@ class MeshCLI:
             elif key == "guest.password":
 
                 def check(security):
-                    if value and (
-                        _pw15(value) == _pw15(security.get("admin_password"))
-                        or _pw15(value) == _pw15(security.get("ro_password"))
+                    password = _pw15(value)
+                    if password and (
+                        password_matches(password, _pw15(security.get("admin_password")))
+                        or password_matches(password, _pw15(security.get("ro_password")))
                     ):
                         return "Error, must differ from admin and ro passwords"
                     return None

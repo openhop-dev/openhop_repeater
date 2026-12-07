@@ -36,6 +36,7 @@ from repeater.modem_config import (
     normalize_modem_config,
     redact_modem_tokens_in_place,
 )
+from repeater.passwords import password_matches
 from repeater.policy_engine import PolicyEngine
 from repeater.service_utils import get_buildroot_image_info
 from repeater.utils_packet import create_scoped_advert_packet, resolve_advert_location
@@ -6752,7 +6753,7 @@ class APIEndpoints:
             if identity_type == "room_server":
                 admin_pw = settings.get("admin_password")
                 guest_pw = settings.get("guest_password")
-                if admin_pw and guest_pw and admin_pw == guest_pw:
+                if admin_pw and password_matches(admin_pw, guest_pw):
                     return self._error("admin_password and guest_password must be different")
                 interval_error = _validate_room_server_advert_intervals(settings)
                 if interval_error:
@@ -7223,7 +7224,7 @@ class APIEndpoints:
                 # Validate passwords are different if both are now set
                 admin_pw = identity["settings"].get("admin_password")
                 guest_pw = identity["settings"].get("guest_password")
-                if admin_pw and guest_pw and admin_pw == guest_pw:
+                if admin_pw and password_matches(admin_pw, guest_pw):
                     return refuse("admin_password and guest_password must be different")
 
             # Save to config

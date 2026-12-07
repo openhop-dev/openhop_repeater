@@ -6,6 +6,8 @@ from typing import Callable, Dict, List, Optional
 from openhop_core.protocol import Identity
 from openhop_core.protocol.constants import PUB_KEY_SIZE
 
+from repeater.passwords import password_matches
+
 # ACL roles come from openhop_core, which mirrors firmware
 # ``src/helpers/ClientACL.h``: the role is the LOW TWO BITS of the permissions
 # byte and ADMIN is 3 — it is not "the 0x02 bit".
@@ -882,14 +884,14 @@ class ACL:
         logger.debug(
             f"Admin pwd len={len(admin_pwd) if admin_pwd else 0}, Guest pwd len={len(guest_pwd) if guest_pwd else 0}"
         )
-        if admin_pwd and password == admin_pwd:
+        if password_matches(password, admin_pwd):
             permissions = PERM_ACL_ADMIN
             logger.info(f"Admin password validated for '{target_identity_name or 'unknown'}'")
-        elif not is_room_server and self.ro_password and password == self.ro_password:
+        elif not is_room_server and password_matches(password, self.ro_password):
             # MeshCore 1.19 repeater: admin, then read-only, then guest.
             permissions = PERM_ACL_READ_ONLY
             logger.info(f"Read-only password validated for '{target_identity_name or 'unknown'}'")
-        elif guest_pwd and password == guest_pwd:
+        elif password_matches(password, guest_pwd):
             # Firmware splits the guest password by server type. simple_repeater
             # grants GUEST (may fetch base telemetry, may not change settings);
             # simple_room_server grants READ_WRITE (may post and read messages).

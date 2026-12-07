@@ -10,6 +10,8 @@ import time
 
 import cherrypy
 
+from repeater.passwords import password_matches
+
 from .auth.middleware import require_auth
 
 logger = logging.getLogger(__name__)
@@ -362,7 +364,7 @@ class AuthEndpoints:
                     len(config_password),
                 )
 
-            if username == "admin" and password == config_password:
+            if username == "admin" and password_matches(password, config_password):
                 self._login_throttle.register_success(client_ip, username)
                 # Create JWT token
                 token = self.jwt_handler.create_jwt(username, client_id)
@@ -606,7 +608,7 @@ class AuthEndpoints:
                     "utf-8"
                 )
 
-            if current_password != config_password:
+            if not password_matches(current_password, config_password):
                 cherrypy.response.status = 401
                 return json.dumps(
                     {"success": False, "error": "Current password is incorrect"}

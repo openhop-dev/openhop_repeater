@@ -172,6 +172,22 @@ def test_login_paths(cp_ctx):
     assert out["success"] is False
 
 
+@pytest.mark.parametrize("stored", ["mot-de-pässé", None, ""])
+def test_web_login_with_non_ascii_or_unset_password(cp_ctx, stored):
+    auth = AuthEndpoints(
+        config={"repeater": {"security": {"admin_password": stored}}},
+        jwt_handler=_jwt_handler(ok=True),
+        token_manager=_token_mgr(),
+    )
+    cp_ctx(
+        method="POST",
+        body=json.dumps(
+            {"username": "admin", "password": "mot-de-pässé", "client_id": "abc"}
+        ).encode(),
+    )
+    assert json.loads(auth.login())["success"] is bool(stored)
+
+
 def test_login_throttle_backoff(cp_ctx):
     class FakeClock:
         def __init__(self):
@@ -291,7 +307,7 @@ def test_refresh_paths(cp_ctx):
 
 
 def test_change_password_paths(cp_ctx):
-    config = {"repeater": {"security": {"admin_password": "old-password"}}}
+    config = {"repeater": {"security": {"admin_password": "ancien-pässé"}}}
     auth = AuthEndpoints(
         config=config,
         jwt_handler=_jwt_handler(ok=True),
@@ -327,7 +343,7 @@ def test_change_password_paths(cp_ctx):
     _req, _resp, cfg = cp_ctx(
         method="POST",
         headers={"Authorization": "Bearer ok"},
-        body=json.dumps({"current_password": "old-password", "new_password": "short"}).encode(),
+        body=json.dumps({"current_password": "ancien-pässé", "new_password": "short"}).encode(),
     )
     cfg["jwt_handler"] = _jwt_handler(ok=True)
     cfg["token_manager"] = _token_mgr()
@@ -352,7 +368,7 @@ def test_change_password_paths(cp_ctx):
         method="POST",
         headers={"Authorization": "Bearer ok"},
         body=json.dumps(
-            {"current_password": "old-password", "new_password": "new-password"}
+            {"current_password": "ancien-pässé", "new_password": "new-password"}
         ).encode(),
     )
     cfg["jwt_handler"] = _jwt_handler(ok=True)
