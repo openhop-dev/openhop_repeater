@@ -193,6 +193,20 @@ including controls. Write scope is still required independently. Limits include
 See [the canonical configuration example](../config.yaml.example) and OpenAPI
 for defaults/bounds. There is no `mcp.auth` selector or OAuth client/grant schema.
 
+`401 invalid_token` means the token was checked and refused. When the check
+itself could not be made (busy workers or token storage), the answer is a
+retryable `503 temporarily_unavailable`; a client should keep its token.
+
+`tools/list` is about 22 KiB for a read-only token and 40 KiB for a read/write
+token. When one page would exceed `max_response_bytes`, the list is returned in
+pages with the standard MCP `nextCursor`; clients must follow it to see every
+tool. The largest single definition is about 9 KiB, so a smaller limit still
+answers `503 response_too_large` for that page.
+
+Browser clients on an allowed origin may send `Authorization`, `Content-Type`,
+`MCP-Protocol-Version`, `Mcp-Method` and `Mcp-Name`; a preflight naming any
+other request header is refused.
+
 Token hashes and private store anchors live in `storage.storage_dir/mcp`, outside
 YAML. Preserve the complete authority with its ownership/modes when backing up;
 copying only a database or recreating lost keys is not a credential recovery.

@@ -36,11 +36,25 @@ class MCPService:
         self._resource_close_failed = False
         self._accepting = True
         self.activity_buffer = None
+        limits = settings.limits
+        rpc_capacity = limits.max_concurrent_calls + limits.max_pending_calls
+        # Every admitted RPC may wait for one token decision. A full lane is a
+        # retryable 503 at the edge, and must not be reachable below RPC capacity.
         self.auth_lane = WorkerLane(
-            settings.limits.max_concurrent_auth_requests,
-            0,
-            settings.limits.auth_request_timeout_seconds,
+            limits.max_concurrent_auth_requests,
+            rpc_capacity,
+            limits.auth_request_timeout_seconds,
             name="mcp-auth",
+            stop_requested=lambda: bool(daemon._stop_requested),
+        )
+        # History is recorded before Host/peer/capacity admission, and a control
+        # waits here for its durable barrier. It has its own workers and finite
+        # queue: request noise or slow storage can fill this lane, never auth.
+        self.activity_lane = WorkerLane(
+            limits.max_concurrent_auth_requests,
+            2 * rpc_capacity,
+            limits.auth_request_timeout_seconds,
+            name="mcp-activity",
             stop_requested=lambda: bool(daemon._stop_requested),
         )
 
@@ -86,10 +100,12 @@ class MCPService:
             await self.auth_lane.run(bind)
             self._check_startup()
             failure_reason = "startup_failed"
+            # Resolve the operator's storage root once. It may live behind a link
+            # (for example off an SD card); only the MCP leaves below must not.
             directory = (
                 resolve_storage_dir(
                     self.daemon.config, config_path=getattr(self.daemon, "config_path", None)
-                )
+                ).resolve()
                 / "mcp"
             )
 
@@ -145,6 +161,7 @@ class MCPService:
                 self.auth_lane,
                 self.runtime,
                 activity_buffer=self.activity_buffer,
+                activity_lane=self.activity_lane,
             )
             self.server = EmbeddedServer(
                 uvicorn.Config(
@@ -208,10 +225,11 @@ class MCPService:
         if self.activity_buffer is not None:
             self.activity_buffer.stop_admission()
         self.auth_lane.stop_admission()
+        self.activity_lane.stop_admission()
 
     def _reclaim_resources(self):
         """Own late reclamation even if shutdown or its event loop has ended."""
-        lanes = [self.auth_lane]
+        lanes = [self.auth_lane, self.activity_lane]
         if self.runtime is not None:
             lanes.append(self.runtime.lane)
         try:
@@ -273,10 +291,13 @@ class MCPService:
             try:
                 await self.auth_lane.close()
             finally:
-                # Both lanes can still own store locks after bounded draining.
-                # Reclaim off-loop only after their real completion, retaining
-                # the cleanup owner when this bounded await also expires.
-                await self._finish_resources()
+                try:
+                    await self.activity_lane.close()
+                finally:
+                    # Every lane can still own store locks after bounded draining.
+                    # Reclaim off-loop only after their real completion, retaining
+                    # the cleanup owner when this bounded await also expires.
+                    await self._finish_resources()
         if self._health["state"] not in ("failed", "disabled"):
             self._health = {"state": "stopped", "reason": "stopped"}
 

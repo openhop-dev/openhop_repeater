@@ -169,6 +169,8 @@ async def cleanup(state):
         await state.service.stop()
     with contextlib.suppress(Exception, asyncio.CancelledError):
         await state.service.auth_lane.close()
+    with contextlib.suppress(Exception, asyncio.CancelledError):
+        await state.service.activity_lane.close()
     for listener in state.listeners:
         listener.close()
     for store in state.stores:
@@ -178,8 +180,8 @@ async def cleanup(state):
 def assert_released(state):
     assert all(listener.closed for listener in state.listeners)
     assert all(store._closed for store in state.stores)
-    assert state.service.auth_lane.active_count == 0
-    assert state.service.auth_lane.pending_count == 0
+    for lane in (state.service.auth_lane, state.service.activity_lane):
+        assert lane.active_count == 0 and lane.pending_count == 0
     assert state.service.task is None or state.service.task.done()
     if state.service.activity_buffer is not None:
         assert state.service.activity_buffer.wait_closed(0)
@@ -187,7 +189,9 @@ def assert_released(state):
             state.service.application is None
             or state.service.application.activity_buffer is state.service.activity_buffer
         )
-    assert not any(thread.name.startswith("mcp-auth") for thread in threading.enumerate())
+    assert not any(
+        thread.name.startswith(("mcp-auth", "mcp-activity")) for thread in threading.enumerate()
+    )
     for store in state.stores:
         fd = os.open(store.directory / store.LOCK_NAME, os.O_RDWR)
         try:

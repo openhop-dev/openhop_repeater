@@ -11,7 +11,8 @@ from mcp.server.auth.middleware.auth_context import get_access_token
 from mcp.server.auth.settings import AuthSettings
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.server.transport_security import TransportSecuritySettings
-from mcp.types import TextContent
+from mcp.shared.exceptions import MCPError
+from mcp.types import INVALID_PARAMS, ListToolsResult, TextContent
 from pydantic import ValidationError
 from starlette.responses import JSONResponse
 from urllib.parse import urlsplit
@@ -40,29 +41,68 @@ class MonitoringMCPServer(MCPServer):
             tool for tool in await super().list_tools() if can_write or tool.name not in WRITE_TOOLS
         ]
 
+    # JSON-RPC envelope, cursor and result metadata around a page of tools.
+    LIST_ENVELOPE_BYTES = 512
+
+    async def _handle_list_tools(self, ctx, params):
+        """Page discovery within ``max_response_bytes`` using the MCP cursor.
+
+        SDK 2.3.0 returns every definition on one page (about 22 KiB read-only,
+        40 KiB read/write), which a smaller configured limit can never deliver.
+        Whole definitions are packed per page; a single page has no cursor.
+        """
+        tools = await self.list_tools()
+        cursor, start = getattr(params, "cursor", None), 0
+        if cursor is not None:
+            if (
+                type(cursor) is not str
+                or not 1 <= len(cursor) <= 4
+                or not cursor.isascii()
+                or not cursor.isdecimal()
+                or not 0 < int(cursor) < len(tools)
+            ):
+                raise MCPError(INVALID_PARAMS, "Invalid cursor")
+            start = int(cursor)
+        budget = self.application.settings.limits.max_response_bytes - self.LIST_ENVELOPE_BYTES
+        end = start
+        while end < len(tools):
+            budget -= len(tools[end].model_dump_json(by_alias=True, exclude_none=True)) + 1
+            if budget < 0 and end > start:
+                break
+            end += 1
+        return ListToolsResult(
+            tools=tools[start:end], next_cursor=str(end) if end < len(tools) else None
+        )
+
     async def call_tool(self, name, arguments, context=None):
         token = get_access_token()
         identifier = None
+        # The SDK otherwise ignores extra top-level kwargs. Never silently
+        # accept a misspelled or credential-shaped mutation field.
+        tool = next((tool for tool in await super().list_tools() if tool.name == name), None)
+        well_formed = tool is None or (
+            type(arguments) is dict
+            and not set(arguments) - set(tool.input_schema.get("properties", {}))
+        )
+        permitted = name not in WRITE_TOOLS or (
+            token is not None and "openhop:write" in token.scopes
+        )
         if name in WRITE_TOOLS | READ_TOOLS and token is not None:
             try:
-                identifier = await self.application.begin_activity(token.token, name, arguments)
+                # A call which is already known to be rejected never has its
+                # caller-chosen identifiers recorded, not even as an attempt.
+                identifier = await self.application.begin_activity(
+                    token.token, name, arguments, well_formed and permitted
+                )
             except (StoreError, WorkerError):
                 if name in WRITE_TOOLS:
                     raise ToolError(
                         "activity_unavailable" if "openhop:write" in token.scopes else "forbidden"
                     ) from None
         try:
-            if name in WRITE_TOOLS and (
-                token is None or "openhop:write" not in token.scopes or identifier is None
-            ):
+            if name in WRITE_TOOLS and (not permitted or identifier is None):
                 raise ToolError("forbidden")
-            # The SDK otherwise ignores extra top-level kwargs. Never silently
-            # accept a misspelled or credential-shaped mutation field.
-            tool = next((tool for tool in await super().list_tools() if tool.name == name), None)
-            if tool is not None and (
-                type(arguments) is not dict
-                or set(arguments) - set(tool.input_schema.get("properties", {}))
-            ):
+            if not well_formed:
                 raise ToolError("invalid_arguments")
             result = await super().call_tool(name, arguments, context)
             if getattr(result, "is_error", False):
@@ -111,6 +151,11 @@ class MonitoringMCPServer(MCPServer):
                         "restart_required": False,
                         "error_code": code,
                     },
+                    # Arguments which validation or authority then refused were
+                    # never confirmed: drop the identifiers the attempt named.
+                    projection(self.application.daemon, name, arguments, False)[0]
+                    if code in {"forbidden", "invalid_arguments"}
+                    else None,
                 )
             raise ToolError(code) from None
         if identifier is not None:
@@ -140,10 +185,24 @@ class MonitoringMCPServer(MCPServer):
 
 
 class MCPApplication:
-    def __init__(self, daemon, settings, store, auth_lane, runtime, *, activity_buffer=None):
+    def __init__(
+        self,
+        daemon,
+        settings,
+        store,
+        auth_lane,
+        runtime,
+        *,
+        activity_buffer=None,
+        activity_lane=None,
+    ):
         self.daemon, self.settings, self.store = daemon, settings, store
         self.activity_buffer = activity_buffer
         self.auth_lane, self.runtime = auth_lane, runtime
+        # History, its durable control barriers and classification never compete
+        # with token decisions when the owner supplies a dedicated lane; a
+        # single-lane embedder keeps one lane.
+        self.activity_lane = auth_lane if activity_lane is None else activity_lane
         self._activity_mutex = threading.Lock()
         self._recording_lock = threading.Lock()
         self._recording_available = None
@@ -153,10 +212,9 @@ class MCPApplication:
 
         class Verifier:
             async def verify_token(self, token):
-                try:
-                    record = await application.db(lambda: application.verify_access(token))
-                except (StoreError, WorkerError):
-                    return None
+                # A lane or storage fault propagates to the HTTP owner's 503. The
+                # SDK turns None into 401 invalid_token, which is only a denial.
+                record = await application.authenticate(token)
                 request = REQUEST_ACTIVITY.get()
                 if record and request is not None:
                     request.identify(record)
@@ -197,7 +255,7 @@ class MCPApplication:
         register_tools(self)
         self.app = HTTPEdge(self)
 
-    def verify_access(self, token):
+    def verify_access(self, token, *, strict=False):
         desired = self.daemon.config.get("mcp")
         if not isinstance(desired, dict) or desired.get("enabled") is not True:
             return None
@@ -206,7 +264,14 @@ class MCPApplication:
             return None
         if not self.settings.permissions.monitoring:
             return None
-        return self.store.verify(token, self.settings.resource)
+        return self.store.verify(token, self.settings.resource, strict=strict)
+
+    async def authenticate(self, token):
+        """The token authority's own decision; never None because it was unreachable."""
+        try:
+            return await self.db(lambda: self.verify_access(token, strict=True))
+        except (StoreError, WorkerError):
+            raise WorkerError("unavailable") from None
 
     async def db(self, operation):
         # Preserve a safe storage reason across the generic worker's sanitization,
@@ -223,7 +288,7 @@ class MCPApplication:
             raise StoreError(result)
         return result
 
-    async def begin_activity(self, credential, name, arguments):
+    async def begin_activity(self, credential, name, arguments, validated=True):
         current = REQUEST_ACTIVITY.get()
         if current is not None and (
             current.closed or current.finalized or current.identifier is None
@@ -241,7 +306,7 @@ class MCPApplication:
                 actor = self.verify_access(credential)
             if actor is None:
                 return None
-            targets, summary = projection(self.daemon, name, arguments)
+            targets, summary = projection(self.daemon, name, arguments, validated)
 
             def persist(history):
                 if existing_id is not None:
@@ -260,29 +325,31 @@ class MCPApplication:
 
             return self.activity(cancel, min(deadline, http_deadline), persist)
 
-        identifier = await self.auth_lane.run(begin)
+        identifier = await self.activity_lane.run(begin)
         if current is not None and (current.closed or current.finalized):
             raise StoreError("temporarily_unavailable")
         if current is not None and identifier is not None:
             current.identifier = identifier
             current.durable_control = authorized_control[0]
             current.operation = name
-            current.targets, current.summary = projection(self.daemon, name, arguments)
+            current.targets, current.summary = projection(self.daemon, name, arguments, validated)
         return identifier
 
-    async def finish_activity(self, identifier, result):
+    async def finish_activity(self, identifier, result, targets=None):
         request = REQUEST_ACTIVITY.get()
         owned = request is not None and request.identifier == identifier
         if request is not None and (request.closed or request.finalized):
             return False
         if request is not None and owned:
             request.finalized = True
+            if targets is not None:
+                request.targets = list(targets)
             request.result = (
                 {key: result.get(key) for key in outcome()}
                 if isinstance(result, dict)
                 else outcome()
             )
-        recorded = await self._finish_activity(identifier, result)
+        recorded = await self._finish_activity(identifier, result, targets)
         if request is not None and owned:
             self._activity_receipt(request, recorded)
             return request.recorded
@@ -304,9 +371,9 @@ class MCPApplication:
     def request_activity_state(request):
         return request.recording_state or ("durable" if request.recorded else "unavailable")
 
-    async def _finish_activity(self, identifier, result):
+    async def _finish_activity(self, identifier, result, targets=None):
         try:
-            remaining = self.auth_lane.timeout
+            remaining = self.activity_lane.timeout
             http_deadline = HTTP_RPC_DEADLINE.get()
             if http_deadline is not None:
                 remaining = min(remaining, http_deadline - time.monotonic() - 0.1)
@@ -317,7 +384,11 @@ class MCPApplication:
                 deadline = min(deadline, http_deadline or float("inf"))
 
                 def persist(history):
-                    recorded = history.finish(identifier, result)
+                    recorded = (
+                        history.finish(identifier, result)
+                        if targets is None
+                        else history.finish(identifier, result, targets=targets)
+                    )
                     request = REQUEST_ACTIVITY.get()
                     if (
                         self.activity_buffer is not None
@@ -330,7 +401,7 @@ class MCPApplication:
                 return self.activity(cancel, deadline, persist)
 
             return await asyncio.wait_for(
-                self.auth_lane.run(finish),
+                self.activity_lane.run(finish),
                 remaining,
             )
         except (StoreError, WorkerError, asyncio.TimeoutError):
@@ -360,17 +431,23 @@ class MCPApplication:
         finally:
             self._activity_mutex.release()
 
-    async def _traffic_work(self, operation):
-        """Keep finite audit/classification work inside the HTTP owner's budget."""
-        end = HTTP_RPC_DEADLINE.get() or (time.monotonic() + self.auth_lane.timeout)
-        remaining = min(self.auth_lane.timeout, end - time.monotonic() - 0.1)
+    async def _traffic_work(self, operation, *, grace=0.0):
+        """Keep finite audit/classification work inside the HTTP owner's budget.
+
+        ``grace`` is the only allowance past an exhausted deadline: a bounded
+        budget in which the owner records how its request ended.
+        """
+        lane, now = self.activity_lane, time.monotonic()
+        end = HTTP_RPC_DEADLINE.get() or (now + lane.timeout)
+        remaining = min(lane.timeout, end - now - 0.1)
+        if remaining <= 0:
+            remaining = min(lane.timeout, grace)
         if remaining <= 0:
             return None
+        limit = now + remaining
         try:
             return await asyncio.wait_for(
-                self.auth_lane.run(
-                    lambda cancel, deadline: operation(cancel, min(deadline, end - 0.1))
-                ),
+                lane.run(lambda cancel, deadline: operation(cancel, min(deadline, limit))),
                 remaining,
             )
         except (StoreError, WorkerError, asyncio.TimeoutError):
@@ -417,7 +494,16 @@ class MCPApplication:
 
             return self.activity(cancel, deadline, persist)
 
-        self._activity_receipt(request, await self._traffic_work(finish))
+        try:
+            # A request which used its whole deadline still ends as a known
+            # request_timeout, not as an unknown row and an unhealthy recorder.
+            receipt = await self._traffic_work(finish, grace=min(self.activity_lane.timeout, 0.5))
+        except asyncio.CancelledError:
+            # Interrupted before any response was sent. Its owner may still
+            # record the response that it actually sends instead.
+            request.finalized = False
+            raise
+        self._activity_receipt(request, receipt)
         return request.recorded
 
     def report_request_activity(self, request):
@@ -454,11 +540,8 @@ class MCPApplication:
         token = authorization[7:]
         if not token or any(char.isspace() for char in token):
             return None
-        try:
-            record = await self.db(lambda: self.verify_access(token))
-            request = REQUEST_ACTIVITY.get()
-            if record and request is not None:
-                request.identify(record)
-            return record if record and "openhop:read" in record["scopes"] else None
-        except (StoreError, WorkerError):
-            return None
+        record = await self.authenticate(token)
+        request = REQUEST_ACTIVITY.get()
+        if record and request is not None:
+            request.identify(record)
+        return record if record and "openhop:read" in record["scopes"] else None
