@@ -238,7 +238,7 @@ async def test_uncertain_outer_begin_never_creates_another_row_or_confirms_recor
     from repeater.mcp.activity import ActivityStore
 
     original, inserted = ActivityStore.begin, []
-    controls.app.auth_lane.timeout = 0.3
+    controls.app.activity_lane.timeout = 0.3
 
     def delayed_receipt(self, *args):
         identifier = original(self, *args)

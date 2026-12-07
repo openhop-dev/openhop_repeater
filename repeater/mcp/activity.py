@@ -111,6 +111,8 @@ ERROR_CODES = WorkerError._CODES | {
     "temporarily_unavailable",
 }
 MAX_ID = 9223372036854775807
+# MCPTokenStore.PREFIX and the shorter family prefix, compared case-insensitively.
+CREDENTIAL_PREFIXES = ("ohm_", "ohmcp_")
 
 
 def safe_target(value):
@@ -121,10 +123,17 @@ def safe_target(value):
     )
 
 
-def projection(daemon, tool, arguments):
+def credential_shaped(value):
+    """An agent bearer (or its ``ohm`` family) put where an identifier belongs."""
+    return isinstance(value, str) and value.lower().startswith(CREDENTIAL_PREFIXES)
+
+
+def projection(daemon, tool, arguments, validated=True):
     """Finite edited-field/action labels, never values, endpoints or owner text.
 
     RF/hardware arguments are edits, not confirmed hardware capability evidence.
+    ``validated`` is False for a call already known to be rejected: none of its
+    caller-chosen identifiers is copied, only the fixed labels.
     """
     args = arguments if type(arguments) is dict else {}
     targets, summary = [], []
@@ -154,8 +163,18 @@ def projection(daemon, tool, arguments):
         return [category], []
 
     def target(value):
-        if safe_target(value) and value not in targets and len(targets) < 32:
+        if (
+            safe_target(value)
+            and not credential_shaped(value)
+            and value not in targets
+            and len(targets) < 32
+        ):
             targets.append(value)
+
+    def named(value):
+        # A caller-chosen radio ID, as opposed to a fixed or configured label.
+        if validated:
+            target(value)
 
     if tool == "apply_radio_changes":
         operations = args.get("operations")
@@ -167,9 +186,9 @@ def projection(daemon, tool, arguments):
             ):
                 continue
             summary.append("action:" + op["action"])
-            target(op.get("id"))
+            named(op.get("id"))
             if op["action"] == "rename":
-                target(op.get("new_id"))
+                named(op.get("new_id"))
             patch = op.get("radio")
             if type(patch) is dict:
                 summary.extend("field:" + field for field in sorted(RADIO_FIELDS & patch.keys()))
@@ -185,7 +204,9 @@ def projection(daemon, tool, arguments):
                 _, identifier, _ = controls.radio_targets(daemon)
             except Exception:
                 identifier = None
-        target(identifier)
+            target(identifier)
+        else:
+            named(identifier)
     else:
         target(
             "service"
@@ -251,6 +272,15 @@ def _result_fields(result):
         raise StoreError("invalid_request")
 
 
+def _replacement_targets(targets):
+    if targets is not None and (
+        type(targets) is not list
+        or len(targets) > 32
+        or any(not safe_target(target) for target in targets)
+    ):
+        raise StoreError("invalid_request")
+
+
 def _bounds(limit, before_id):
     if (
         type(limit) is not int
@@ -296,9 +326,14 @@ class ActivityStore(CredentialStore):
     def _preflight(cls, directory):
         directory = Path(directory).absolute()
         try:
-            # Reject linked ancestors as well as the immediate private directory.
+            # The private leaves (mcp and mcp/activity) are never links. A link
+            # above them is the operator's storage root, as for the token store,
+            # and it only has to lead to directories.
+            for path in (directory, directory.parent):
+                if path.is_symlink():
+                    raise StoreError("state_invalid")
             for path in (directory, *directory.parents):
-                if path.is_symlink() or (path.exists() and not path.is_dir()):
+                if path.exists() and not path.is_dir():
                     raise StoreError("state_invalid")
             if not directory.exists():
                 return
@@ -307,16 +342,19 @@ class ActivityStore(CredentialStore):
                 cls.MARKER_NAME: 2048,
                 cls.KEY_NAME: 32,
                 cls.LOCK_NAME: 4096,
-                **{
-                    cls.DB_NAME + suffix: cls.MAX_DB_BYTES
-                    for suffix in ("-journal", "-wal", "-shm")
-                },
+                **dict.fromkeys(cls._sidecars(), cls.MAX_DB_BYTES),
             }
             for index, path in enumerate(directory.iterdir()):
                 if index >= len(limits) or path.name not in limits:
                     raise StoreError("state_invalid")
-                cls._private(path, repair=False)
-                if path.stat().st_size > limits[path.name]:
+                try:
+                    info = cls._private(path, repair=False)
+                except FileNotFoundError:
+                    if path.name in cls._sidecars():
+                        # A writer's SQLite removed it after this listing saw it.
+                        continue
+                    raise
+                if info.st_size > limits[path.name]:
                     raise StoreError("state_invalid")
         except OSError:
             raise StoreError("state_invalid") from None
@@ -616,17 +654,20 @@ class ActivityStore(CredentialStore):
                 == 1
             )
 
-    def finish(self, identifier, result):
+    def finish(self, identifier, result, *, targets=None):
+        """Record the outcome; ``targets`` also replaces what the attempt named."""
         _bounds(1, identifier)
         if identifier is None:
             raise StoreError("invalid_request")
         _result_fields(result)
+        _replacement_targets(targets)
         now = self._now()
+        replaced = None if targets is None else json.dumps(targets)
         with self._transaction(auth=False) as db:
             return (
                 db.execute(
                     "UPDATE activity SET updated_at=MAX(created_at,?),status=?,saved=?,applied=?,scheduled=?,"
-                    "restart_required=?,error_code=? WHERE id=?",
+                    "restart_required=?,error_code=?,targets=COALESCE(?,targets) WHERE id=?",
                     (
                         now,
                         result["status"],
@@ -635,6 +676,7 @@ class ActivityStore(CredentialStore):
                         result["scheduled"],
                         result["restart_required"],
                         result["error_code"],
+                        replaced,
                         identifier,
                     ),
                 ).rowcount

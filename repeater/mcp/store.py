@@ -82,9 +82,19 @@ class CredentialStore:
             self.close()
             raise StoreError("state_invalid") from None
 
+    SIDECAR_SUFFIXES = ("-journal", "-wal", "-shm")
+
+    @classmethod
+    def _sidecars(cls):
+        return tuple(cls.DB_NAME + suffix for suffix in cls.SIDECAR_SUFFIXES)
+
     @staticmethod
     def _private(path, directory=False, repair=True):
+        """Check one private entry without following it; return its own lstat."""
         info = path.lstat()
+        if info.st_nlink == 0:
+            # Unlinked while it was being examined: the same as no longer there.
+            raise FileNotFoundError(path)
         if (
             stat.S_ISLNK(info.st_mode)
             or info.st_uid != os.geteuid()
@@ -97,6 +107,7 @@ class CredentialStore:
             if not repair:
                 raise StoreError("state_invalid")
             os.chmod(path, mode)
+        return info
 
     def _sync_directory(self):
         fd = os.open(self.directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
@@ -245,10 +256,13 @@ class CredentialStore:
             raise StoreError("state_invalid")
 
     def _check_sidecars(self, repair=False):
-        for suffix in ("-journal", "-wal", "-shm"):
-            path = self.directory / (self.DB_NAME + suffix)
-            if path.exists() or path.is_symlink():
-                self._private(path, repair=repair)
+        for name in self._sidecars():
+            try:
+                # One lstat, so a link is still rejected and there is no gap in
+                # which a concurrent SQLite writer can remove its own journal.
+                self._private(self.directory / name, repair=repair)
+            except FileNotFoundError:
+                continue
 
     def _validate_database(self, db, marker=None, key=None):
         marker, key = marker or self._marker, key or self._key

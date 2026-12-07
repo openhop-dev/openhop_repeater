@@ -112,8 +112,12 @@ async def controls(tmp_path, monkeypatch, request):
         for access in ("read_only", "read_write")
     }
     runtime = MCPRuntime(daemon, settings)
-    lane = WorkerLane(4, 0, 2, "synthetic-control-auth")
-    app = MCPApplication(daemon, settings, store, lane, runtime)
+    # Same shape as MCPService: token decisions queue up to RPC capacity, and
+    # history has its own lane.
+    capacity = settings.limits.max_concurrent_calls + settings.limits.max_pending_calls
+    lane = WorkerLane(4, capacity, 2, "synthetic-control-auth")
+    activity_lane = WorkerLane(4, 2 * capacity, 2, "synthetic-control-activity")
+    app = MCPApplication(daemon, settings, store, lane, runtime, activity_lane=activity_lane)
     activity_buffer = None
     if getattr(request, "param", {}).get("buffered"):
         from repeater.mcp.buffer import ActivityBuffer
@@ -165,6 +169,7 @@ async def controls(tmp_path, monkeypatch, request):
         await lifecycle
         await runtime.close()
         await lane.close()
+        await activity_lane.close()
         if activity_buffer is not None:
             activity_buffer.shutdown(timeout=2)
             assert await asyncio.to_thread(activity_buffer.wait_closed, 3)
@@ -871,8 +876,8 @@ async def test_revocation_after_config_lock_wait_is_rechecked_before_save(contro
     original = controls.store.verify
     count = [0]
 
-    def observe_verify(*args):
-        result = original(*args)
+    def observe_verify(*args, **kwargs):
+        result = original(*args, **kwargs)
         count[0] += 1
         if count[0] >= 3:
             loop.call_soon_threadsafe(verified.set)

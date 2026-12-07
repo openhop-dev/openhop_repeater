@@ -21,6 +21,7 @@ from .activity import (
     UNVERIFIED_ACTOR,
     _bounds,
     _record_fields,
+    _replacement_targets,
     _result_fields,
 )
 from .store import StoreError
@@ -199,9 +200,11 @@ class ActivityBuffer:
             for key in ("status", "saved", "applied", "scheduled", "restart_required", "error_code")
         )
 
-    def finish(self, identifier, result):
+    def finish(self, identifier, result, *, targets=None):
+        """Record the outcome; ``targets`` also replaces what the attempt named."""
         _bounds(1, identifier)
         _result_fields(result)
+        _replacement_targets(targets)
         with self._cv:
             slot = self._slots.get(identifier)
             if self._closed.is_set():
@@ -233,6 +236,8 @@ class ActivityBuffer:
                     },
                     "updated_at": max(slot.desired["created_at"], self._now()),
                 }
+                if targets is not None:
+                    desired["targets"] = list(targets)
                 self._change(slot, desired)
                 slot.terminal = True
             durable = slot.dirty_since is None and not slot.uncertain

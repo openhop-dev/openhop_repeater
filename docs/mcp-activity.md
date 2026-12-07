@@ -54,6 +54,16 @@ are unchanged; a preview or advertised capability never grants write permission.
 - **Unknown:** no confirmed final outcome. A timeout, cancellation or interrupted
   write is not permission to retry a control automatically.
 
+A request that uses its whole `request_timeout_seconds` is recorded with error
+code `request_timeout`: Failed for a read or protocol request, Unknown for a
+control, because an interrupted control may already have been applied. The final
+record has a short bounded allowance after the deadline, so a timeout is not by
+itself a recording failure.
+
+Targets name what a validated call acted on. Identifiers supplied by a call that
+is rejected for scope, argument shape or validation are not kept as targets, and
+a value shaped like an agent token is never recorded as a target.
+
 Saved/Applied/Scheduled flags describe controls only. Null means unknown, not
 false. A known saved/applied domain result is preserved even when response
 forwarding or final history confirmation fails.
@@ -110,12 +120,18 @@ with the listener; it does not reconstruct gaps from earlier listener lifetimes.
 
 History uses separate private state under the MCP `activity` directory. It does
 not change the token database schema, rotate credentials, replace identities or
-write secrets to YAML. Retention remains **1,000 entries and 30 days**, newest
+write secrets to YAML. `storage.storage_dir` itself may be reached through a
+symbolic link (for example to another volume). The `mcp` and `mcp/activity`
+directories and the files inside them may not be links. Retention remains
+**1,000 entries and 30 days**, newest
 first. Reads exclude expired entries; later writes prune them. Frequent reads can
 therefore age older controls out of the retained window.
 
-Finite workers, finite disk and deadlines cannot promise lossless recording under
-unlimited traffic, storage failure or process interruption. Requests rejected by
+History admission and a control's durable barrier run on their own bounded
+workers, separate from token verification. Request noise or slow history storage
+can leave history unconfirmed, but cannot make a valid token fail. Finite workers, finite disk and deadlines cannot promise
+lossless recording under unlimited traffic, storage failure or process
+interruption. Requests rejected by
 the network/HTTP parser before reaching the application are outside this view.
 An interrupted attempt can remain Unknown; a privileged filesystem owner can
 replace local state. This is bounded operator history, not an immutable forensic

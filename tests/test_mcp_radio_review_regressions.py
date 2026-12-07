@@ -251,7 +251,8 @@ async def test_explicit_string_null_radio_id_is_never_coerced_to_default(tcp_con
     assert entries[0]["tool"] == "update_radio_settings"
     assert entries[0]["targets"] == ["radio0"] and entries[0]["status"] == "saved"
     assert entries[1]["tool"] == "update_radio_settings"
-    assert entries[1]["targets"] == ["null"]
+    # A literal ID is preserved for validation, but a rejected ID is not a target.
+    assert entries[1]["targets"] == []
     assert entries[1]["status"] == "rejected"
     assert entries[1]["saved"] is False
     assert entries[1]["applied"] is False

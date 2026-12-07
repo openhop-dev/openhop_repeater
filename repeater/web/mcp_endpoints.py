@@ -264,7 +264,9 @@ class MCPAdminAPI:
         store = getattr(getattr(wrapper, "service", None), "store", None)
         if store is not None and getattr(store, "directory", None) is not None:
             return store.directory
-        return resolve_storage_dir(self.config, config_path=self.config_path) / "mcp"
+        # Same resolved root as the listener: a linked storage root is allowed,
+        # while the MCP leaves below it are still checked without following links.
+        return resolve_storage_dir(self.config, config_path=self.config_path).resolve() / "mcp"
 
     def _credential(self):
         try:
