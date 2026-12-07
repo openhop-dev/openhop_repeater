@@ -333,6 +333,7 @@ def execute(daemon, name, args):
         confirmed_schedule = ok is True and message in {
             "Service restart initiated (scheduled in 2 seconds)",
             "Service restart initiated",
+            "Service restart initiated (legacy fallback)",
             get_container_restart_message(),
         }
         if confirmed_schedule:

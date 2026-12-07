@@ -6782,7 +6782,7 @@ components:
           enum: [disabled, starting, running, failed, stopping, stopped]
         reason:
           type: string
-          enum: [disabled, starting, ready, invalid_config, missing_dependency, startup_failed, bind_failed, auth_state_unavailable, listener_failed, listener_stopped, startup_cancelled, stopping, stopped]
+          enum: [disabled, starting, ready, invalid_config, missing_dependency, startup_failed, bind_failed, auth_state_unavailable, listener_failed, listener_stopped, startup_cancelled, resource_close_failed, stopping, stopped]
         effective_endpoint:
           type: string
           nullable: true

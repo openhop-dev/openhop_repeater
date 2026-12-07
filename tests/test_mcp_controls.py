@@ -587,10 +587,17 @@ async def test_invalid_advert_never_reaches_callback(controls, arguments):
     "ok,message,status,scheduled",
     [
         (True, "Service restart initiated (scheduled in 2 seconds)", "scheduled", True),
+        (True, "Service restart initiated (legacy fallback)", "scheduled", True),
         (False, "Restart failed: synthetic unavailable", "failed", False),
         (
             False,
             "Restart unconfirmed: submission timeout; check service status before retrying",
+            "unknown",
+            None,
+        ),
+        (
+            True,
+            "Service restart likely initiated (legacy fallback interrupted by signal)",
             "unknown",
             None,
         ),
@@ -623,6 +630,17 @@ async def test_restart_reports_scheduling_not_completion(
     assert result["saved"] is None
     assert calls == [True]
     assert controls.path.read_bytes() == before
+    from repeater.mcp.activity import ActivityStore
+
+    activity = ActivityStore.open_existing(controls.store.directory / "activity")
+    try:
+        entries = [entry for entry in activity.page()["entries"] if entry["kind"] == "control"]
+    finally:
+        activity.close()
+    assert len(entries) == 1
+    assert entries[0]["tool"] == "restart_repeater"
+    assert entries[0]["status"] == status
+    assert entries[0]["scheduled"] is scheduled
 
 
 @pytest.mark.asyncio

@@ -43,6 +43,7 @@ def test_health_schema_names_yaml_opt_in_separately_from_runtime_state():
     assert schema["properties"]["enabled"]["type"] == "boolean"
     assert schema["properties"]["enabled"]["default"] is False
     assert "enabled" in schema["required"]
+    assert "resource_close_failed" in schema["properties"]["reason"]["enum"]
 
 
 def test_opt_in_flag_does_not_depend_on_monitoring_permission_or_success():

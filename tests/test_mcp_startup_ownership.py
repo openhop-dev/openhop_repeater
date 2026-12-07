@@ -40,6 +40,8 @@ def harness(monkeypatch, tmp_path, *, stop_at=None, ready=True):
         block=None,
         ready=asyncio.Event(),
         serving=asyncio.Event(),
+        serve_exit=asyncio.Event(),
+        serve_error=None,
     )
     if ready:
         state.ready.set()
@@ -110,8 +112,10 @@ def harness(monkeypatch, tmp_path, *, stop_at=None, ready=True):
             if not self.should_exit:
                 self.started = True
                 state.events.append("server_started")
-            while not self.should_exit:
+            while not self.should_exit and not state.serve_exit.is_set():
                 await asyncio.sleep(0.001)
+            if state.serve_error is not None:
+                raise state.serve_error
 
     socket = service_module.socket
     monkeypatch.setattr(
@@ -366,6 +370,48 @@ async def test_stop_is_idempotent_and_preserves_failure_reason(monkeypatch, tmp_
         await asyncio.gather(state.service.stop(), state.service.stop())
         await state.service.stop()
         assert state.service.health() == {"state": "failed", "reason": "auth_state_unavailable"}
+        assert_released(state)
+    finally:
+        await cleanup(state)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("error", [RuntimeError("listener exploded"), SystemExit(1)])
+async def test_unexpected_listener_exception_after_running_reclaims_resources(
+    monkeypatch, tmp_path, error
+):
+    state = harness(monkeypatch, tmp_path)
+    try:
+        await state.service.start()
+        assert state.service.health() == {"state": "running", "reason": "ready"}
+        state.serve_error = error
+        state.serve_exit.set()
+        await asyncio.wait_for(state.service.task, 2)
+        assert state.service._stop_task is not None
+        await asyncio.wait_for(asyncio.shield(state.service._stop_task), 2)
+        assert state.service.health() == {"state": "failed", "reason": "listener_failed"}
+        assert "runtime_closed" in state.events
+        assert_released(state)
+        await state.service.stop()
+        assert state.service.health() == {"state": "failed", "reason": "listener_failed"}
+    finally:
+        await cleanup(state)
+
+
+@pytest.mark.asyncio
+async def test_unexpected_listener_clean_exit_after_running_reclaims_resources(
+    monkeypatch, tmp_path
+):
+    state = harness(monkeypatch, tmp_path)
+    try:
+        await state.service.start()
+        assert state.service.health() == {"state": "running", "reason": "ready"}
+        state.serve_exit.set()
+        await asyncio.wait_for(state.service.task, 2)
+        assert state.service._stop_task is not None
+        await asyncio.wait_for(asyncio.shield(state.service._stop_task), 2)
+        assert state.service.health() == {"state": "failed", "reason": "listener_stopped"}
+        assert "runtime_closed" in state.events
         assert_released(state)
     finally:
         await cleanup(state)

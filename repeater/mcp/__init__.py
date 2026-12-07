@@ -1,6 +1,10 @@
 """Native optional service boundary. Disabled imports do not load the MCP extra."""
 
+import logging
+
 from .config import ConfigError, parse_settings
+
+logger = logging.getLogger(__name__)
 
 
 class OptionalMCPService:
@@ -50,7 +54,21 @@ class OptionalMCPService:
         except Exception:
             self._health = {"state": "failed", "reason": "startup_failed"}
         if self.service is not None and self.service.health()["state"] != "running":
-            await self.service.stop()
+            failed_health = None
+            if self.service.health()["state"] == "failed":
+                failed_health = self.service.health()
+            elif self._health["state"] == "failed":
+                failed_health = dict(self._health)
+            try:
+                await self.service.stop()
+            except Exception:
+                logger.warning(
+                    "MCP startup cleanup did not finish cleanly; continuing repeater startup"
+                )
+            if failed_health is not None:
+                self._health = failed_health
+                if hasattr(self.service, "_health") and self.service.health()["state"] != "failed":
+                    self.service._health = failed_health
 
     def stop_admission(self):
         if self.service is not None:

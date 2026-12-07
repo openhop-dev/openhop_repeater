@@ -622,3 +622,46 @@ def test_live_kiss_update_rx_boosted_gain_unsupported():
     config = {"kiss": {"port": "/dev/ttyACM0", "rx_boosted_gain": True}}
     manager, _ = _kiss_manager(config, _DummyKissHwRadio(caps=("agc",)))
     assert manager.live_update_daemon(["kiss"]) is False
+
+
+def test_live_http_update_lazily_initializes_server_only_when_enabled(monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+
+    import repeater.service_utils as su
+
+    monkeypatch.setattr(su, "_is_cherrypy_engine_running", lambda: False)
+    started = []
+    ensure_calls = []
+
+    class _HttpDaemon:
+        def __init__(self, cfg):
+            self.config = cfg
+            self.http_server = None
+
+        def ensure_http_server(self):
+            ensure_calls.append(True)
+            self.http_server = SimpleNamespace(
+                host="0.0.0.0",
+                port=8000,
+                start=MagicMock(
+                    side_effect=lambda: started.append(
+                        (self.http_server.host, self.http_server.port)
+                    )
+                ),
+                stop=MagicMock(),
+            )
+            return self.http_server
+
+    config = {"http": {"enabled": False, "host": "0.0.0.0", "port": 8000}}
+    daemon = _HttpDaemon(config)
+    manager = ConfigManager("/tmp/config.yaml", config, daemon)
+
+    assert manager.live_update_daemon(["http"]) is True
+    assert ensure_calls == []
+    assert daemon.http_server is None
+
+    config["http"].update({"enabled": True, "host": "127.0.0.1", "port": 8181})
+    assert manager.live_update_daemon(["http"]) is True
+    assert ensure_calls == [True]
+    assert started == [("127.0.0.1", 8181)]
