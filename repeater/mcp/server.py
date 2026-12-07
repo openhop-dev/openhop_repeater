@@ -10,6 +10,7 @@ from mcp.server.auth.provider import AccessToken
 from mcp.server.auth.middleware.auth_context import get_access_token
 from mcp.server.auth.settings import AuthSettings
 from mcp.server.mcpserver.exceptions import ToolError
+from mcp.server.mcpserver.utilities.func_metadata import FuncMetadata
 from mcp.server.transport_security import TransportSecuritySettings
 from mcp.shared.exceptions import MCPError
 from mcp.types import INVALID_PARAMS, ListToolsResult, TextContent
@@ -28,10 +29,29 @@ from .tools import register_tools
 from .workers import WorkerError
 
 
+class _StrictFuncMetadata(FuncMetadata):
+    """Preserve explicit JSON strings instead of pre-parsing them before validation."""
+
+    def pre_parse_json(self, data):
+        return data.copy()
+
+
 class MonitoringMCPServer(MCPServer):
     """Keep SDK argument/error diagnostics out of responses and SDK info logs."""
 
     application: "MCPApplication"
+
+    def add_tool(self, fn, name=None, *args, **kwargs):
+        super().add_tool(fn, name=name, *args, **kwargs)
+        tool = self._tool_manager.get_tool(name or fn.__name__)
+        if tool is not None and not isinstance(tool.fn_metadata, _StrictFuncMetadata):
+            metadata = tool.fn_metadata
+            tool.fn_metadata = _StrictFuncMetadata(
+                arg_model=metadata.arg_model,
+                output_schema=metadata.output_schema,
+                output_model=metadata.output_model,
+                wrap_output=metadata.wrap_output,
+            )
 
     async def list_tools(self):
         # MCPServer's actual on_list_tools hook delegates here in SDK 2.3.0.
@@ -138,6 +158,14 @@ class MonitoringMCPServer(MCPServer):
                     "invalid_arguments",
                     "configuration_changed",
                     "pending_radio_configuration",
+                    "invalid_radio_configuration",
+                    "invalid_fabric_configuration",
+                    "too_many_radios",
+                    "duplicate_radio_endpoint",
+                    "invalid_connection_reference",
+                    "credential_endpoint_mismatch",
+                    "configuration_too_large",
+                    "configuration_unavailable",
                 }
                 await self.application.finish_activity(
                     identifier,

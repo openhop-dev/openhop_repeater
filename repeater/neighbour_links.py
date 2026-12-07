@@ -385,7 +385,7 @@ class NeighbourLinkTracker:
             selected = heapq.nlargest(
                 limit,
                 islice(self._neighbour_links.values(), work_budget),
-                key=lambda link: (link.last_seen, link.path_hash_size, link.peer_hash),
+                key=lambda link: (link.last_seen_monotonic, link.path_hash_size, link.peer_hash),
             )
             complete = count <= work_budget
             truncated = not complete or count > limit

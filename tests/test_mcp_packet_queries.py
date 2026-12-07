@@ -4,6 +4,7 @@ import asyncio
 import sqlite3
 import threading
 import time
+from collections import Counter
 from datetime import datetime, timezone
 from types import SimpleNamespace
 
@@ -87,6 +88,41 @@ def test_packet_metadata_read_is_half_open_stable_and_never_selects_bodies(histo
     assert not any(forbidden.intersection(row) for row in result["packets"])
     assert "sensitive" not in str(result) and "PRIVATE" not in str(result)
     assert opened and all(conn.closed for conn in opened)
+
+
+def test_monitoring_rows_and_summary_share_safe_drop_reasons(history):
+    cases = [
+        ("FLOOD loop detected (strict)", "FLOOD loop detected (strict)"),
+        ("Max flood hops limit reached (62/48)", "Max flood hops limit reached"),
+        ("Max flood hops limit reached (53/48)", "Max flood hops limit reached"),
+        ("Path would exceed MAX_PATH_SIZE", "Path would exceed MAX_PATH_SIZE"),
+        ("advert penalty box active (90.0s remaining)", "advert penalty box active"),
+        ("advert min-interval hit (14.61s < 30.00s)", "advert min-interval hit"),
+        ("advert rate limit exceeded", "advert rate limit exceeded"),
+        ("trace_received", "trace_received"),
+        ("FLOOD loop detected (private text)", "Other recorded reason"),
+        ("private failure", "Other recorded reason"),
+        ("", None),
+        (None, None),
+    ]
+    with history._connect() as conn:
+        conn.executemany(
+            "INSERT INTO packets(timestamp,type,route,length,transmitted,is_duplicate,drop_reason) "
+            "VALUES (200,1,1,20,0,0,?)",
+            [(reason,) for reason, _ in cases],
+        )
+    window = {
+        "start_timestamp": 200,
+        "end_timestamp": 201,
+        "cancel_event": threading.Event(),
+        "deadline": time.monotonic() + 2,
+    }
+    packets = history.query_packet_metadata(**window)["packets"]
+    assert [p["drop_reason"] for p in reversed(packets)] == [label for _, label in cases]
+    groups = history.get_monitoring_traffic(**window)["not_transmitted_reasons"]
+    assert {g["reason"]: g["record_count"] for g in groups} == Counter(
+        label or "No recorded reason" for _, label in cases
+    )
 
 
 def test_traffic_summary_reads_one_coherent_wal_snapshot(history, monkeypatch):
@@ -181,6 +217,46 @@ def packet_runtime(history, **overrides):
 
 
 @pytest.mark.asyncio
+async def test_exact_hash_pages_resume_from_last_visible_packet(history):
+    conn = history._connect()
+    conn.execute("UPDATE packets SET packet_hash='other-hash' WHERE id=4")
+    conn.commit()
+    runtime = packet_runtime(history, max_response_bytes=2350)
+    window = {"start_time": "1970-01-01T00:01:40Z", "end_time": "1970-01-01T00:01:44Z"}
+    args = {**window, "packet_hash": "same-hash", "limit": 3}
+    seen = []
+    try:
+        for _ in range(4):
+            result = await runtime.call("query_packets", args)
+            rows = result["data"]["packets"]
+            assert rows and all(row["packet_hash"] == "same-hash" for row in rows)
+            if not seen:
+                assert len(rows) < args["limit"]  # byte budget, not only the SQL row limit
+            seen.extend(row["id"] for row in rows)
+            if not result["truncated"]:
+                break
+            args["before"] = {k: rows[-1][k] for k in ("timestamp", "id")}
+        assert seen == [5, 3, 2, 1]  # 3 and 2 share a timestamp
+        assert not result["truncated"]
+        missing = await runtime.call("query_packets", {**window, "packet_hash": "same"})
+        assert not missing["data"]["packets"]
+        runtime.settings.limits.max_response_bytes = 1300
+        with pytest.raises(RuntimeReadError, match="response_too_large"):
+            await runtime.call("query_packets", window)
+        for bad in (
+            {"before": {"timestamp": 101.25, "id": 2}},
+            {**window, "before": {"timestamp": float("nan"), "id": 2}},
+            {**window, "before": {"timestamp": 101.25, "id": 2**63}},
+            {**window, "before": {"timestamp": 101.25, "id": True}},
+            {**window, "packet_hash": "x" * 65},
+        ):
+            with pytest.raises(RuntimeReadError, match="invalid_arguments"):
+                await runtime.call("query_packets", bad)
+    finally:
+        await runtime.close()
+
+
+@pytest.mark.asyncio
 async def test_runtime_packet_query_validates_aware_window_and_preserves_duplicate_records(history):
     runtime = packet_runtime(history)
     try:
@@ -258,6 +334,62 @@ async def test_runtime_traffic_hours_enum_defaults_and_excludes_future(history, 
             with pytest.raises(RuntimeReadError) as error:
                 await runtime.call("get_traffic_summary", {"hours": hours})
             assert error.value.code == "invalid_arguments"
+    finally:
+        await runtime.close()
+
+
+@pytest.mark.asyncio
+async def test_incident_traffic_window_and_sparse_buckets(history):
+    runtime = packet_runtime(history, max_rows=3)
+    start = "1970-01-01T00:01:38.250000Z"
+    end = "1970-01-01T00:01:43.250000Z"
+    args = {"start_time": start, "end_time": end}
+    try:
+        data = (await runtime.call("get_traffic_summary", {**args, "bucket_seconds": 2}))["data"]
+        assert data["window"] == args and data["hours"] is None
+        assert data["totals"]["record_count"] == 4  # row at end excluded
+        assert [
+            (b["start_timestamp"], b["record_count"], b["duplicate_count"]) for b in data["buckets"]
+        ] == [(100.25, 3, 1), (102.25, 1, 0)]
+        assert sum(b["local_tx_recorded_count"] for b in data["buckets"]) == 1
+        assert sum(b["not_transmitted_count"] for b in data["buckets"]) == 3
+        assert "buckets" not in (await runtime.call("get_traffic_summary", args))["data"]
+        for invalid in (
+            {"start_time": start},
+            {"end_time": end},
+            {**args, "hours": 1},
+            {**args, "bucket_seconds": 1},
+            {**args, "bucket_seconds": True},
+            {**args, "bucket_seconds": 0},
+            {**args, "start_time": end},
+        ):
+            with pytest.raises(RuntimeReadError, match="invalid_arguments"):
+                await runtime.call("get_traffic_summary", invalid)
+    finally:
+        await runtime.close()
+
+
+@pytest.mark.asyncio
+async def test_bucket_boundary_does_not_round_packet_into_wrong_interval(history):
+    with history._connect() as conn:
+        conn.executemany(
+            "INSERT INTO packets(timestamp,type,route,length,transmitted,is_duplicate) VALUES (?,1,1,10,0,0)",
+            [(1.3999999999999997,), (1.4,)],
+        )
+    runtime = packet_runtime(history)
+    try:
+        result = await runtime.call(
+            "get_traffic_summary",
+            {
+                "start_time": "1970-01-01T00:00:00.4Z",
+                "end_time": "1970-01-01T00:00:02.4Z",
+                "bucket_seconds": 1,
+            },
+        )
+        assert [(b["start_timestamp"], b["record_count"]) for b in result["data"]["buckets"]] == [
+            (0.4, 1),
+            (1.4, 1),
+        ]
     finally:
         await runtime.close()
 

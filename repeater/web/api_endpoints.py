@@ -39,7 +39,11 @@ from repeater.modem_config import (
     redact_modem_tokens_in_place,
 )
 from repeater.policy_engine import PolicyEngine
-from repeater.radio_pending import RADIO_CONFIG_KEYS, pending_radio_configuration
+from repeater.radio_pending import (
+    RADIO_CONFIG_KEYS,
+    overlay_pending_radio_configuration,
+    pending_radio_configuration,
+)
 from repeater.service_utils import get_buildroot_image_info
 from repeater.utils_packet import create_scoped_advert_packet
 
@@ -8974,7 +8978,16 @@ class APIEndpoints:
             import copy
 
             full_backup = str(include_secrets).lower() in ("true", "1", "yes")
-            exported = normalize_modem_config(copy.deepcopy(self.config))
+            with _CONFIG_WRITE_LOCK:
+                config_path = getattr(getattr(self, "config_manager", None), "config_path", None)
+                if not isinstance(config_path, (str, os.PathLike)):
+                    config_path = getattr(self, "_config_path", None)
+                snapshot = (
+                    overlay_pending_radio_configuration(self.config, config_path)
+                    if isinstance(config_path, (str, os.PathLike))
+                    else copy.deepcopy(self.config)
+                )
+            exported = normalize_modem_config(snapshot)
 
             if full_backup:
                 # Convert binary identity key to hex for JSON serialisation

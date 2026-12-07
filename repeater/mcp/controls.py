@@ -333,6 +333,7 @@ def execute(daemon, name, args):
         confirmed_schedule = ok is True and message in {
             "Service restart initiated (scheduled in 2 seconds)",
             "Service restart initiated",
+            "Service restart initiated (legacy fallback)",
             get_container_restart_message(),
         }
         if confirmed_schedule:
@@ -354,7 +355,7 @@ def execute(daemon, name, args):
     if name == "update_radio_settings":
         config = daemon.config
         ids, default, boards = radio_targets(daemon)
-        target = args.get("radio_id") or default
+        target = default if args.get("radio_id") is None else args["radio_id"]
         if target not in ids:
             raise RuntimeReadError("invalid_arguments")
         patch = args["settings"]

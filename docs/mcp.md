@@ -119,6 +119,9 @@ its model provider; that is a separate client data-sharing decision.
   without saving, hardware I/O, restart or transmission.
 - `get_radio_diagnostics`: loaded endpoint caches and bounded physical-egress
   history, with explicit unknown readiness/freshness and local-only outcomes.
+  Physical sends are recorded separately only on multi-radio nodes. Earlier
+  records for still-loaded radio IDs remain visible after a topology change.
+  Counts describe recorded rows, not all sends. Use `get_traffic_summary` for station-level local TX.
 - `get_radio_capabilities`: loaded backend identity, supported configuration
   fields, restart requirements, application input bounds, driver-declared limits
   and cached device feature advertisements, without probing hardware. Hardware
@@ -128,9 +131,16 @@ its model provider; that is a separate client data-sharing decision.
 - `get_neighbor_links`: observed link samples with bounded recency/row limits;
   recency is not proof of reachability.
 - `query_packets`: metadata only, not packet bodies or decrypted content; optional
-  aware RFC3339 half-open time bounds, packet type, route and row limit.
+  aware RFC3339 half-open time bounds, exact stored `packet_hash` (case-sensitive),
+  packet type, route and row limit. When `truncated` is true, repeat the returned
+  `data.window` bounds and the same filters, setting `before` to the last visible
+  row's `{timestamp, id}`. Both bounds are required for continuation. If even one
+  packet cannot fit the response budget, the tool returns `response_too_large`.
 - `get_traffic_summary`: coherent observed traffic aggregates for a supported
-  rolling hour window (`1`, `6`, `24`, `48`, `168`).
+  rolling hour window (`1`, `6`, `24`, `48`, `168`) or an explicit half-open
+  RFC3339 `start_time` and `end_time` pair. Optional `bucket_seconds` groups the
+  same counts from the window start, oldest first, omitting empty buckets.
+  Choose a width that fits the configured row limit.
 
 Hard monitoring ceilings are **200 rows** and **168 hours**; configuration may
 lower them. Envelopes identify source, generation/observation time, data source,

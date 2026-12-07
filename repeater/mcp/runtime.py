@@ -18,7 +18,6 @@ from .models import (
     RuntimeReadError,
     bound_envelope,
     packet_window,
-    parse_rfc3339,
     utc_string,
 )
 from . import capabilities, controls, diagnostics
@@ -80,8 +79,16 @@ class MCPRuntime:
             "get_repeater_status": set(),
             "get_sensor_readings": {"names", "limit"},
             "get_neighbor_links": {"active_within_seconds", "limit"},
-            "query_packets": {"start_time", "end_time", "packet_type", "route", "limit"},
-            "get_traffic_summary": {"hours"},
+            "query_packets": {
+                "start_time",
+                "end_time",
+                "packet_type",
+                "route",
+                "limit",
+                "packet_hash",
+                "before",
+            },
+            "get_traffic_summary": {"hours", "start_time", "end_time", "bucket_seconds"},
             "get_radio_diagnostics": {"radio_id", "start_time", "end_time", "limit"},
             "get_radio_capabilities": {"radio_id", "limit"},
         }
@@ -137,28 +144,58 @@ class MCPRuntime:
             out.pop("end_time", None)
             out.update(start_timestamp=start.timestamp(), end_timestamp=end.timestamp())
         if name == "query_packets":
+            packet_hash = args.get("packet_hash")
+            if packet_hash is not None and (
+                type(packet_hash) is not str or not 1 <= len(packet_hash) <= 64
+            ):
+                raise RuntimeReadError("invalid_arguments")
+            before = args.get("before")
+            if before is not None and (
+                args.get("start_time") is None
+                or args.get("end_time") is None
+                or type(before) is not dict
+                or set(before) != {"timestamp", "id"}
+                or type(before["timestamp"]) not in (int, float)
+                or not out["start_timestamp"] <= before["timestamp"] < out["end_timestamp"]
+                or type(before["id"]) is not int
+                or not 1 <= before["id"] < 2**63
+            ):
+                raise RuntimeReadError("invalid_arguments")
             for field, maximum in (("packet_type", 15), ("route", 3)):
                 value = args.get(field)
                 if value is not None and (type(value) is not int or not 0 <= value <= maximum):
                     raise RuntimeReadError("invalid_arguments")
                 out[field] = value
         if name == "get_traffic_summary":
-            supported = [
-                hours
-                for hours in (1, 6, 24, 48, 168)
-                if hours <= self.settings.limits.max_history_hours
-            ]
+            maximum = self.settings.limits.max_history_hours
+            start_time, end_time = args.get("start_time"), args.get("end_time")
             hours = args.get("hours")
-            if hours is None:
-                hours = max((value for value in supported if value <= 24), default=None)
-            if type(hours) is not int or hours not in supported:
-                raise RuntimeReadError("invalid_arguments")
+            if start_time is not None or end_time is not None:
+                if hours is not None or start_time is None or end_time is None:
+                    raise RuntimeReadError("invalid_arguments")
+                start, end = packet_window(start_time, end_time, now, maximum)
+            else:
+                supported = [h for h in (1, 6, 24, 48, 168) if h <= maximum]
+                if hours is None:
+                    hours = max(h for h in supported if h <= 24)
+                if type(hours) is not int or hours not in supported:
+                    raise RuntimeReadError("invalid_arguments")
+                start, end = now - timedelta(hours=hours), now
             out = {
-                "start_timestamp": (now - timedelta(hours=hours)).timestamp(),
-                "end_timestamp": now.timestamp(),
+                "start_timestamp": start.timestamp(),
+                "end_timestamp": end.timestamp(),
                 "hours": hours,
                 "limit": min(1000, self.settings.limits.max_rows),
             }
+            seconds = args.get("bucket_seconds")
+            if seconds is not None:
+                if (
+                    type(seconds) is not int
+                    or not 1 <= seconds <= 604800
+                    or (end - start).total_seconds() > seconds * out["limit"]
+                ):
+                    raise RuntimeReadError("invalid_arguments")
+                out["bucket_seconds"] = seconds
         return out
 
     async def call(self, name: str, args: dict, authorize=None, admit=None) -> dict:
@@ -273,7 +310,9 @@ class MCPRuntime:
                                 )
                             else:
                                 ids, default, _ = controls.radio_targets(self.daemon)
-                                target = args.get("radio_id") or default
+                                target = (
+                                    default if args.get("radio_id") is None else args["radio_id"]
+                                )
                                 if target not in ids:
                                     raise RuntimeReadError("invalid_arguments")
                                 result = self.radio_configuration.update_rf(
@@ -335,13 +374,6 @@ class MCPRuntime:
                 available = manager is not None
                 if available:
                     data = manager.get_monitoring_readings(**args)
-                    times = []
-                    for reading in data["readings"]:
-                        try:
-                            times.append(parse_rfc3339(reading.get("timestamp")))
-                        except RuntimeReadError:
-                            pass
-                    observed_at = utc_string(max(times)) if times else None
             elif name == "get_neighbor_links":
                 handler = getattr(self.daemon, "repeater_handler", None)
                 tracker = getattr(handler, "neighbour_link_tracker", None)
@@ -390,7 +422,7 @@ class MCPRuntime:
                     else None
                 )
             truncated = bool(data.pop("truncated", False))
-            return bound_envelope(
+            result = bound_envelope(
                 {
                     "source": self._source(),
                     "generated_at": utc_string(now),
@@ -406,6 +438,9 @@ class MCPRuntime:
                 },
                 self.settings.limits.max_response_bytes,
             )
+            if name == "query_packets" and result["truncated"] and not data["packets"]:
+                raise RuntimeReadError("response_too_large")
+            return result
 
         try:
             remaining = call_deadline - time.monotonic()
