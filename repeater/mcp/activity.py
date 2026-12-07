@@ -562,12 +562,12 @@ class ActivityStore(CredentialStore):
                         or (desired[1] < cutoff and desired[0] not in protected)
                     ):
                         continue
-                    db.execute("INSERT INTO activity VALUES (" + ",".join("?" * 14) + ")", desired)
+                    db.execute("INSERT INTO activity VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)", desired)
                 elif current == expected:
                     db.execute(
-                        "UPDATE activity SET "
-                        + ",".join(key + "=?" for key in self._COLUMNS[1:])
-                        + " WHERE id=?",
+                        "UPDATE activity SET created_at=?, updated_at=?, actor_id=?, actor_name=?, "
+                        "tool=?, targets=?, summary=?, status=?, saved=?, applied=?, scheduled=?, "
+                        "restart_required=?, error_code=? WHERE id=?",
                         (*desired[1:], desired[0]),
                     )
                 else:
@@ -575,24 +575,31 @@ class ActivityStore(CredentialStore):
             exclusion = (
                 " AND id NOT IN (" + ",".join("?" * len(protected)) + ")" if protected else ""
             )
+            # Only bounded generated placeholders enter SQL; IDs/cutoffs stay bound parameters.
             aged = db.execute(
-                "SELECT COALESCE(MAX(id),0) FROM activity WHERE created_at<?" + exclusion,
+                "SELECT COALESCE(MAX(id),0) FROM activity WHERE created_at<?" + exclusion,  # nosec B608
                 (cutoff, *protected),
             ).fetchone()[0]
             retired_through = max(retired_through, aged)
-            db.execute("DELETE FROM activity WHERE created_at<?" + exclusion, (cutoff, *protected))
+            # Same placeholder-only clause; no identifier or value is interpolated.
+            db.execute(
+                "DELETE FROM activity WHERE created_at<?" + exclusion,  # nosec B608
+                (cutoff, *protected),
+            )
             excess = max(
                 0, db.execute("SELECT COUNT(*) FROM activity").fetchone()[0] - self.MAX_RECORDS
             )
             if excess:
+                # Protected IDs and the limit are parameters, never SQL fragments.
                 pruned = db.execute(
-                    "SELECT id FROM activity WHERE 1=1" + exclusion + " ORDER BY id LIMIT ?",
+                    "SELECT id FROM activity WHERE 1=1" + exclusion + " ORDER BY id LIMIT ?",  # nosec B608
                     (*protected, excess),
                 ).fetchall()
                 if pruned:
                     retired_through = max(retired_through, max(row[0] for row in pruned))
+                # Reuse only the generated placeholder clause; all values remain bound.
                 db.execute(
-                    "DELETE FROM activity WHERE id IN (SELECT id FROM activity WHERE 1=1"
+                    "DELETE FROM activity WHERE id IN (SELECT id FROM activity WHERE 1=1"  # nosec B608
                     + exclusion
                     + " ORDER BY id LIMIT ?)",
                     (*protected, excess),

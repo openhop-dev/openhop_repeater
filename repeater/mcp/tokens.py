@@ -120,7 +120,9 @@ class MCPTokenStore(CredentialStore):
                     self._key, b"agent-admin-credential\0" + credential.encode(), hashlib.sha256
                 ).hexdigest()
         except Exception:
-            pass
+            # Let _sync_credential commit authority invalidation before rejection.
+            # An early raise here could leave old tokens valid after recovery.
+            return "unavailable"
         return "unavailable"
 
     def _sync_credential(self, db):

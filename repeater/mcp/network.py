@@ -54,7 +54,8 @@ def resolve_settings(settings: MCPSettings) -> MCPSettings:
     if not settings.enabled or settings.public_url:
         return settings
     host = settings.host
-    if host in ("0.0.0.0", "::"):
+    # Recognition only: replace a wildcard with a validated LAN connection URL.
+    if host in ("0.0.0.0", "::"):  # nosec B104
         family = socket.AF_INET6 if host == "::" else socket.AF_INET
         host = _route_source(family)
         if not _lan_address(host, settings.additional_lan_cidrs):

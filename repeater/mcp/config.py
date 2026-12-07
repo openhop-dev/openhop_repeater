@@ -36,7 +36,8 @@ class MCPLimits:
 @dataclass(frozen=True)
 class MCPSettings:
     enabled: bool = False
-    host: str = "0.0.0.0"
+    # Intentional LAN listener: manual enablement, socket-peer admission and bearer auth remain required.
+    host: str = "0.0.0.0"  # nosec B104
     port: int = 8001
     path: str = "/mcp"
     public_url: str = ""
@@ -306,7 +307,8 @@ def parse_settings(config: dict) -> MCPSettings:
         _boolean(permissions.get("monitoring", True), "permissions.monitoring")
     )
     limits = _limits(root)
-    host = _host(root.get("host", "0.0.0.0"), "host")
+    # Keep the LAN default behind the same admission/auth guards as explicit binds.
+    host = _host(root.get("host", "0.0.0.0"), "host")  # nosec B104
     port = _integer(root.get("port", 8001), "port", 1, 65535)
     path = _path(root.get("path", "/mcp"))
     lan_cidrs = _lan_cidrs(root)
@@ -315,7 +317,8 @@ def parse_settings(config: dict) -> MCPSettings:
     if public_url != "":
         public_url, origin, public_host = _url(public_url, "public_url", path=path)
         _token_host(public_host, lan_cidrs, "public_url")
-    if host not in ("0.0.0.0", "::"):
+    # Recognize wildcard configuration here; this comparison does not bind a socket.
+    if host not in ("0.0.0.0", "::"):  # nosec B104
         _token_host(host, lan_cidrs, "host")
     origins = _origins(root, lan_cidrs)
     _check_web_listener(config, host, port)
