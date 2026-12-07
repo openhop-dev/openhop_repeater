@@ -400,30 +400,47 @@ class MCPApplication:
         return request.recording_state or ("durable" if request.recorded else "unavailable")
 
     async def _finish_activity(self, identifier, result, targets=None):
+        buffer = self.activity_buffer
+        captured = None
         try:
-            remaining = self.activity_lane.timeout
-            http_deadline = HTTP_RPC_DEADLINE.get()
             request = REQUEST_ACTIVITY.get()
             durable_control = (
                 request is not None and request.identifier == identifier and request.durable_control
             )
+            if buffer is not None:
+                # Capture bounded metadata before worker admission/deadlines can
+                # fail. This is RAM-only; SQLite and durability barriers stay on
+                # the owned worker/writer threads, never the daemon event loop.
+                try:
+                    captured = (
+                        buffer.finish(identifier, result)
+                        if targets is None
+                        else buffer.finish(identifier, result, targets=targets)
+                    )
+                except Exception:
+                    buffer.abandon(identifier)
+                    return None
+                if captured or not durable_control:
+                    return captured
+
+            remaining = self.activity_lane.timeout
+            http_deadline = HTTP_RPC_DEADLINE.get()
             if http_deadline is not None:
                 remaining = min(remaining, http_deadline - time.monotonic() - 0.1)
             if remaining <= 0:
-                return None if self.activity_buffer is not None else False
+                return captured if buffer is not None else False
 
             def finish(cancel, deadline):
                 deadline = min(deadline, http_deadline or float("inf"))
 
                 def persist(history):
-                    recorded = (
+                    if buffer is not None:
+                        return history.flush(identifier, cancel=cancel, deadline=deadline)
+                    return (
                         history.finish(identifier, result)
                         if targets is None
                         else history.finish(identifier, result, targets=targets)
                     )
-                    if self.activity_buffer is not None and durable_control:
-                        return history.flush(identifier, cancel=cancel, deadline=deadline)
-                    return recorded
 
                 return self.activity(cancel, deadline, persist)
 
@@ -432,9 +449,9 @@ class MCPApplication:
                 remaining,
             )
         except (StoreError, WorkerError, asyncio.TimeoutError):
-            # Mutation already happened. Do not replace its known result with a
-            # retry-shaped storage error; the durable initial attempt stays unknown.
-            return None if self.activity_buffer is not None else False
+            # Mutation already happened. A captured pending result still belongs
+            # to the lifetime writer; do not lose it or claim a durable receipt.
+            return captured if buffer is not None else False
 
     def activity(self, cancel, deadline, operation):
         if self.activity_buffer is not None:
@@ -512,6 +529,19 @@ class MCPApplication:
         actor, operation = dict(request.actor), request.operation
         targets, summary = list(request.targets), list(request.summary)
         result = request.http_outcome(status)
+
+        if self.activity_buffer is not None:
+            # Rejections/protocol traffic also need a terminal RAM snapshot even
+            # when every activity worker is busy. No storage or sync runs here.
+            buffer = self.activity_buffer
+            try:
+                buffer.refine(identifier, actor, operation, targets, summary)
+                receipt = buffer.finish(identifier, result)
+            except Exception:
+                buffer.abandon(identifier)
+                receipt = None
+            self._activity_receipt(request, receipt)
+            return request.recorded
 
         def finish(cancel, deadline):
             def persist(history):

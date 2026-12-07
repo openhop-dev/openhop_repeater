@@ -251,6 +251,27 @@ class ActivityBuffer:
                 self._publication += 1
             return durable
 
+    def abandon(self, identifier):
+        """Release only a closed owner's lost capture; never invent an outcome.
+
+        A clean snapshot is already durable (usually the unknown attempt), so it
+        needs no admission slot. Dirty/uncertain snapshots remain writer-owned
+        until reconciliation, but are no longer protected as live controls.
+        """
+        if identifier is None:
+            return
+        _bounds(1, identifier)
+        with self._cv:
+            slot = self._slots.get(identifier)
+            if slot is None:
+                return
+            slot.terminal = True
+            if slot.dirty_since is None and not slot.uncertain:
+                del self._slots[identifier]
+                self._forced.discard(identifier)
+            self._publication += 1
+            self._cv.notify_all()
+
     def state(self, identifier):
         with self._cv:
             self._expire()

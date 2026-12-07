@@ -109,6 +109,14 @@ confirmed durable. It is not a failed tool call. Controls can also return
 `activity_id` and `activity_recorded` receipt fields without replacing their known
 domain result. These confirmations are not proof the client received a response.
 
+Final bounded metadata is captured in memory before waiting for recording
+workers. Worker overload or an exhausted response budget can therefore leave a
+known outcome pending, but does not discard it; the lifetime writer can still
+save it later. If even memory capture fails, the closed request releases its
+admission without inventing a final outcome. Its durable initial control attempt
+can remain Unknown. Dirty or uncertain snapshots stay writer-owned until they
+are reconciled, and other genuinely active controls remain protected.
+
 The owner page includes `recording` metadata: current writer availability when
 buffered (otherwise the last observed confirmation), a saturating `unconfirmed_requests`
 count, and `basis: current-listener`. Missing admission, storage failure or an
