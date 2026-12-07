@@ -209,6 +209,33 @@ async def test_failed_final_history_update_preserves_known_mutation_and_exposes_
 
 
 @pytest.mark.asyncio
+async def test_failed_final_history_update_on_read_omits_control_receipt_fields(
+    controls, monkeypatch
+):
+    import json
+
+    from repeater.mcp.store import StoreError
+    from repeater.mcp.tools import MonitoringOutput
+
+    def fail_finish(self, identifier, result):
+        raise StoreError("PRIVATE_FINAL_FAILURE_MARKER")
+
+    monkeypatch.setattr(ActivityStore, "finish", fail_finish)
+    async with raw_http(controls, "read_only") as http:
+        response = await http.post(
+            RESOURCE,
+            json=mutation_request("get_repeater_settings", {}),
+            headers={"mcp-name": "get_repeater_settings"},
+        )
+    body = response.json()["result"]
+    assert response.status_code == 200 and body.get("isError") is not True
+    assert set(body["structuredContent"]) == set(MonitoringOutput.model_fields)
+    assert set(json.loads(body["content"][0]["text"])) == set(MonitoringOutput.model_fields)
+    assert response.headers["x-openhop-mcp-activity-recorded"] == "false"
+    assert "PRIVATE_FINAL_FAILURE_MARKER" not in response.text
+
+
+@pytest.mark.asyncio
 async def test_initial_uncertain_attempt_is_durable_before_domain_callback(controls, monkeypatch):
     import threading
 

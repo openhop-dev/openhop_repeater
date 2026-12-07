@@ -201,7 +201,7 @@ class MonitoringMCPServer(MCPServer):
                 }
             )
             recorded = await self.application.finish_activity(identifier, outcome)
-            if not recorded and isinstance(payload, dict):
+            if name in WRITE_TOOLS and not recorded and isinstance(payload, dict):
                 payload = {**payload, "activity_id": identifier, "activity_recorded": False}
                 result = result.model_copy(
                     update={
@@ -403,6 +403,10 @@ class MCPApplication:
         try:
             remaining = self.activity_lane.timeout
             http_deadline = HTTP_RPC_DEADLINE.get()
+            request = REQUEST_ACTIVITY.get()
+            durable_control = (
+                request is not None and request.identifier == identifier and request.durable_control
+            )
             if http_deadline is not None:
                 remaining = min(remaining, http_deadline - time.monotonic() - 0.1)
             if remaining <= 0:
@@ -417,12 +421,7 @@ class MCPApplication:
                         if targets is None
                         else history.finish(identifier, result, targets=targets)
                     )
-                    request = REQUEST_ACTIVITY.get()
-                    if (
-                        self.activity_buffer is not None
-                        and request is not None
-                        and request.durable_control
-                    ):
+                    if self.activity_buffer is not None and durable_control:
                         return history.flush(identifier, cancel=cancel, deadline=deadline)
                     return recorded
 
