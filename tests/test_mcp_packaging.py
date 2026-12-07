@@ -86,7 +86,18 @@ def test_docker_install_includes_mcp_by_default_with_sdk_free_variant(switch, ex
     )
     assert result.returncode == 0, result.stderr
     assert result.stdout.splitlines() == ["install", "--no-cache-dir", expected]
-    assert re.findall(r"^EXPOSE (.*)$", dockerfile, re.M) == ["8000"]
+
+
+def test_docker_exposes_webui_and_optional_mcp_tcp_ports():
+    from repeater.mcp.config import MCPSettings
+
+    dockerfile = (ROOT / "dockerfile").read_text()
+    exposed = {
+        port.removesuffix("/tcp")
+        for instruction in re.findall(r"^EXPOSE (.*)$", dockerfile, re.M)
+        for port in instruction.split()
+    }
+    assert {"8000", str(MCPSettings().port)} <= exposed
 
 
 def test_new_native_webui_and_both_helper_templates_select_mcp_explicitly():
@@ -232,3 +243,14 @@ def test_ci_wheel_resources_are_checked_outside_the_source_checkout():
 def test_docker_source_is_writable_for_unprivileged_scm_version_generation():
     dockerfile = (ROOT / "dockerfile").read_text()
     assert "COPY --chown=${USER}:${GROUP} repeater ./repeater" in dockerfile
+
+
+def test_default_compose_publishes_the_manually_enabled_mcp_listener():
+    from repeater.mcp.config import MCPSettings
+
+    defaults = MCPSettings()
+    compose = yaml.safe_load((ROOT / "docker-compose.yml").read_text())
+    ports = compose["services"]["openhop-repeater"]["ports"]
+    assert f"{defaults.port}:{defaults.port}" in ports
+    # Publishing the socket must not opt the application into MCP.
+    assert defaults.enabled is False

@@ -14,6 +14,7 @@ separate from backend source tests; earlier evidence remains historical.
 ## Start here
 
 - [Operator setup and configuration](../../docs/mcp.md)
+- [Docker port publishing and bridge-network Connection URL](../../docs/mcp.md#docker-compose)
 - [Secret-free copyable agent prompt and client examples](../../docs/mcp-agent-setup.md#copyable-agent-setup-prompt)
 - [Acceptance status](../../docs/mcp-client-acceptance.md)
 - [Radio management, pending configuration and diagnostics](../../docs/mcp-radio-management.md)

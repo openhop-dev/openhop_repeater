@@ -48,6 +48,54 @@ optional connection overrides are editable. An opted-in listener that fails rema
 can be diagnosed. YAML changes require restart; saved configuration is not proof
 that the running listener adopted it.
 
+### Docker Compose
+
+The default image installs the MCP SDK and the shipped Compose file publishes
+TCP port `8001` alongside the WebUI on `8000`. Publishing the port does **not**
+enable MCP: the listener and tab stay off until the manual YAML opt-in.
+Upgrade or rebuild the image first; a new port mapping cannot add MCP to an old
+image. See [Docker image updates](../README.md#image-updates-and-persistent-plugins).
+
+For the default bridge network, edit the persistent `config.yaml` before creating
+agent tokens:
+
+```yaml
+mcp:
+  enabled: true
+  host: 0.0.0.0
+  public_url: http://192.168.1.50:8001/mcp
+```
+
+`192.168.1.50` is illustrative: replace it with the **Docker host's trusted-LAN
+address**, not the container's bridge address. Automatic detection inside a
+container can advertise its container-only address. Keep the bind address as
+`0.0.0.0` **inside** the container; the Docker host's LAN address is not a local
+container interface. The same URL override is available through **MCP → Edit →
+Connection URL**. Changing an existing explicit URL or switching from automatic
+to an override requires replacement tokens.
+
+Apply the updated Compose port mapping and reload YAML by recreating only the
+Repeater container, keeping its config/data volumes:
+
+```bash
+docker compose up -d --force-recreate openhop-repeater
+```
+
+For a local source build, keep the build override instead of switching back to
+the published image:
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.build.yml up -d --build --force-recreate openhop-repeater
+```
+
+A plain `docker compose restart` reloads YAML but cannot add a published port.
+If you publish a different **host** port, use that port in `public_url`; if you
+change `mcp.port` inside the container, also update the mapping's container port.
+Keep the published port restricted to a trusted LAN/interface or host firewall,
+never forward it from the WAN, and remember that HTTP does not encrypt tokens.
+Custom images built with `INSTALL_MCP=0` must be rebuilt with `INSTALL_MCP=1`
+before enabling MCP; that SDK-free build option remains supported.
+
 ## Create and revoke agent tokens
 
 1. Log into the owner's WebUI and open MCP.

@@ -548,6 +548,11 @@ docker compose up -d
 The Docker image includes the default RepeaterUI but no longer downloads or bundles
 openHop Console. Install optional Console functionality through the plugin catalogue.
 
+Compose publishes the WebUI on TCP `8000` and optional native MCP on TCP `8001`.
+MCP remains **off by default**, including its UI tab. For the manual YAML opt-in,
+Docker host LAN Connection URL, and applying the new mapping to an existing
+container, see [MCP Docker setup](docs/mcp.md#docker-compose).
+
 Before upgrading an older image with `/opt/pymc_console/web/html` selected as its
 frontend, switch back to the default RepeaterUI. The old bundled directory is absent
 from new images. Existing plugin data remains in the persistent data volume.

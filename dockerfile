@@ -89,6 +89,7 @@ RUN chmod +x /usr/local/bin/docker-entrypoint.sh
 
 USER ${USER}
 
-EXPOSE 8000
+# MCP remains disabled until the operator opts in through config.yaml.
+EXPOSE 8000 8001
 
 ENTRYPOINT ["/usr/bin/tini", "-g", "--", "/usr/local/bin/docker-entrypoint.sh"]
