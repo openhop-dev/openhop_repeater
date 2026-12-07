@@ -137,7 +137,10 @@ its model provider; that is a separate client data-sharing decision.
   row's `{timestamp, id}`. Both bounds are required for continuation. If even one
   packet cannot fit the response budget, the tool returns `response_too_large`.
 - `get_traffic_summary`: coherent observed traffic aggregates for a supported
-  rolling hour window (`1`, `6`, `24`, `48`, `168`).
+  rolling hour window (`1`, `6`, `24`, `48`, `168`) or an explicit half-open
+  RFC3339 `start_time` and `end_time` pair. Optional `bucket_seconds` groups the
+  same counts from the window start, oldest first, omitting empty buckets.
+  Choose a width that fits the configured row limit.
 
 Hard monitoring ceilings are **200 rows** and **168 hours**; configuration may
 lower them. Envelopes identify source, generation/observation time, data source,

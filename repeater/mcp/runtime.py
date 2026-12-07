@@ -89,7 +89,7 @@ class MCPRuntime:
                 "packet_hash",
                 "before",
             },
-            "get_traffic_summary": {"hours"},
+            "get_traffic_summary": {"hours", "start_time", "end_time", "bucket_seconds"},
             "get_radio_diagnostics": {"radio_id", "start_time", "end_time", "limit"},
             "get_radio_capabilities": {"radio_id", "limit"},
         }
@@ -168,22 +168,35 @@ class MCPRuntime:
                     raise RuntimeReadError("invalid_arguments")
                 out[field] = value
         if name == "get_traffic_summary":
-            supported = [
-                hours
-                for hours in (1, 6, 24, 48, 168)
-                if hours <= self.settings.limits.max_history_hours
-            ]
+            maximum = self.settings.limits.max_history_hours
+            start_time, end_time = args.get("start_time"), args.get("end_time")
             hours = args.get("hours")
-            if hours is None:
-                hours = max((value for value in supported if value <= 24), default=None)
-            if type(hours) is not int or hours not in supported:
-                raise RuntimeReadError("invalid_arguments")
+            if start_time is not None or end_time is not None:
+                if hours is not None or start_time is None or end_time is None:
+                    raise RuntimeReadError("invalid_arguments")
+                start, end = packet_window(start_time, end_time, now, maximum)
+            else:
+                supported = [h for h in (1, 6, 24, 48, 168) if h <= maximum]
+                if hours is None:
+                    hours = max(h for h in supported if h <= 24)
+                if type(hours) is not int or hours not in supported:
+                    raise RuntimeReadError("invalid_arguments")
+                start, end = now - timedelta(hours=hours), now
             out = {
-                "start_timestamp": (now - timedelta(hours=hours)).timestamp(),
-                "end_timestamp": now.timestamp(),
+                "start_timestamp": start.timestamp(),
+                "end_timestamp": end.timestamp(),
                 "hours": hours,
                 "limit": min(1000, self.settings.limits.max_rows),
             }
+            seconds = args.get("bucket_seconds")
+            if seconds is not None:
+                if (
+                    type(seconds) is not int
+                    or not 1 <= seconds <= 604800
+                    or (end - start).total_seconds() > seconds * out["limit"]
+                ):
+                    raise RuntimeReadError("invalid_arguments")
+                out["bucket_seconds"] = seconds
         return out
 
     async def call(self, name: str, args: dict, authorize=None, admit=None) -> dict:

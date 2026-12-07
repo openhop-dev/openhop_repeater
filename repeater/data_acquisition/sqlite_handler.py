@@ -983,6 +983,7 @@ class SQLiteHandler:
         start_timestamp,
         end_timestamp,
         limit=50,
+        bucket_seconds=None,
         cancel_event,
         deadline,
     ) -> dict:
@@ -990,21 +991,38 @@ class SQLiteHandler:
         if type(limit) is not int or not 1 <= limit <= 1000:
             raise ValueError("invalid row limit")
         params = (start_timestamp, end_timestamp)
+        counts = """COUNT(*) AS record_count,
+                    COALESCE(SUM(transmitted=1),0) AS local_tx_recorded_count,
+                    COALESCE(SUM(transmitted=0),0) AS not_transmitted_count,
+                    COALESCE(SUM(is_duplicate=1),0) AS duplicate_count"""
+        window = "FROM packets WHERE timestamp >= ? AND timestamp < ?"
         with self.monitoring_read_connection(cancel_event=cancel_event, deadline=deadline) as conn:
             conn.execute("BEGIN")
             totals = dict(
                 conn.execute(
-                    """SELECT COUNT(*) AS record_count, MAX(timestamp) AS last_observed_timestamp,
-                    COALESCE(SUM(CASE WHEN transmitted=1 THEN 1 ELSE 0 END),0)
-                        AS local_tx_recorded_count,
-                    COALESCE(SUM(CASE WHEN transmitted=0 THEN 1 ELSE 0 END),0)
-                        AS not_transmitted_count,
-                    COALESCE(SUM(CASE WHEN is_duplicate=1 THEN 1 ELSE 0 END),0)
-                        AS duplicate_count
-                    FROM packets WHERE timestamp >= ? AND timestamp < ?""",
-                    params,
+                    f"SELECT {counts}, MAX(timestamp) AS last_observed_timestamp {window}", params
                 ).fetchone()
             )
+            series = {}
+            if bucket_seconds is not None:
+                # Compare against actual bucket edges; subtracting two REAL
+                # timestamps can round an exact boundary into the previous bin.
+                rows = conn.execute(
+                    f"""WITH RECURSIVE bins(i) AS (
+                            SELECT 0 UNION ALL SELECT i+1 FROM bins
+                            WHERE i+1 < :limit AND :start + (i+1)*:step < :end
+                        ) SELECT :start + i*:step AS start_timestamp, {counts}
+                        FROM bins JOIN packets ON timestamp >= :start + i*:step
+                            AND timestamp < MIN(:end, :start + (i+1)*:step)
+                        GROUP BY i ORDER BY i""",  # nosec B608
+                    {
+                        "start": start_timestamp,
+                        "end": end_timestamp,
+                        "step": bucket_seconds,
+                        "limit": limit,
+                    },
+                )
+                series = {"bucket_seconds": bucket_seconds, "buckets": [dict(row) for row in rows]}
             types = conn.execute(
                 """SELECT type AS packet_type, COUNT(*) AS record_count FROM packets
                     WHERE timestamp >= ? AND timestamp < ? GROUP BY type
@@ -1031,6 +1049,7 @@ class SQLiteHandler:
             conn.commit()
             return {
                 "totals": totals,
+                **series,
                 "packet_types": [dict(row) for row in types[:limit]],
                 "not_transmitted_reasons": [dict(row) for row in drops[:limit]],
                 "radios": [dict(row) for row in radios[:limit]],

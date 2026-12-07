@@ -334,6 +334,17 @@ def register_tools(application):
     @sdk.tool(annotations=annotations, structured_output=True)
     async def get_traffic_summary(
         hours: HourWindow | None = None,
+        start_time: str | None = None,
+        end_time: str | None = None,
+        bucket_seconds: Annotated[int | None, Field(strict=True, ge=1, le=604800)] = None,
     ) -> MonitoringOutput:
-        """Read fresh coherent traffic aggregates. Local TX is not delivery; not-transmitted is not proven loss."""
-        return await invoke("get_traffic_summary", {"hours": hours})
+        """Summarize rolling hours or a half-open RFC3339 interval, optionally in sparse time buckets. Local TX is not delivery; not-transmitted is not proven loss."""
+        return await invoke(
+            "get_traffic_summary",
+            {
+                "hours": hours,
+                "start_time": start_time,
+                "end_time": end_time,
+                "bucket_seconds": bucket_seconds,
+            },
+        )
