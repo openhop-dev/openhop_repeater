@@ -73,6 +73,23 @@ def _normalised_owned(config):
     return owned_radio_configuration(normalize_modem_config(config, warn=False))
 
 
+def _overlay_radio_sections(config, saved):
+    candidate = copy.deepcopy(config)
+    for key in RADIO_CONFIG_KEYS:
+        candidate.pop(key, None)
+        if key in saved:
+            candidate[key] = copy.deepcopy(saved[key])
+    return candidate
+
+
+def overlay_pending_radio_configuration(config, path):
+    """Return a snapshot of config with pending saved radio sections overlaid, if any."""
+    if pending_radio_configuration(path) is None:
+        return copy.deepcopy(config)
+    saved = read_pending_saved_config(path)
+    return _overlay_radio_sections(config, saved)
+
+
 def protect_pending_radio_configuration(config, path):
     marker = pending_radio_configuration(path)
     if marker is None:
@@ -82,9 +99,4 @@ def protect_pending_radio_configuration(config, path):
     if current not in (_normalised_owned(marker.loaded), _normalised_owned(saved)):
         raise ValueError("pending_radio_configuration")
     # Preserve exact saved aliases, credentials and values, not a normalised copy.
-    candidate = copy.deepcopy(config)
-    for key in RADIO_CONFIG_KEYS:
-        candidate.pop(key, None)
-        if key in saved:
-            candidate[key] = copy.deepcopy(saved[key])
-    return candidate
+    return _overlay_radio_sections(config, saved)

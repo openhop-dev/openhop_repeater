@@ -354,7 +354,7 @@ def execute(daemon, name, args):
     if name == "update_radio_settings":
         config = daemon.config
         ids, default, boards = radio_targets(daemon)
-        target = args.get("radio_id") or default
+        target = default if args.get("radio_id") is None else args["radio_id"]
         if target not in ids:
             raise RuntimeReadError("invalid_arguments")
         patch = args["settings"]
