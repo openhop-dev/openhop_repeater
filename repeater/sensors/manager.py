@@ -6,6 +6,7 @@ import threading
 import time
 from typing import Any, Dict, List, Optional
 
+from .base import SensorBase
 from .registry import SensorRegistry
 
 
@@ -59,6 +60,8 @@ class SensorManager:
 
     def reload(self) -> None:
         self.sensors = []
+        with self._readings_lock:
+            self._latest_readings = []
         for definition in self._get_sensor_definitions():
             if not definition.get("enabled", True):
                 continue
@@ -72,6 +75,8 @@ class SensorManager:
             try:
                 self._load_sensor_module(sensor_type)
                 sensor = self.registry.create(sensor_type, name=name, config=definition)
+                if isinstance(sensor, SensorBase):
+                    sensor.set_readings_provider(self.get_cached_readings)
             except Exception as exc:
                 self.log.warning("Skipping sensor %r of type %r: %s", name, sensor_type, exc)
                 continue
@@ -103,12 +108,27 @@ class SensorManager:
 
     def stop(self) -> None:
         if not self._running:
+            with self._readings_lock:
+                self._latest_readings = []
             return
         self._stop_event.set()
         if self._poll_thread and self._poll_thread.is_alive():
             self._poll_thread.join(timeout=2.0)
         self._running = False
+        with self._readings_lock:
+            self._latest_readings = []
         self.log.info("Sensor manager polling stopped")
+
+    def get_cached_readings(self) -> List[Dict[str, Any]]:
+        """Return a snapshot without exposing mutable cached envelopes or flat data."""
+        with self._readings_lock:
+            snapshots = []
+            for reading in self._latest_readings:
+                snapshot = dict(reading)
+                if isinstance(snapshot.get("data"), dict):
+                    snapshot["data"] = dict(snapshot["data"])
+                snapshots.append(snapshot)
+            return snapshots
 
     def read_all(self) -> List[Dict[str, Any]]:
         readings: List[Dict[str, Any]] = []
