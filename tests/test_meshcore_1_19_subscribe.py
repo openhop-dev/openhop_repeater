@@ -66,10 +66,11 @@ def _sub(client, *, region=None, packet=None, clock=lambda: 1000, **kw):
     )
 
 
-def test_subscribe_reply_and_state():
+@pytest.mark.parametrize("name", ["washington", "#washington"])
+def test_subscribe_reply_and_state(name):
     c = _client()
-    reply = _sub(c, deltas=_temp_delta(), timeout=600)
-    assert reply == struct.pack("<H", 600) + b"\x00\x00" + b"washington"
+    reply = _sub(c, region=_region(name=name), deltas=_temp_delta(), timeout=600)
+    assert reply == struct.pack("<H", 600) + b"\x00\x00" + name.encode("utf-8")
     assert c.telem_push_tag == b"TAG!"
     assert c.telem_scope_region_id == 7
     assert c.telem_expiry == 1600
@@ -127,7 +128,7 @@ def test_request_region_wins_over_the_default_unless_wildcard():
 
     wildcard = RegionMap().wildcard
     pkt = SimpleNamespace(_recv_region_entry=wildcard)
-    assert _sub(c, packet=pkt, deltas=_temp_delta()).endswith(b"washington")
+    assert _sub(c, packet=pkt, deltas=_temp_delta())[4:] == b"#washington"
 
 
 def test_declared_length_past_the_body_reads_zeros():

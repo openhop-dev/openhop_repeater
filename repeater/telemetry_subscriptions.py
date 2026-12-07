@@ -220,9 +220,8 @@ def _role(client) -> int:
 
 
 def region_reply_name(region) -> str:
-    """The name a subscription reply carries, as firmware's region names (no ``#``)."""
-    name = (getattr(region, "name", "") or "").strip()
-    return name[1:] if name.startswith("#") else name
+    """Return the SUBSCRIBE scope name, including any leading ``#``."""
+    return (getattr(region, "name", "") or "").strip()
 
 
 def handle_subscribe(

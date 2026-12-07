@@ -615,5 +615,5 @@ async def test_locally_injected_scoped_request_records_its_region():
         pkt,
         default_region_fn=lambda: oregon,
     )
-    assert reply.endswith(b"washington")
+    assert reply[4:] == b"#washington"
     assert client.telem_scope_region_id == 1
