@@ -14,6 +14,22 @@ from openhop_core.protocol.packet_utils import calculate_lora_airtime_ms
 
 logger = logging.getLogger("SQLiteHandler")
 
+# Only this fixed expression is interpolated in MCP queries. Values are bound separately.
+_MONITORING_DROP_REASON = """CASE
+    WHEN drop_reason IS NULL OR drop_reason = '' THEN NULL
+    WHEN drop_reason IN ('Duplicate', 'No TX mode', 'Repeat disabled', 'Duty cycle limit',
+        'Empty payload', 'Path too long', 'Invalid advert packet', 'Direct: no path',
+        'Direct: not for us', 'Max flood hops limit reached', 'Path hop count at maximum',
+        'Marked do not retransmit', 'Unscoped flood policy disabled',
+        'Transport code not allowed to flood', 'Multipart', 'Path would exceed MAX_PATH_SIZE',
+        'FLOOD loop detected (minimal)', 'FLOOD loop detected (moderate)',
+        'FLOOD loop detected (strict)', 'advert rate limit exceeded', 'trace_received')
+        THEN drop_reason
+    WHEN drop_reason GLOB 'Max flood hops limit reached (*)' THEN 'Max flood hops limit reached'
+    WHEN drop_reason GLOB 'advert penalty box active (*)' THEN 'advert penalty box active'
+    WHEN drop_reason GLOB 'advert min-interval hit (*)' THEN 'advert min-interval hit'
+    ELSE 'Other recorded reason' END"""
+
 # Every column the airtime charts read. idx_packets_airtime must hold all of
 # them: on slow storage the difference between an index-only range scan and a
 # heap lookup per row is what keeps a 24 h window inside the client timeout.
@@ -822,22 +838,15 @@ class SQLiteHandler:
             raise ValueError("invalid row limit")
         with self.monitoring_read_connection(cancel_event=cancel_event, deadline=deadline) as conn:
             rows = conn.execute(
-                """SELECT id, timestamp, type, route, length, rssi, snr, score,
+                f"""SELECT id, timestamp, type, route, length, rssi, snr, score,
                     transmitted, is_duplicate, payload_length,
                     substr(packet_hash,1,64) AS packet_hash,
                     substr(rx_radio_id,1,128) AS rx_radio_id,
                     substr(tx_radio_id,1,128) AS tx_radio_id,
-                    CASE WHEN drop_reason IS NULL OR drop_reason = '' THEN NULL
-                         WHEN drop_reason IN ('Duplicate', 'No TX mode', 'Repeat disabled',
-                              'Duty cycle limit', 'Empty payload', 'Path too long',
-                              'Invalid advert packet', 'Direct: no path', 'Direct: not for us',
-                              'Max flood hops limit reached', 'Path hop count at maximum',
-                              'Marked do not retransmit', 'Unscoped flood policy disabled',
-                              'Transport code not allowed to flood', 'Multipart')
-                         THEN drop_reason ELSE 'Other recorded reason' END AS drop_reason
+                    {_MONITORING_DROP_REASON} AS drop_reason
                     FROM packets WHERE timestamp >= ? AND timestamp < ?
                         AND (? IS NULL OR type = ?) AND (? IS NULL OR route = ?)
-                    ORDER BY timestamp DESC, id DESC LIMIT ?""",
+                    ORDER BY timestamp DESC, id DESC LIMIT ?""",  # nosec B608
                 (start_timestamp, end_timestamp, packet_type, packet_type, route, route, limit + 1),
             ).fetchall()
             return {"packets": [dict(row) for row in rows[:limit]], "truncated": len(rows) > limit}
@@ -991,16 +1000,10 @@ class SQLiteHandler:
                 (*params, limit + 1),
             ).fetchall()
             drops = conn.execute(
-                """SELECT CASE WHEN drop_reason IS NULL OR drop_reason='' THEN 'No recorded reason'
-                    WHEN drop_reason IN ('Duplicate', 'No TX mode', 'Repeat disabled',
-                        'Duty cycle limit', 'Empty payload', 'Path too long', 'Invalid advert packet',
-                        'Direct: no path', 'Direct: not for us', 'Max flood hops limit reached',
-                        'Path hop count at maximum', 'Marked do not retransmit',
-                        'Unscoped flood policy disabled', 'Transport code not allowed to flood',
-                        'Multipart') THEN drop_reason ELSE 'Other recorded reason' END AS reason,
+                f"""SELECT COALESCE({_MONITORING_DROP_REASON}, 'No recorded reason') AS reason,
                     COUNT(*) AS record_count FROM packets
                     WHERE timestamp >= ? AND timestamp < ? AND transmitted=0
-                    GROUP BY reason ORDER BY record_count DESC, reason LIMIT ?""",
+                    GROUP BY reason ORDER BY record_count DESC, reason LIMIT ?""",  # nosec B608
                 (*params, limit + 1),
             ).fetchall()
             radios = conn.execute(
