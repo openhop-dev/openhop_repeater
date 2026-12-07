@@ -34,8 +34,9 @@ class HardwareStatsCollector:
             try:
                 self._cpu_baseline = self._cpu_counters()
                 self._cpu_last_time = time.monotonic()
-            except Exception:
-                pass
+            except Exception as exc:
+                # No baseline yet: the first measure sets it and reports 0.
+                logger.debug("CPU counters not read at start: %s", exc)
 
     # Minimum span, in seconds, for a CPU usage average to be meaningful.
     CPU_MIN_SPAN = 1.0
