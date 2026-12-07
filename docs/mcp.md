@@ -119,6 +119,9 @@ its model provider; that is a separate client data-sharing decision.
   without saving, hardware I/O, restart or transmission.
 - `get_radio_diagnostics`: loaded endpoint caches and bounded physical-egress
   history, with explicit unknown readiness/freshness and local-only outcomes.
+  Physical sends are recorded separately only on multi-radio nodes. Earlier
+  records for still-loaded radio IDs remain visible after a topology change.
+  Counts describe recorded rows, not all sends. Use `get_traffic_summary` for station-level local TX.
 - `get_radio_capabilities`: loaded backend identity, supported configuration
   fields, restart requirements, application input bounds, driver-declared limits
   and cached device feature advertisements, without probing hardware. Hardware

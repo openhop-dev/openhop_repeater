@@ -352,6 +352,7 @@ def snapshot(
     history = {
         "availability": "unavailable",
         "basis": "physical-egress-records",
+        "collection_policy": "multi-radio-only",
         "error_code": "unavailable",
         "rows_considered": None,
         "row_limit": EGRESS_ROW_LIMIT,
@@ -382,6 +383,17 @@ def snapshot(
         )
         for row in rows:
             egress = recorded["radios"][row["radio_id"]]
+            # Earlier multi-radio records still count after a topology change.
+            if not egress["local_send_count"] and (
+                len(endpoints) == 1 or topology_source == "boot-metadata"
+            ):
+                row["egress"] = {
+                    "availability": "unavailable",
+                    "reason": "current-topology-unknown"
+                    if topology_source == "boot-metadata"
+                    else "current-topology-single-radio",
+                }
+                continue
             timestamp = egress.pop("last_timestamp")
             egress["last_time"] = (
                 utc_string(datetime.fromtimestamp(timestamp, timezone.utc))
