@@ -825,6 +825,24 @@ class ConfigManager:
             logger.error(f"Failed to refresh repeater security: {e}")
             return False
 
+    def refresh_room_security(self, name: str) -> Optional[bool]:
+        """Push the named room's saved passwords to its live ACL."""
+        daemon = self.daemon
+        login_helper = getattr(daemon, "login_helper", None) if daemon else None
+        refresh = getattr(login_helper, "refresh_room_security", None)
+        if not callable(refresh):
+            return None
+        try:
+            with _CONFIG_WRITE_LOCK:
+                rooms = self.config.get("identities", {}).get("room_servers") or []
+                for room in rooms:
+                    if room.get("name") == name:
+                        return refresh(name, room.get("settings") or {}) is not False
+                return False
+        except Exception as e:
+            logger.error(f"Failed to refresh security for room '{name}': {e}")
+            return False
+
     def update_and_save(
         self,
         updates: Dict[str, Any],

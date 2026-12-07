@@ -3,12 +3,15 @@
 import logging
 import asyncio
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, call, patch
 
 import cherrypy
 import pytest
+from openhop_core import LocalIdentity
 
+from repeater.config_manager import ConfigManager
 from repeater.data_acquisition.gps_service import GPSService
+from repeater.handler_helpers.login import LoginHelper
 from repeater.handler_helpers.mesh_cli import MeshCLI
 from repeater.handler_helpers.room_server import RoomServer
 from repeater.handler_helpers.text import TextHelper
@@ -17,6 +20,7 @@ from repeater.main import RepeaterDaemon
 from repeater.web.api_endpoints import APIEndpoints
 
 from .test_main_py_coverage import _FakeIdentity, _base_config
+from .test_login_reply_acl_wire import _build_login_packet
 
 
 def _cli(security=None):
@@ -562,15 +566,101 @@ def test_the_acl_is_asked_under_the_save_lock_and_the_live_update_runs_after_it(
     assert calls == [("acl", True, "guestpw"), ("live", False, ["repeater"])]
 
 
-def test_room_cli_repeater_passwords_report_a_failed_acl_refresh():
-    """A room's password and guest.password write the repeater's credentials."""
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "is_room, command, password_key, reply",
+    [
+        (True, "password", "admin_password", "password now: new-secret"),
+        (True, "set guest.password", "guest_password", "OK"),
+        (False, "password", "admin_password", "password now: new-secret"),
+        (False, "set guest.password", "guest_password", "OK"),
+    ],
+)
+async def test_cli_password_changes_apply_to_the_target_login(
+    tmp_path, command, password_key, reply, is_room
+):
+    repeater_security = {"admin_password": "rpt-admin", "guest_password": "rpt-guest"}
+    room_security = {
+        "admin_password": "room-admin",
+        "guest_password": "room-guest",
+        "ro_password": "room-read-only",
+    }
+    repeater_cli, cfg = _cli(repeater_security)
+    room = {"name": "alpha", "settings": dict(room_security)}
+    other = {"name": "beta", "settings": {"admin_password": "other-admin"}}
+    cfg["identities"] = {"room_servers": [room, other]}
+    login = LoginHelper(IdentityManager(cfg), config=cfg)
+    identity = LocalIdentity(seed=b"A" * 32)
+    login.register_identity(
+        room["name"] if is_room else "repeater",
+        identity,
+        identity_type="room_server" if is_room else "repeater",
+        config=room if is_room else cfg,
+    )
+    send = MagicMock()
+    login.handlers[identity.get_public_key()[0]].set_send_packet_callback(send)
+    manager = ConfigManager(tmp_path / "config.yaml", cfg, SimpleNamespace(login_helper=login))
+    manager.live_update_daemon = MagicMock()
+    repeater_cli.config_manager = manager
+    # A config import can replace the entry passed to the login handler.
+    room = {"name": room["name"], "settings": dict(room_security)}
+    cfg["identities"]["room_servers"][0] = room
+    room_cli = MeshCLI(
+        manager.config_path,
+        cfg,
+        manager,
+        identity_type="room_server",
+        room_config_lookup=lambda: room,
+    )
+    cli = room_cli if is_room else repeater_cli
+
+    async def logs_in(password):
+        send.reset_mock()
+        packet = _build_login_packet(LocalIdentity(), identity, password, room=is_room)
+        assert await login.process_login_packet(packet)
+        return send.called
+
+    old_password = (room_security if is_room else repeater_security)[password_key]
+    assert await logs_in(old_password)
+    if is_room:
+        conflicts = [value for key, value in room_security.items() if key != password_key]
+        for conflict in conflicts:
+            assert "must differ from" in _run(cli, f"{command} {conflict}")
+    assert _run(cli, f"{command} new-secret") == reply
+    target = room["settings"] if is_room else cfg["repeater"]["security"]
+    assert target == {
+        **(room_security if is_room else repeater_security),
+        password_key: "new-secret",
+    }
+    if is_room:
+        assert cfg["repeater"]["security"] == repeater_security
+        assert _run(cli, "get guest.password") == f"> {target['guest_password']}"
+    else:
+        assert room["settings"] == room_security
+    assert other["settings"] == {"admin_password": "other-admin"}
+    assert await logs_in("new-secret")
+    assert not await logs_in(old_password)
+
+
+def test_room_cli_passwords_report_a_failed_acl_refresh():
+    from repeater.config_manager import _CONFIG_WRITE_LOCK
+
     _, cfg = _cli()
     room = {"name": "alpha", "settings": {}}
     cfg["identities"] = {"room_servers": [room]}
+
+    def save():
+        assert _CONFIG_WRITE_LOCK._is_owned()
+        return True
+
+    def refresh(_name):
+        assert _CONFIG_WRITE_LOCK._is_owned()
+        return False
+
     mgr = SimpleNamespace(
-        save_to_file=MagicMock(return_value=True),
+        save_to_file=MagicMock(side_effect=save),
         live_update_daemon=MagicMock(),
-        refresh_repeater_security=MagicMock(return_value=False),
+        refresh_room_security=MagicMock(side_effect=refresh),
     )
     room_cli = MeshCLI(
         "/tmp/cfg.yaml", cfg, mgr, identity_type="room_server", room_config_lookup=lambda: room
@@ -578,6 +668,9 @@ def test_room_cli_repeater_passwords_report_a_failed_acl_refresh():
     error = "Error: saved, but not active until restart"
     assert _run(room_cli, "password adminpw2") == error
     assert _run(room_cli, "set guest.password guestpw") == error
+    assert mgr.refresh_room_security.call_args_list == [call("alpha"), call("alpha")]
+    assert room["settings"] == {"admin_password": "adminpw2", "guest_password": "guestpw"}
+    assert cfg["repeater"]["security"] == {}
     # The room's own ro.password has no live login behind it.
     assert _run(room_cli, "set ro.password readonly") == "OK"
 

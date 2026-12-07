@@ -797,9 +797,6 @@ class ACL:
 
         target_identity_config = target_identity_config or {}
 
-        # Check for identity-specific passwords (required for room servers)
-        identity_settings = target_identity_config.get("settings", {})
-
         # Determine if this is a room server by checking the type field
         identity_type = target_identity_config.get("type", "")
         is_room_server = identity_type == "room_server"
@@ -808,25 +805,26 @@ class ACL:
         if sync_since is not None:
             logger.debug(f"Client sync_since timestamp: {sync_since}")
 
-        if is_room_server:
-            # Room servers use passwords from their settings section only
-            # Empty strings are treated as "not set"
+        identity_settings = target_identity_config.get("settings")
+        if is_room_server and identity_settings is not None:
+            # A caller may supply room credentials explicitly. Registered
+            # handlers use the live ACL settings below.
             admin_pwd = identity_settings.get("admin_password") or None
             guest_pwd = identity_settings.get("guest_password") or None
-
-            if not admin_pwd and not guest_pwd:
-                logger.error(
-                    f"Room server '{target_identity_name}' has no passwords configured! Set admin_password and/or guest_password in settings."
-                )
-                return False, 0
         else:
-            # Repeater uses global passwords from its own security section
             admin_pwd = self.admin_password
             guest_pwd = self.guest_password
-            logger.debug(
-                f"Repeater passwords - admin: {'SET' if admin_pwd else 'NONE'}, "
-                f"guest: {'SET' if guest_pwd else 'NONE'}"
+            if not is_room_server:
+                logger.debug(
+                    f"Repeater passwords - admin: {'SET' if admin_pwd else 'NONE'}, "
+                    f"guest: {'SET' if guest_pwd else 'NONE'}"
+                )
+
+        if is_room_server and not admin_pwd and not guest_pwd:
+            logger.error(
+                f"Room server '{target_identity_name}' has no passwords configured! Set admin_password and/or guest_password in settings."
             )
+            return False, 0
 
         admin_pwd = admin_pwd or ""
         guest_pwd = guest_pwd or ""

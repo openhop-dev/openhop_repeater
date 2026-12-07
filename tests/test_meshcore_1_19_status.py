@@ -20,7 +20,6 @@ from openhop_core.protocol.crypto import CryptoUtils
 from repeater.handler_helpers.acl import ACL, PERM_ACL_ADMIN, PERM_ACL_READ_WRITE, ClientInfo
 from repeater.handler_helpers.mesh_cli import MeshCLI
 from repeater.handler_helpers.protocol_request import ProtocolRequestHelper
-from repeater.handler_helpers.room_server import RoomServer
 
 from .test_handler_helpers_path_protocol_text import _SendDest, _status_engine, _status_radio
 
@@ -187,14 +186,9 @@ def test_accepted_room_request_resets_push_failures():
 
 
 def _room(db=None):
-    room = RoomServer.__new__(RoomServer)
-    room.room_hash = 0x42
-    room.room_name = "r"
-    room.db = db or MagicMock()
-    room.packet_injector = AsyncMock()
-    room._keep_alive_acks = {}
-    room._activity_written = {}
-    return room
+    from .test_handler_helpers_room_server import _make_room_server
+
+    return _make_room_server(db=db)
 
 
 @pytest.mark.asyncio
@@ -209,7 +203,7 @@ async def test_direct_keep_alive_acks_with_the_unsynced_count():
     client.out_path = bytearray(b"\x7a")
     since = struct.pack("<I", 1000)
 
-    room.handle_keep_alive(client, 5555, since)
+    await room.handle_keep_alive(client, 5555, since)
     await asyncio.sleep(0.6)
 
     kwargs = db.upsert_client_sync.call_args.kwargs
@@ -221,17 +215,19 @@ async def test_direct_keep_alive_acks_with_the_unsynced_count():
     )[:4]
     assert bytes(packet.payload) == expected + bytes([3])
     assert bytes(packet.path) == b"\x7a"
+    await room.stop()
 
 
 @pytest.mark.asyncio
 async def test_keep_alive_without_a_path_updates_state_but_sends_nothing():
     room = _room()
     client = ClientInfo(LocalIdentity())
-    room.handle_keep_alive(client, 1, b"")
+    await room.handle_keep_alive(client, 1, b"")
     await asyncio.sleep(0.6)
     room.db.upsert_client_sync.assert_called_once()
     assert "sync_since" not in room.db.upsert_client_sync.call_args.kwargs
     room.packet_injector.assert_not_awaited()
+    await room.stop()
 
 
 def test_flood_keep_alive_is_ignored():
