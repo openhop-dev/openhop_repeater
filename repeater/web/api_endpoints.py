@@ -17,6 +17,7 @@ from openhop_core.protocol import CryptoUtils
 from openhop_core.protocol.constants import MAX_PACKET_PAYLOAD, MAX_PATH_SIZE
 
 from repeater import __version__
+from repeater.authentication import CREDENTIAL_EPOCH_KEY, new_credential_epoch
 from repeater.companion.identity_resolve import (
     derive_companion_public_key_hex,
     find_companion_index,
@@ -33,6 +34,7 @@ from repeater.config import resolve_storage_dir, validate_fabric_config
 from repeater.config_manager import _CONFIG_WRITE_LOCK
 from repeater.handler_helpers.acl import role_name as acl_role_name
 from repeater.mcp.config import ConfigError as MCPConfigError, parse_settings as parse_mcp_settings
+from repeater.mcp.defaults import mcp_defaults
 from repeater.modem_config import (
     LEGACY_MODEM_RADIO_TYPES,
     normalize_modem_config,
@@ -47,7 +49,7 @@ from repeater.radio_pending import (
 from repeater.service_utils import get_buildroot_image_info
 from repeater.utils_packet import create_scoped_advert_packet
 
-from .auth.middleware import require_auth
+from .auth.middleware import is_owner_session, require_auth
 from .auth_endpoints import AuthAPIEndpoints
 from .cad_calibration_engine import CADCalibrationEngine
 from .companion_endpoints import CompanionAPIEndpoints
@@ -335,6 +337,58 @@ class APIEndpoints:
 
     def _error(self, error):
         return {"success": False, "error": str(error)}
+
+    @staticmethod
+    def _owner_session_required(action: str):
+        """API keys and query-string JWTs never hold owner authority."""
+        cherrypy.response.status = 403
+        return {
+            "success": False,
+            "error": f"Log in to the WebUI with the admin password to {action}.",
+            "error_code": "owner_session_required",
+        }
+
+    @classmethod
+    def _within_mcp_defaults(cls, value, defaults) -> bool:
+        """True when every supplied MCP field repeats its shipped, disabled default."""
+        if isinstance(defaults, dict):
+            return isinstance(value, dict) and all(
+                key in defaults and cls._within_mcp_defaults(item, defaults[key])
+                for key, item in value.items()
+            )
+        return type(value) is type(defaults) and value == defaults
+
+    def _mcp_import_is_noop(self, incoming) -> bool:
+        current = self.config.get("mcp")
+        if isinstance(incoming, dict) and isinstance(current, dict):
+            return {**current, **incoming} == current
+        return "mcp" in self.config and incoming == current
+
+    def _import_changes_admin_credentials(self, imported_config: dict) -> bool:
+        """Whether the import's wholesale security replacement alters a login secret."""
+        if "repeater" not in imported_config:
+            return False
+        repeater = imported_config["repeater"]
+        if isinstance(repeater, dict) and "security" not in repeater:
+            return False
+        incoming = repeater.get("security") if isinstance(repeater, dict) else None
+        if not isinstance(incoming, dict):
+            incoming = {}
+        current = self.config.get("repeater")
+        current = current.get("security") if isinstance(current, dict) else None
+        if not isinstance(current, dict):
+            current = {}
+        return any(
+            incoming.get(field) not in (REDACTED_CONFIG_VALUE, current.get(field))
+            for field in ("admin_password", "jwt_secret")
+        )
+
+    @staticmethod
+    def _cli_sets_admin_password(command: str) -> bool:
+        # Mirror MeshCLI.handle_command: optional "XX|" sequence prefix, then strip.
+        if len(command) > 4 and command[2] == "|":
+            command = command[3:]
+        return command.strip().startswith("password ")
 
     def _pending_radio_edit_error(self):
         path = getattr(getattr(self, "config_manager", None), "config_path", None)
@@ -1635,6 +1689,8 @@ class APIEndpoints:
             if "security" not in config_yaml["repeater"]:
                 config_yaml["repeater"]["security"] = {}
             config_yaml["repeater"]["security"]["admin_password"] = admin_password
+            # This direct write bypasses ConfigManager; rotate the epoch here too.
+            config_yaml["repeater"]["security"][CREDENTIAL_EPOCH_KEY] = new_credential_epoch()
 
             # Update radio settings - convert MHz/kHz to Hz (used for both SX1262 and KISS modem)
             if "radio" not in config_yaml:
@@ -8933,6 +8989,9 @@ class APIEndpoints:
             command = data.get("command", "").strip()
             if not command:
                 return self._error("Missing 'command' field")
+            if self._cli_sets_admin_password(command) and not is_owner_session():
+                # Otherwise an API key could set the password and log in as owner.
+                return self._owner_session_required("change the admin password")
 
             if not self.daemon_instance or not hasattr(self.daemon_instance, "text_helper"):
                 return self._error("Repeater not initialized")
@@ -8968,6 +9027,9 @@ class APIEndpoints:
         By default, sensitive fields (passwords, JWT secrets, identity keys)
         are redacted.  Pass ?include_secrets=true for a full backup that
         includes all secrets — required for restoring to a new device.
+        A full backup carries the admin password and JWT secret, so it needs
+        an owner session (header Web JWT); API keys and query-string JWTs get
+        HTTP 403 and can still take the redacted export.
 
         Returns: {"success": true, "data": {"meta": {...}, "config": {...}}}
         """
@@ -8978,6 +9040,8 @@ class APIEndpoints:
             import copy
 
             full_backup = str(include_secrets).lower() in ("true", "1", "yes")
+            if full_backup and not is_owner_session():
+                return self._owner_session_required("export a backup that includes secrets")
             with _CONFIG_WRITE_LOCK:
                 config_path = getattr(getattr(self, "config_manager", None), "config_path", None)
                 if not isinstance(config_path, (str, os.PathLike)):
@@ -8988,6 +9052,11 @@ class APIEndpoints:
                     else copy.deepcopy(self.config)
                 )
             exported = normalize_modem_config(snapshot)
+
+            # The rotation epoch is device-local state, not part of any backup.
+            security = exported.get("repeater", {}).get("security")
+            if isinstance(security, dict):
+                security.pop(CREDENTIAL_EPOCH_KEY, None)
 
             if full_backup:
                 # Convert binary identity key to hex for JSON serialisation
@@ -9089,6 +9158,7 @@ class APIEndpoints:
             # setup completes we must still accept the UI's Bearer/API token by
             # resolving credentials here (the global auth tool never ran).
             request_user = self._resolve_optional_request_user()
+            owner = bool(request_user) and is_owner_session()
             if not request_user:
                 try:
                     current_config = self.config
@@ -9179,13 +9249,33 @@ class APIEndpoints:
                     else:
                         imported_radio_tcp.pop("token", None)
 
-            # MCP is an authenticated-only addition to the import surface.
+            # Owner boundary, checked before any mutation. Only a header Web JWT
+            # may introduce or change MCP settings, or replace the admin login
+            # secrets that such a session is derived from.
+            if "mcp" in imported_config and not owner:
+                incoming_mcp = imported_config["mcp"]
+                if request_user:
+                    if not self._mcp_import_is_noop(incoming_mcp):
+                        return self._owner_session_required("import MCP configuration")
+                elif not self._within_mcp_defaults(incoming_mcp, mcp_defaults()):
+                    # Every feat/mcp backup carries the auto-provisioned disabled
+                    # section, so first-run setup may restore one that only repeats
+                    # those defaults. MCP is never enabled or tuned anonymously.
+                    cherrypy.response.status = 403
+                    return self._error("Authentication is required to import MCP configuration")
+                # Keep the local section; the rest follows the legacy import path.
+                del imported_config["mcp"]
+            if (
+                request_user
+                and not owner
+                and self._import_changes_admin_credentials(imported_config)
+            ):
+                return self._owner_session_required("import admin credentials")
+
+            # MCP is an owner-only addition to the import surface.
             # Validate the exact prospective shallow merge before any legacy
             # import mutations; inactive/absent MCP must not affect old restores.
             if "mcp" in imported_config:
-                if not request_user:
-                    cherrypy.response.status = 403
-                    return self._error("Authentication is required to import MCP configuration")
                 prospective_mcp = copy.deepcopy(self.config)
                 incoming_mcp = imported_config["mcp"]
                 current_mcp = prospective_mcp.get("mcp")
@@ -9290,6 +9380,11 @@ class APIEndpoints:
                         for field in ("admin_password", "guest_password", "jwt_secret"):
                             if sec.get(field) == "*** REDACTED ***":
                                 sec[field] = cur_sec.get(field, "")
+                        # The rotation epoch is device-local and never importable;
+                        # ConfigManager decides it when the import is committed.
+                        sec.pop(CREDENTIAL_EPOCH_KEY, None)
+                        if CREDENTIAL_EPOCH_KEY in cur_sec:
+                            sec[CREDENTIAL_EPOCH_KEY] = cur_sec[CREDENTIAL_EPOCH_KEY]
                     # Restore identity_key only if a real (non-redacted) hex value is provided
                     ik = value.get("identity_key")
                     if ik and isinstance(ik, str) and ik != "*** REDACTED ***":

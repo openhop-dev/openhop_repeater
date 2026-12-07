@@ -9,6 +9,7 @@ responsibility of their separate adapters.
 import hashlib
 import hmac
 import math
+import secrets
 import threading
 import time
 from collections import OrderedDict
@@ -154,6 +155,40 @@ def _text(value) -> str:
     return value
 
 
+# Device-local rotation marker stored beside the password; never exported or imported.
+CREDENTIAL_EPOCH_KEY = "credential_epoch"
+
+
+def new_credential_epoch() -> str:
+    return secrets.token_hex(32)
+
+
+def _admin_security(config) -> dict:
+    value = config
+    for key in ("repeater", "security"):
+        if type(value) is not dict:
+            return {}
+        value = value.get(key)
+    return value if type(value) is dict else {}
+
+
+def admin_credential_state(config) -> str | None:
+    """Return the admin password bound to its rotation epoch, or None when unset.
+
+    ConfigManager replaces the epoch on every committed password change, so
+    A -> B -> A never reproduces an earlier state. Web JWTs and MCP agent tokens
+    are tied to this value and die with it. A configuration that has never
+    rotated has no epoch and yields the bare password, which keeps MCP tokens
+    issued before the epoch existed valid across the upgrade.
+    """
+    security = _admin_security(config)
+    password = _text(security.get("admin_password"))
+    if not password:
+        return None
+    epoch = _text(security.get(CREDENTIAL_EPOCH_KEY))
+    return f"{epoch}\0{password}" if epoch else password
+
+
 class LocalAuthentication:
     """Verify local admin credentials with a shared bounded login throttle.
 
@@ -166,12 +201,7 @@ class LocalAuthentication:
         self.throttle = throttle if throttle is not None else _LoginThrottle()
 
     def _password(self) -> str:
-        value = self._config
-        for key in ("repeater", "security", "admin_password"):
-            if type(value) is not dict:
-                return ""
-            value = value.get(key)
-        return _text(value)
+        return _text(_admin_security(self._config).get("admin_password"))
 
     @property
     def configured(self) -> bool:

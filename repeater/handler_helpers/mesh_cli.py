@@ -552,18 +552,48 @@ class MeshCLI:
         if not new_password:
             return "Error: Password cannot be empty"
 
-        # LoginHelper authenticates from repeater.security.admin_password.
-        self.repeater_config.setdefault("security", {})["admin_password"] = new_password
-
-        # Save config and live update
-        try:
-            if not self._save_config_and_apply(["repeater"]):
+        # Real persistence stages a private candidate; no uncommitted password
+        # becomes visible to authentication or overwrites a pending radio save.
+        with _CONFIG_WRITE_LOCK:
+            if isinstance(self.config_manager, ConfigManager):
+                security = copy.deepcopy(self._get_security_config())
+                security["admin_password"] = new_password
+                try:
+                    result = self.config_manager.update_and_save(
+                        {"repeater": {"security": security}},
+                        live_update=True,
+                        live_update_sections=["repeater"],
+                    )
+                    saved = result.get("saved") is True
+                except Exception:
+                    logger.error("Failed to save password")
+                    return "Error: Failed to save password"
+            else:
+                # Lightweight adapters still use save_to_file; restore the exact
+                # previous security object if their write fails or raises.
+                had_security = "security" in self.repeater_config
+                previous = self.repeater_config.get("security")
+                snapshot = copy.deepcopy(previous)
+                saved = False
+                try:
+                    self.repeater_config.setdefault("security", {})["admin_password"] = new_password
+                    saved = self._save_config_and_apply(["repeater"])
+                except Exception:
+                    logger.error("Failed to save password")
+                    return "Error: Failed to save password"
+                finally:
+                    if not saved:
+                        if had_security:
+                            if isinstance(previous, dict):
+                                previous.clear()
+                                previous.update(snapshot)
+                            self.repeater_config["security"] = previous
+                        else:
+                            self.repeater_config.pop("security", None)
+            if not saved:
                 logger.error("Failed to save password: config save failed")
                 return "Error: Failed to save config"
             return f"password now: {new_password}"
-        except Exception as e:
-            logger.error(f"Failed to save password: {e}")
-            return "Error: Failed to save password"
 
     def _cmd_clear_stats(self) -> str:
         """Clear statistics."""

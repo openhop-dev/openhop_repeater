@@ -761,3 +761,34 @@ def test_missing_initialized_token_database_is_not_reported_as_an_empty_list(
     status, _, response = admin_http.request("tokens")
     assert status == 503
     assert response["error_code"] == "mcp_state_unavailable"
+
+
+def test_owner_session_stops_at_the_mcp_boundary_once_the_password_changes(admin_http, monkeypatch):
+    from repeater.authentication import admin_credential_state
+    from repeater.web.auth.jwt_handler import JWTHandler
+
+    handler = JWTHandler(
+        "synthetic-jwt-secret-with-32-bytes!!",
+        credential_state=lambda: admin_credential_state(admin_http.config),
+    )
+    monkeypatch.setitem(cherrypy.config, "jwt_handler", handler)
+    security = admin_http.config["repeater"]["security"]
+    session = handler.create_jwt("admin", "synthetic-owner")
+    assert admin_http.request(auth=session)[0] == 200
+
+    for password in ("synthetic-rotated-password", "synthetic-only-password"):
+        security["admin_password"] = password
+        assert admin_http.api.config_manager.save_to_file()
+        # Neither the change nor the change back leaves the old session usable.
+        for endpoint in ("settings", "tokens", "activity"):
+            status, _, response = admin_http.request(endpoint, auth=session)
+            assert status == 401 and response["success"] is False
+        status, _, response = admin_http.request(
+            "create_token",
+            "POST",
+            {"name": "Agent", "access": "read_write", "expires_days": 1},
+            auth=session,
+        )
+        assert status == 401 and "data" not in response
+
+    assert admin_http.request(auth=handler.create_jwt("admin", "synthetic-owner"))[0] == 200

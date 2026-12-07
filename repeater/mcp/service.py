@@ -8,6 +8,7 @@ import time
 
 import uvicorn
 
+from repeater.authentication import admin_credential_state
 from repeater.config import resolve_storage_dir
 from .runtime import MCPRuntime
 from .buffer import ActivityBuffer
@@ -110,12 +111,7 @@ class MCPService:
             )
 
             def credential():
-                config = self.daemon.config
-                try:
-                    value = config["repeater"]["security"]["admin_password"]
-                    return value if type(value) is str and value else None
-                except (KeyError, TypeError):
-                    return None
+                return admin_credential_state(self.daemon.config)
 
             def initialize(cancel, deadline):
                 self._check_startup(cancel, deadline)

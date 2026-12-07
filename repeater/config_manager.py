@@ -9,6 +9,7 @@ from typing import Any, Dict, List, Optional
 
 import yaml
 
+from repeater.authentication import CREDENTIAL_EPOCH_KEY, new_credential_epoch
 from repeater.logging_utils import normalize_log_level
 from repeater.mcp.config import ConfigError as MCPConfigError, parse_settings as parse_mcp_settings
 from repeater.modem_config import normalize_modem_config_in_place
@@ -23,6 +24,12 @@ logger = logging.getLogger("ConfigManager")
 
 # Serialize staging, persistence and publication across managers in this process.
 _CONFIG_WRITE_LOCK = threading.RLock()
+
+
+def _security_section(config) -> Optional[dict]:
+    repeater = config.get("repeater") if isinstance(config, dict) else None
+    security = repeater.get("security") if isinstance(repeater, dict) else None
+    return security if isinstance(security, dict) else None
 
 
 class ConfigManager:
@@ -625,6 +632,7 @@ class ConfigManager:
                 if not self._persist_config(candidate):
                     return False
                 normalize_modem_config_in_place(self.config)
+                self._publish_credential_epoch(candidate)
                 return True
             except Exception:
                 logger.exception("Failed to save config to %s", self.config_path)
@@ -636,6 +644,7 @@ class ConfigManager:
         """Write a private candidate; the atomic replace is the commit point."""
         temporary_path = None
         try:
+            self._stamp_credential_epoch(config)
             if normalize_modem:
                 normalize_modem_config_in_place(config)
             if preserve_pending_radio:
@@ -700,6 +709,44 @@ class ConfigManager:
         finally:
             if temporary_path is not None:
                 os.unlink(temporary_path)
+
+    def _stamp_credential_epoch(self, candidate: dict) -> None:
+        """Give the candidate a new epoch when it commits a different admin password.
+
+        Every persistence path passes through here, so Web JWTs and MCP agent
+        tokens bound to the previous state can never be revived, even by a later
+        change back to an old password while MCP is disabled. The comparison is
+        against the saved file, the last committed state, because legacy handlers
+        edit the shared dictionary before saving. An unchanged password keeps the
+        saved epoch, so a backup or stale in-memory copy cannot roll it back.
+        """
+        security = _security_section(candidate)
+        if security is None:
+            return
+        try:
+            with open(self.config_path, encoding="utf-8") as source:
+                saved = _security_section(yaml.safe_load(source)) or {}
+        except Exception:
+            # Unreadable previous state is treated as a change, never as a match.
+            saved = {}
+        epoch = saved.get(CREDENTIAL_EPOCH_KEY)
+        if security.get("admin_password") != saved.get("admin_password"):
+            security[CREDENTIAL_EPOCH_KEY] = new_credential_epoch()
+        elif type(epoch) is str and epoch:
+            security[CREDENTIAL_EPOCH_KEY] = epoch
+        else:
+            security.pop(CREDENTIAL_EPOCH_KEY, None)
+
+    def _publish_credential_epoch(self, persisted: dict) -> None:
+        """Mirror the committed epoch into shared state without replacing sections."""
+        security = _security_section(self.config)
+        if security is None:
+            return
+        epoch = (_security_section(persisted) or {}).get(CREDENTIAL_EPOCH_KEY)
+        if epoch is None:
+            security.pop(CREDENTIAL_EPOCH_KEY, None)
+        else:
+            security[CREDENTIAL_EPOCH_KEY] = epoch
 
     @staticmethod
     def _apply_updates(config: dict, updates: dict) -> None:
@@ -922,6 +969,7 @@ class ConfigManager:
                 # Preserve shared section references used by daemon helpers.
                 self._apply_updates(self.config, updates)
                 normalize_modem_config_in_place(self.config)
+                self._publish_credential_epoch(candidate)
 
                 # Live update daemon if requested
                 if live_update:

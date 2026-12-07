@@ -2,6 +2,7 @@
 Authentication endpoints for login and token management
 """
 
+import copy
 import logging
 
 import cherrypy
@@ -9,8 +10,10 @@ import cherrypy
 from repeater.authentication import (
     LocalAuthentication,
     _LoginThrottle as _LoginThrottle,  # Public compatibility re-export.
+    admin_credential_state,
     get_local_authentication,
 )
+from repeater.config_manager import ConfigManager, _CONFIG_WRITE_LOCK
 
 from .auth.middleware import require_auth
 
@@ -152,6 +155,18 @@ class AuthEndpoints:
         )
         self._login_throttle = self.local_authentication.throttle
 
+    def _credential_state(self):
+        with _CONFIG_WRITE_LOCK:
+            return admin_credential_state(self.config)
+
+    def _create_current_jwt(self, handler, username, client_id, credential):
+        # Verification may overlap a committed rotation. Recheck and issue under
+        # the writer's lock so old authority cannot acquire the replacement epoch.
+        with _CONFIG_WRITE_LOCK:
+            if admin_credential_state(self.config) != credential:
+                return None
+            return handler.create_jwt(username, client_id)
+
     @staticmethod
     def _get_request_ip() -> str:
         """Use the socket peer; untrusted forwarded headers cannot reset backoff."""
@@ -202,7 +217,9 @@ class AuthEndpoints:
                     }
                 ).encode("utf-8")
 
-            result = self.local_authentication.authenticate(username, password, client_ip)
+            with _CONFIG_WRITE_LOCK:
+                credential = self._credential_state()
+                result = self.local_authentication.authenticate(username, password, client_ip)
             retry_after = result.retry_after
             if retry_after > 0:
                 cherrypy.response.status = 429
@@ -233,7 +250,12 @@ class AuthEndpoints:
 
             if result.authenticated:
                 # Only the web adapter creates JWTs; these are not MCP tokens.
-                token = self.jwt_handler.create_jwt(username, client_id)
+                token = self._create_current_jwt(self.jwt_handler, username, client_id, credential)
+                if token is None:
+                    cherrypy.response.status = 401
+                    return json.dumps(
+                        {"success": False, "error": "Admin credentials changed. Log in again."}
+                    ).encode("utf-8")
 
                 logger.info(
                     "Successful login for user '%s' from client '%s...' ip=%s",
@@ -291,40 +313,24 @@ class AuthEndpoints:
         try:
             import json
 
-            # Manual authentication check (can't use @require_auth since we need to handle OPTIONS)
+            # Manual authentication check (can't use @require_auth since we need to handle OPTIONS).
+            # Only an existing Web session may be extended. An API key must never
+            # mint a JWT: /api/mcp/* treats a header JWT as the password-holding owner.
             auth_header = cherrypy.request.headers.get("Authorization", "")
-            api_key = cherrypy.request.headers.get("X-API-Key", "")
-
             jwt_handler = cherrypy.config.get("jwt_handler")
-            token_manager = cherrypy.config.get("token_manager")
+            with _CONFIG_WRITE_LOCK:
+                credential = self._credential_state()
+                payload = None
+                if jwt_handler and auth_header.startswith("Bearer "):
+                    payload = jwt_handler.verify_jwt(auth_header[7:])
 
-            user_info = None
-
-            # Check JWT first
-            if auth_header.startswith("Bearer "):
-                token = auth_header[7:]
-                payload = jwt_handler.verify_jwt(token)
-                if payload:
-                    user_info = {
-                        "username": payload["sub"],
-                        "client_id": payload.get("client_id"),
-                        "auth_method": "jwt",
-                    }
-
-            # Check API token
-            if not user_info and api_key:
-                token_data = token_manager.verify_token(api_key)
-                if token_data:
-                    user_info = {
-                        "username": "admin",
-                        "token_id": token_data["id"],
-                        "auth_method": "api_token",
-                    }
-
-            if not user_info:
+            if not payload:
+                cherrypy.response.status = 401
                 return json.dumps(
-                    {"success": False, "error": "Unauthorized - Valid JWT or API token required"}
+                    {"success": False, "error": "Unauthorized - Valid session token required"}
                 ).encode("utf-8")
+
+            user_info = {"username": payload["sub"], "client_id": payload.get("client_id")}
 
             # Parse request body
             body = cherrypy.request.body.read().decode("utf-8")
@@ -338,7 +344,14 @@ class AuthEndpoints:
                 )
 
             # Create new JWT token (refreshes expiry time)
-            new_token = self.jwt_handler.create_jwt(user_info["username"], client_id)
+            new_token = self._create_current_jwt(
+                self.jwt_handler, user_info["username"], client_id, credential
+            )
+            if new_token is None:
+                cherrypy.response.status = 401
+                return json.dumps(
+                    {"success": False, "error": "Admin credentials changed. Log in again."}
+                ).encode("utf-8")
 
             logger.info(
                 f"Token refreshed for user '{user_info['username']}' from client '{client_id[:8]}...'"
@@ -445,7 +458,8 @@ class AuthEndpoints:
                     {"success": False, "error": "New password must be at least 8 characters long"}
                 ).encode("utf-8")
 
-            # Verify current password
+            # Verify current password against one committed credential state.
+            credential = self._credential_state()
             repeater_config = self.config.get("repeater", {})
             security_config = repeater_config.get("security", {})
             config_password = security_config.get("admin_password", "")
@@ -462,34 +476,47 @@ class AuthEndpoints:
                     {"success": False, "error": "Current password is incorrect"}
                 ).encode("utf-8")
 
-            # Update password in config
-            if "repeater" not in self.config:
-                self.config["repeater"] = {}
-            if "security" not in self.config["repeater"]:
-                self.config["repeater"]["security"] = {}
-
-            self.config["repeater"]["security"]["admin_password"] = new_password
-
-            # Save to config file using ConfigManager
-            if self.config_manager:
-                if self.config_manager.save_to_file():
-                    logger.info(f"Admin password changed successfully by user {user['username']}")
-                    return json.dumps(
-                        {
-                            "success": True,
-                            "message": "Password changed successfully. Please log in again with your new password.",
-                        }
-                    ).encode("utf-8")
-                else:
-                    cherrypy.response.status = 500
-                    return json.dumps(
-                        {"success": False, "error": "Failed to save password to config file"}
-                    ).encode("utf-8")
-            else:
+            if not self.config_manager:
                 cherrypy.response.status = 500
                 return json.dumps(
                     {"success": False, "error": "Config manager not available"}
                 ).encode("utf-8")
+
+            with _CONFIG_WRITE_LOCK:
+                if admin_credential_state(self.config) != credential:
+                    cherrypy.response.status = 401
+                    return json.dumps(
+                        {"success": False, "error": "Admin credentials changed. Log in again."}
+                    ).encode("utf-8")
+                if isinstance(self.config_manager, ConfigManager):
+                    security = copy.deepcopy(security_config)
+                    security["admin_password"] = new_password
+                    result = self.config_manager.update_and_save(
+                        {"repeater": {"security": security}},
+                        live_update=True,
+                        live_update_sections=["repeater"],
+                    )
+                    saved = result.get("saved") is True
+                else:
+                    saved = False
+                    security_config["admin_password"] = new_password
+                    try:
+                        saved = self.config_manager.save_to_file()
+                    finally:
+                        if not saved:
+                            security_config["admin_password"] = config_password
+            if not saved:
+                cherrypy.response.status = 500
+                return json.dumps(
+                    {"success": False, "error": "Failed to save password to config file"}
+                ).encode("utf-8")
+            logger.info(f"Admin password changed successfully by user {user['username']}")
+            return json.dumps(
+                {
+                    "success": True,
+                    "message": "Password changed successfully. Please log in again with your new password.",
+                }
+            ).encode("utf-8")
 
         except Exception as e:
             logger.error(f"Password change error: {e}")

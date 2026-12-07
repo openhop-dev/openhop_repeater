@@ -526,6 +526,21 @@ async def test_config_export_overlays_pending_saved_radio_topology_and_redacts_s
     assert exported_cfg["radios"][0]["modem_tcp"]["token"] == "*** REDACTED ***"
     assert fixture.config == memory  # Loaded config in memory untouched.
 
+    denied_export = api.config_export(include_secrets="true")
+    assert denied_export["success"] is False
+    assert denied_export["error_code"] == "owner_session_required"
+    assert cherrypy.response.status == 403
+    monkeypatch.setattr(
+        cherrypy,
+        "request",
+        SimpleNamespace(
+            method="GET",
+            user={"auth_type": "jwt"},
+            headers={"Authorization": "Bearer synthetic-owner-session"},
+            params={},
+        ),
+    )
+    cherrypy.response.status = 200
     full_export = api.config_export(include_secrets="true")
     assert full_export["success"] is True
     full_cfg = full_export["data"]["config"]
