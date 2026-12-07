@@ -13,6 +13,7 @@ from tests.test_mcp_admin_endpoints import admin_http as admin_http
 from tests.test_mcp_controls import controls as controls, CONTROL_ARGUMENTS, public_result
 from tests.test_mcp_activity import RESOURCE, raw_http, mutation_request
 from repeater.mcp.activity import ActivityStore
+from repeater.mcp.tools import MonitoringOutput
 
 pytestmark = pytest.mark.parametrize("controls", [{"buffered": True}], indirect=True)
 
@@ -30,7 +31,10 @@ async def test_native_read_visible_pending_without_per_request_disk_write(contro
             json=mutation_request("get_repeater_settings", {}),
             headers={"mcp-name": "get_repeater_settings"},
         )
-    assert response.status_code == 200 and response.json()["result"].get("isError") is not True
+    body = response.json()["result"]
+    assert response.status_code == 200 and body.get("isError") is not True
+    assert set(body["structuredContent"]) == set(MonitoringOutput.model_fields)
+    assert set(json.loads(body["content"][0]["text"])) == set(MonitoringOutput.model_fields)
     assert response.headers["x-openhop-mcp-activity-recorded"] == "false", (
         "a routine read must not force a durable history transaction"
     )
@@ -76,10 +80,53 @@ async def test_buffered_control_attempt_is_durable_before_domain_handoff(control
             json=mutation_request("set_repeater_mode", {"mode": "monitor"}),
             headers={"mcp-name": "set_repeater_mode"},
         )
-    assert response.status_code == 200 and response.json()["result"].get("isError") is not True
+    body = response.json()["result"]
+    assert response.status_code == 200 and body.get("isError") is not True
+    result = body["structuredContent"]
+    assert result["saved"] is True and result["status"] == "applied"
+    assert "activity_id" not in result and "activity_recorded" not in result
+    assert response.headers["x-openhop-mcp-activity-recorded"] == "true"
+    assert response.headers["x-openhop-mcp-activity-state"] == "durable"
     assert len(observed) == 1
+    durable = ActivityStore.existing_page(controls.store.directory / "activity")["entries"]
+    assert (
+        len(durable) == 1 and durable[0]["id"] == observed[0] and durable[0]["status"] == "applied"
+    )
     assert yaml.safe_load(controls.path.read_text())["repeater"]["mode"] == "monitor"
     assert not controls.retunes and not controls.adverts
+
+
+@pytest.mark.asyncio
+async def test_buffered_control_final_flush_failure_still_exposes_receipt(controls, monkeypatch):
+    buffer = controls.app.activity_buffer
+    original_flush = buffer.flush
+    flushes = []
+
+    def fail_second_flush(identifier, **kwargs):
+        flushes.append(identifier)
+        if len(flushes) == 1:
+            return original_flush(identifier, **kwargs)
+        return False
+
+    monkeypatch.setattr(buffer, "flush", fail_second_flush)
+    async with raw_http(controls, "read_write") as http:
+        response = await http.post(
+            RESOURCE,
+            json=mutation_request("set_repeater_mode", {"mode": "monitor"}),
+            headers={"mcp-name": "set_repeater_mode"},
+        )
+    body = response.json()["result"]
+    assert response.status_code == 200 and body.get("isError") is not True
+    result = body["structuredContent"]
+    assert result["saved"] is True and result["status"] == "applied"
+    assert result["activity_recorded"] is False and type(result["activity_id"]) is int
+    assert json.loads(body["content"][0]["text"]) == result
+    assert response.headers["x-openhop-mcp-activity-recorded"] == "false"
+    assert response.headers["x-openhop-mcp-activity-state"] == "pending"
+    assert len(flushes) == 2
+    durable = ActivityStore.existing_page(controls.store.directory / "activity")["entries"]
+    assert len(durable) == 1 and durable[0]["id"] == result["activity_id"]
+    assert durable[0]["status"] == "unknown"
 
 
 @pytest.mark.asyncio
