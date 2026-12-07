@@ -10,10 +10,12 @@ import cherrypy
 import pytest
 import yaml
 
+from repeater.authentication import admin_credential_state
 from repeater.config_manager import ConfigManager
 from repeater.mcp import OptionalMCPService
 from repeater.web.api_endpoints import APIEndpoints
 from repeater.web.auth.cherrypy_tool import register_require_auth_tool
+from repeater.web.auth.jwt_handler import JWTHandler
 
 
 class QuietHandler(WSGIRequestHandler):
@@ -26,17 +28,7 @@ def admin_http(tmp_path, monkeypatch):
     monkeypatch.setattr(cherrypy, "request", cherrypy._ThreadLocalProxy("request"))
     monkeypatch.setattr(cherrypy, "response", cherrypy._ThreadLocalProxy("response"))
     register_require_auth_tool()
-    monkeypatch.setitem(
-        cherrypy.config,
-        "jwt_handler",
-        SimpleNamespace(
-            verify_jwt=lambda token: (
-                {"sub": "admin", "client_id": "synthetic-owner"}
-                if token == "synthetic-owner-session"
-                else None
-            )
-        ),
-    )
+
     monkeypatch.setitem(
         cherrypy.config,
         "token_manager",
@@ -57,6 +49,12 @@ def admin_http(tmp_path, monkeypatch):
         "storage": {"storage_dir": str(tmp_path / "state")},
         "mcp": {"enabled": False},
     }
+    handler = JWTHandler(
+        "synthetic-owner-signing-key-32-bytes",
+        credential_state=lambda: admin_credential_state(config),
+    )
+    monkeypatch.setitem(cherrypy.config, "jwt_handler", handler)
+    owner_token = handler.create_jwt("admin", "synthetic-owner")
     path = tmp_path / "config.yaml"
     path.write_text(yaml.safe_dump(config))
     daemon = SimpleNamespace(config=config, config_path=str(path), _stop_requested=False)
@@ -72,11 +70,12 @@ def admin_http(tmp_path, monkeypatch):
         def request(endpoint="settings", method="GET", body=None, auth="owner", query=""):
             headers = {}
             if auth == "owner":
-                headers["Authorization"] = "Bearer synthetic-owner-session"
+                headers["Authorization"] = "Bearer " + owner_token
             elif auth == "api":
                 headers["X-API-Key"] = "synthetic-api-key"
             elif auth:
                 headers["Authorization"] = "Bearer " + auth
+            query = query.replace("synthetic-owner-session", owner_token)
             encoded = None
             if body is not None:
                 headers["Content-Type"] = "application/json"

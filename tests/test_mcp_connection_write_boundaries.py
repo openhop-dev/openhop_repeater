@@ -7,8 +7,11 @@ import cherrypy
 import pytest
 import yaml
 
+from repeater.authentication import admin_credential_state
 from repeater.config_manager import ConfigManager
 from repeater.mcp.defaults import mcp_defaults, sync_missing_mcp_defaults
+from repeater.web.auth.cherrypy_tool import check_auth
+from repeater.web.auth.jwt_handler import JWTHandler
 from repeater.web.mcp_endpoints import MCPAdminAPI
 
 
@@ -18,15 +21,30 @@ def owner(tmp_path, monkeypatch):
         cherrypy,
         "request",
         SimpleNamespace(
-            user={"auth_type": "jwt"},
-            headers={"Authorization": "Bearer synthetic-owner"},
+            headers={},
             params={},
             method="POST",
+            path_info="/api/mcp/settings",
             json={"host": "127.0.0.2", "public_url": ""},
         ),
     )
     monkeypatch.setattr(cherrypy, "response", SimpleNamespace(status=200, headers={}))
-    config = {"mcp": {**mcp_defaults(), "enabled": True, "host": "127.0.0.1"}}
+    config = {
+        "mcp": {**mcp_defaults(), "enabled": True, "host": "127.0.0.1"},
+        "repeater": {"security": {"admin_password": "synthetic-owner-password"}},
+    }
+    handler = JWTHandler(
+        "synthetic-owner-signing-key-32-bytes",
+        credential_state=lambda: admin_credential_state(config),
+    )
+    monkeypatch.setitem(cherrypy.config, "jwt_handler", handler)
+    monkeypatch.setitem(
+        cherrypy.config, "token_manager", SimpleNamespace(verify_token=lambda _: None)
+    )
+    cherrypy.request.headers["Authorization"] = "Bearer " + handler.create_jwt(
+        "admin", "owner-test"
+    )
+    check_auth()
     path = tmp_path / "synthetic-config.yaml"
     path.write_text(yaml.safe_dump(config))
     manager = ConfigManager(str(path), config)

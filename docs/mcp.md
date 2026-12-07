@@ -102,6 +102,10 @@ Login and refresh recheck the verified credential state under the configuration
 writer lock before issuing a JWT; a request overtaken by a password change must
 log in again. WebUI and CLI password changes keep the candidate private until
 persistence succeeds, so a failed save leaves the old credential and sessions intact.
+MCP token creation, revocation and connection-settings changes also reverify the
+actual owner Web JWT while holding that writer lock through the mutation. A
+request authenticated before a concurrent password change cannot commit using
+its cached owner classification after the credentials have changed.
 Automatic-mode tokens are tied to the local authority and MCP path, not its
 current DHCP address. They survive a newly detected IP after restart. Explicit
 URL overrides retain exact resource binding: changing an override or switching

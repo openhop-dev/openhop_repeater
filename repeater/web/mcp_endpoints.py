@@ -65,6 +65,17 @@ class MCPAdminAPI:
 
     _owner = staticmethod(is_owner_session)
 
+    def _current_owner(self):
+        """Revalidate the header JWT while the configuration writer lock is held.
+
+        Middleware classification can predate a committed password rotation;
+        it must not authorize a mutation in the replacement credential epoch.
+        """
+        if not self._owner():
+            return False
+        handler = cherrypy.config.get("jwt_handler")
+        return bool(handler and handler.verify_jwt(cherrypy.request.headers["Authorization"][7:]))
+
     @classmethod
     def _safe_overlay(cls, defaults, source):
         """Copy only schema-declared nonsecret fields, not arbitrary imported keys."""
@@ -172,6 +183,10 @@ class MCPAdminAPI:
                 "invalid_request", "Provide only the bind address and connection URL."
             )
         with _CONFIG_WRITE_LOCK:
+            if not self._current_owner():
+                return self._error(
+                    "owner_session_required", "Log in to the WebUI to manage MCP.", 403
+                )
             source = self.config.get("mcp")
             if not isinstance(source, dict) or source.get("enabled") is not True:
                 return self._error(
@@ -413,6 +428,10 @@ class MCPAdminAPI:
                 "invalid_request", "Use a name of 1–128 characters and an expiry of 1–365 days."
             )
         with _CONFIG_WRITE_LOCK:
+            if not self._current_owner():
+                return self._error(
+                    "owner_session_required", "Log in to the WebUI to manage MCP.", 403
+                )
             return self._issue_token(name, access, days)
 
     def _issue_token(self, name, access, days):
@@ -472,15 +491,20 @@ class MCPAdminAPI:
             or not all(char.isascii() and (char.isalnum() or char in "-_") for char in identifier)
         ):
             return self._error("invalid_request", "Provide a valid token identifier.")
-        try:
-            revoked = self._store_call(lambda store: store.revoke(identifier), False)
-            remaining = self._store_call(lambda store: store.list_tokens(), [])
-            if any(record["id"] == identifier for record in remaining):
+        with _CONFIG_WRITE_LOCK:
+            if not self._current_owner():
                 return self._error(
-                    "revocation_unconfirmed",
-                    "Token revocation could not be confirmed. Refresh the token list before retrying.",
-                    503,
+                    "owner_session_required", "Log in to the WebUI to manage MCP.", 403
                 )
-        except Exception as error:
-            return self._store_error(error)
+            try:
+                revoked = self._store_call(lambda store: store.revoke(identifier), False)
+                remaining = self._store_call(lambda store: store.list_tokens(), [])
+                if any(record["id"] == identifier for record in remaining):
+                    return self._error(
+                        "revocation_unconfirmed",
+                        "Token revocation could not be confirmed. Refresh the token list before retrying.",
+                        503,
+                    )
+            except Exception as error:
+                return self._store_error(error)
         return {"success": True, "data": {"revoked": bool(revoked)}}
