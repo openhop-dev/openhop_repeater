@@ -594,6 +594,8 @@ class ConfigManager:
 
     def _persist_config(self, config: dict, *, normalize_modem: bool = True) -> bool:
         """Write a private candidate; the atomic replace is the commit point."""
+        from repeater.config import config_for_disk
+
         temporary_path = None
         try:
             if normalize_modem:
@@ -611,7 +613,7 @@ class ConfigManager:
             ) as f:
                 temporary_path = f.name
                 yaml.safe_dump(
-                    config,
+                    config_for_disk(config),
                     f,
                     default_flow_style=False,
                     indent=2,
