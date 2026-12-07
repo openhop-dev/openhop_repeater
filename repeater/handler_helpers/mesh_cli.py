@@ -12,6 +12,7 @@ from repeater import __version__ as repeater_version
 from repeater.config import AGC_RESET_INTERVAL_MAX_SEC, agc_reset_interval_error
 from repeater.config_manager import _CONFIG_WRITE_LOCK
 from repeater.passwords import password_matches
+from repeater.utils_packet import resolve_advert_location
 
 # _save_setting: saved, but the live repeater ACL still checks the old password.
 _NOT_ACTIVE = object()
@@ -129,6 +130,7 @@ class MeshCLI:
         acl=None,
         *,
         room_config_lookup: Optional[Callable[[], Optional[Dict[str, Any]]]] = None,
+        gps_service=None,
     ):
 
         self.config_path = Path(config_path)
@@ -136,6 +138,7 @@ class MeshCLI:
         self.config_manager = config_manager
         self.identity_type = identity_type
         self.room_config_lookup = room_config_lookup
+        self.gps_service = gps_service
         self.enable_regions = enable_regions
         self.send_advert_callback = send_advert_callback
         self.identity = identity
@@ -815,7 +818,16 @@ class MeshCLI:
             settings = self.repeater_config
             if self.identity_type == "room_server":
                 settings = (self._get_room_config() or {}).get("settings", {})
-            policy = str(settings.get("advert_loc_policy") or "prefs").lower()
+            policy = str(settings.get("advert_loc_policy") or "").lower()
+            if not policy:
+                _, _, source = resolve_advert_location(
+                    policy,
+                    settings.get("latitude", 0.0),
+                    settings.get("longitude", 0.0),
+                    self.gps_service,
+                    use_gps_when_unset=self.identity_type == "repeater",
+                )
+                policy = "share" if source == "gps" else "prefs"
             if policy not in _ADVERT_LOC_POLICIES:
                 return "Error, invalid policy"
             return f"> {policy}"

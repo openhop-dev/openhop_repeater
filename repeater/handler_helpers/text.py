@@ -272,6 +272,7 @@ class TextHelper:
                     identity=identity,
                     storage_handler=self.sqlite_handler,
                     acl=identity_acl,
+                    gps_service=self.gps_service,
                 )
                 self.cli.clear_stats_callback = functools.partial(self._clear_stats, hash_byte)
                 logger.info(

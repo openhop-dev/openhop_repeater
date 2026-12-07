@@ -8,6 +8,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import cherrypy
 import pytest
 
+from repeater.data_acquisition.gps_service import GPSService
 from repeater.handler_helpers.mesh_cli import MeshCLI
 from repeater.handler_helpers.room_server import RoomServer
 from repeater.handler_helpers.text import TextHelper
@@ -41,6 +42,37 @@ def test_advert_loc_get_and_set():
         assert _run(cli, "get advert.loc") == f"> {policy}"
     assert _run(cli, "set advert.loc somewhere") == "Error, invalid policy"
     assert cfg["repeater"]["advert_loc_policy"] == "prefs"
+
+
+@pytest.mark.parametrize(
+    "opt_in, has_fix, expected",
+    [(True, True, "share"), (False, True, "prefs"), (True, False, "prefs")],
+)
+def test_repeater_cli_reports_the_effective_advert_location(opt_in, has_fix, expected):
+    config = _base_config()
+    config["gps"] = {"advertise_gps_location": opt_in, "time_sync_enabled": False}
+    gps_service = GPSService(config)
+    if has_fix:
+        assert gps_service.ingest_sentence(
+            "$GPGGA,010203,4250.123,N,07106.456,W,1,05,1.4,32.0,M,0.0,M,,"
+        )
+        assert gps_service.get_gps_fix() is not None
+
+    identity = _FakeIdentity(b"R" * 32)
+    helper = TextHelper(
+        IdentityManager(config),
+        acl_dict={ord("R"): MagicMock()},
+        config_path="/tmp/cfg.yaml",
+        config=config,
+        config_manager=SimpleNamespace(),
+        gps_service=gps_service,
+    )
+    helper.register_identity("repeater", identity, identity_type="repeater")
+    assert _run(helper.cli, "get advert.loc") == f"> {expected}"
+
+    for policy in ("none", "share", "prefs"):
+        config["repeater"]["advert_loc_policy"] = policy
+        assert _run(helper.cli, "get advert.loc") == f"> {policy}"
 
 
 def test_advert_loc_room_and_repeater_settings_are_independent():
@@ -129,9 +161,10 @@ def test_admin_password_must_differ_from_guest_and_ro():
     assert _run(cli, "password fresh") == "password now: fresh"
 
 
-def test_passwords_compare_the_first_15_bytes():
-    cli, _ = _cli({"admin_password": "A" * 15 + "x"})
-    assert _run(cli, "set guest.password " + "A" * 15 + "y") == (
+@pytest.mark.parametrize("prefix", ["A" * 15, "é" * 8])
+def test_passwords_compare_the_first_15_bytes(prefix):
+    cli, _ = _cli({"admin_password": prefix + "x"})
+    assert _run(cli, "set guest.password " + prefix + "y") == (
         "Error, must differ from admin and ro passwords"
     )
 
@@ -341,7 +374,10 @@ def room_advert_case(request):
     config["identities"] = {"room_servers": [room]}
     daemon = RepeaterDaemon(config, radio=object())
     daemon.dispatcher = SimpleNamespace(send_packet=AsyncMock(return_value=True))
-    daemon.gps_service = SimpleNamespace(get_gps_fix=lambda: fix)
+    daemon.gps_service = SimpleNamespace(
+        get_gps_fix=lambda: fix,
+        get_repeater_location=lambda: {"latitude": 9.1, "longitude": 8.2, "source": "gps"},
+    )
     daemon.identity_manager = IdentityManager(config)
     identity = _FakeIdentity(b"R" * 32)
     assert daemon.identity_manager.register_identity("alpha", identity, room, "room_server")

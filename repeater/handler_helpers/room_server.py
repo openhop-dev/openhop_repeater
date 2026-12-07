@@ -210,6 +210,7 @@ class RoomServer:
                 storage_handler=sqlite_handler,
                 acl=acl,
                 room_config_lookup=lookup_room_config,
+                gps_service=gps_service,
             )
             logger.info(f"Room '{room_name}': Initialized CLI handler with identity and storage")
 
