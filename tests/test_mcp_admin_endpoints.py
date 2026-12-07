@@ -401,6 +401,55 @@ def test_owner_noop_connection_save_does_not_rewrite_file(admin_http, running_to
     assert admin_http.path.read_bytes() == before and admin_http.path.stat().st_ino == inode
 
 
+@pytest.mark.parametrize(
+    "raw_host,canonical_host,equivalent_host",
+    [
+        ("Repeater.LOCAL", "repeater.local", "REPEATER.LOCAL"),
+        ("0000:0000:0000:0000:0000:0000:0000:0001", "::1", "0:0:0:0:0:0:0:1"),
+    ],
+)
+def test_connection_save_persists_canonical_host_and_treats_equivalent_resave_as_noop(
+    admin_http, running_token_service, raw_host, canonical_host, equivalent_host
+):
+    status, _, response = admin_http.request(
+        method="POST", body={"host": raw_host, "public_url": ""}
+    )
+    assert status == 200, response
+    assert response["data"]["saved"] is True
+    assert response["data"]["settings"]["host"] == canonical_host
+    assert yaml.safe_load(admin_http.path.read_text())["mcp"]["host"] == canonical_host
+    assert admin_http.config["mcp"]["host"] == canonical_host
+
+    status, _, readback = admin_http.request("settings")
+    assert status == 200
+    assert readback["data"]["settings"]["host"] == canonical_host
+
+    before, inode = admin_http.path.read_bytes(), admin_http.path.stat().st_ino
+    status, _, resaved = admin_http.request(
+        method="POST", body={"host": equivalent_host, "public_url": ""}
+    )
+    assert status == 200
+    assert resaved["data"]["saved"] is True
+    assert resaved["data"]["settings"]["host"] == canonical_host
+    assert admin_http.path.read_bytes() == before and admin_http.path.stat().st_ino == inode
+
+
+def test_connection_save_compares_normalized_current_host_before_rewriting(
+    admin_http, running_token_service
+):
+    admin_http.config["mcp"]["host"] = "Repeater.LOCAL"
+    admin_http.config["mcp"]["public_url"] = ""
+    admin_http.path.write_text(yaml.safe_dump(admin_http.config))
+    before, inode = admin_http.path.read_bytes(), admin_http.path.stat().st_ino
+
+    status, _, response = admin_http.request(
+        method="POST", body={"host": "REPEATER.LOCAL", "public_url": ""}
+    )
+    assert status == 200
+    assert response["data"]["saved"] is True
+    assert admin_http.path.read_bytes() == before and admin_http.path.stat().st_ino == inode
+
+
 def test_connection_editor_cannot_enable_disabled_mcp(admin_http):
     before = admin_http.path.read_bytes()
     status, _, response = admin_http.request(

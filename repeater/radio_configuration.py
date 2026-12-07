@@ -151,6 +151,20 @@ def _scalar_projection(section, fields):
     return result
 
 
+def _canonical_radio_type(raw_type):
+    radio_type = str(raw_type).strip().lower() if raw_type is not None else "none"
+    return "kiss" if radio_type == "kiss-modem" else radio_type
+
+
+def _fabric_mapping(configuration):
+    fabric = configuration.get("fabric")
+    if fabric is None:
+        return {}
+    if type(fabric) is not dict:
+        raise RadioConfigurationError("invalid_fabric_configuration")
+    return fabric
+
+
 def radio_boards(configuration):
     config = normalize_modem_config(configuration, warn=False)
     entries = config.get("radios")
@@ -170,7 +184,7 @@ def radio_boards(configuration):
             raise RadioConfigurationError("invalid_radio_configuration") from None
         ids = [board["_radio_id"] for board in boards]
     else:
-        fabric = config.get("fabric") or {}
+        fabric = _fabric_mapping(config)
         identifier = (
             (fabric.get("default_radio") or fabric.get("default_radio_id") or "radio0")
             if fabric.get("use_fabric")
@@ -186,14 +200,13 @@ def radio_boards(configuration):
 
 def public_configuration(configuration):
     config, ids, boards = radio_boards(configuration)
-    fabric = config.get("fabric") or {}
+    fabric = _fabric_mapping(config)
     default = fabric.get("default_radio") or fabric.get("default_radio_id") or ids[0]
     if default not in ids:
         raise RadioConfigurationError("invalid_radio_configuration")
     radios = []
     for identifier, board in zip(ids, boards):
-        raw_type = board.get("radio_type")
-        radio_type = str(raw_type).strip().lower() if raw_type is not None else "none"
+        radio_type = _canonical_radio_type(board.get("radio_type"))
         radio = {
             "id": identifier,
             "radio_type": radio_type,
@@ -308,6 +321,19 @@ class RadioTopologyService:
         return public, private
 
     @staticmethod
+    def _fabric_section(candidate, *, create=False):
+        fabric = candidate.get("fabric")
+        if fabric is None:
+            if create:
+                fabric = {}
+                candidate["fabric"] = fabric
+                return fabric
+            return {}
+        if type(fabric) is not dict:
+            raise RadioConfigurationError("invalid_fabric_configuration")
+        return fabric
+
+    @staticmethod
     def _entries(candidate):
         if type(candidate.get("radios")) is list and candidate["radios"]:
             candidate["radios"] = copy.deepcopy(candidate["radios"])
@@ -321,7 +347,7 @@ class RadioTopologyService:
                     entry[section] = copy.deepcopy(board[section])
             entries.append(entry)
         candidate["radios"] = entries
-        candidate["fabric"] = copy.deepcopy(candidate.get("fabric") or {})
+        candidate["fabric"] = copy.deepcopy(_fabric_mapping(candidate))
         candidate["fabric"]["default_radio"] = ids[0]
         candidate["fabric"].pop("default_radio_id", None)
         return entries
@@ -346,8 +372,7 @@ class RadioTopologyService:
                 500000,
             ):
                 raise RadioConfigurationError("invalid_radio_configuration")
-            kind = board.get("radio_type")
-            kind = str(kind).strip().lower() if kind is not None else "none"
+            kind = _canonical_radio_type(board.get("radio_type"))
             if kind in ("none", "null", "disabled", "off", "no_radio", ""):
                 continue
             if kind not in ("sx1262", "sx1262_ch341", "kiss", "modem_tcp", "modem_usb"):
@@ -524,7 +549,7 @@ class RadioTopologyService:
                     or set(patch) - RF_FIELDS
                 ):
                     raise RadioConfigurationError("invalid_arguments")
-                fabric = candidate.get("fabric") or {}
+                fabric = self._fabric_section(candidate)
                 default = fabric.get("default_radio") or fabric.get("default_radio_id") or ids[0]
                 if entries is not None and operation["id"] == default:
                     # The legacy root remains the default RF view. Freeze the
@@ -559,17 +584,19 @@ class RadioTopologyService:
                 for key in ("id", "radio_id"):
                     if key in entry:
                         entry[key] = replacement
+                fabric = self._fabric_section(candidate)
                 for key in ("default_radio", "default_radio_id"):
-                    if candidate.get("fabric", {}).get(key) == previous:
-                        candidate["fabric"][key] = replacement
+                    if fabric.get(key) == previous:
+                        fabric[key] = replacement
                 changes.append("rename:" + previous + ":" + replacement)
             elif action == "set_default":
                 if set(operation) != {"action", "id"} or operation.get("id") not in ids:
                     raise RadioConfigurationError("invalid_arguments")
                 if entries is None:
                     continue
-                candidate.setdefault("fabric", {})["default_radio"] = operation["id"]
-                candidate["fabric"].pop("default_radio_id", None)
+                fabric = self._fabric_section(candidate, create=True)
+                fabric["default_radio"] = operation["id"]
+                fabric.pop("default_radio_id", None)
                 changes.append("default:" + operation["id"])
             elif action == "configure_fabric":
                 settings = operation.get("settings")
@@ -580,9 +607,10 @@ class RadioTopologyService:
                     or set(settings) - {"tx_mode", "repeat_on_ingress", "origin_tx"}
                 ):
                     raise RadioConfigurationError("invalid_arguments")
-                candidate.setdefault("fabric", {}).update(settings)
+                fabric = self._fabric_section(candidate, create=True)
+                fabric.update(settings)
                 if "origin_tx" in settings:
-                    candidate["fabric"].pop("local_tx_mode", None)
+                    fabric.pop("local_tx_mode", None)
                 changes.append("fabric")
             else:
                 raise RadioConfigurationError("invalid_arguments")

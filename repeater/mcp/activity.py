@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 import json
 import math
 from pathlib import Path
@@ -110,6 +111,8 @@ ERROR_CODES = WorkerError._CODES | {
     "temporarily_unavailable",
 }
 MAX_ID = 9223372036854775807
+# MCPTokenStore.PREFIX and the shorter family prefix, compared case-insensitively.
+CREDENTIAL_PREFIXES = ("ohm_", "ohmcp_")
 
 
 def safe_target(value):
@@ -120,10 +123,17 @@ def safe_target(value):
     )
 
 
-def projection(daemon, tool, arguments):
+def credential_shaped(value):
+    """An agent bearer (or its ``ohm`` family) put where an identifier belongs."""
+    return isinstance(value, str) and value.lower().startswith(CREDENTIAL_PREFIXES)
+
+
+def projection(daemon, tool, arguments, validated=True):
     """Finite edited-field/action labels, never values, endpoints or owner text.
 
     RF/hardware arguments are edits, not confirmed hardware capability evidence.
+    ``validated`` is False for a call already known to be rejected: none of its
+    caller-chosen identifiers is copied, only the fixed labels.
     """
     args = arguments if type(arguments) is dict else {}
     targets, summary = [], []
@@ -153,8 +163,18 @@ def projection(daemon, tool, arguments):
         return [category], []
 
     def target(value):
-        if safe_target(value) and value not in targets and len(targets) < 32:
+        if (
+            safe_target(value)
+            and not credential_shaped(value)
+            and value not in targets
+            and len(targets) < 32
+        ):
             targets.append(value)
+
+    def named(value):
+        # A caller-chosen radio ID, as opposed to a fixed or configured label.
+        if validated:
+            target(value)
 
     if tool == "apply_radio_changes":
         operations = args.get("operations")
@@ -166,9 +186,9 @@ def projection(daemon, tool, arguments):
             ):
                 continue
             summary.append("action:" + op["action"])
-            target(op.get("id"))
+            named(op.get("id"))
             if op["action"] == "rename":
-                target(op.get("new_id"))
+                named(op.get("new_id"))
             patch = op.get("radio")
             if type(patch) is dict:
                 summary.extend("field:" + field for field in sorted(RADIO_FIELDS & patch.keys()))
@@ -184,7 +204,9 @@ def projection(daemon, tool, arguments):
                 _, identifier, _ = controls.radio_targets(daemon)
             except Exception:
                 identifier = None
-        target(identifier)
+            target(identifier)
+        else:
+            named(identifier)
     else:
         target(
             "service"
@@ -250,6 +272,15 @@ def _result_fields(result):
         raise StoreError("invalid_request")
 
 
+def _replacement_targets(targets):
+    if targets is not None and (
+        type(targets) is not list
+        or len(targets) > 32
+        or any(not safe_target(target) for target in targets)
+    ):
+        raise StoreError("invalid_request")
+
+
 def _bounds(limit, before_id):
     if (
         type(limit) is not int
@@ -295,9 +326,14 @@ class ActivityStore(CredentialStore):
     def _preflight(cls, directory):
         directory = Path(directory).absolute()
         try:
-            # Reject linked ancestors as well as the immediate private directory.
+            # The private leaves (mcp and mcp/activity) are never links. A link
+            # above them is the operator's storage root, as for the token store,
+            # and it only has to lead to directories.
+            for path in (directory, directory.parent):
+                if path.is_symlink():
+                    raise StoreError("state_invalid")
             for path in (directory, *directory.parents):
-                if path.is_symlink() or (path.exists() and not path.is_dir()):
+                if path.exists() and not path.is_dir():
                     raise StoreError("state_invalid")
             if not directory.exists():
                 return
@@ -306,16 +342,19 @@ class ActivityStore(CredentialStore):
                 cls.MARKER_NAME: 2048,
                 cls.KEY_NAME: 32,
                 cls.LOCK_NAME: 4096,
-                **{
-                    cls.DB_NAME + suffix: cls.MAX_DB_BYTES
-                    for suffix in ("-journal", "-wal", "-shm")
-                },
+                **dict.fromkeys(cls._sidecars(), cls.MAX_DB_BYTES),
             }
             for index, path in enumerate(directory.iterdir()):
                 if index >= len(limits) or path.name not in limits:
                     raise StoreError("state_invalid")
-                cls._private(path, repair=False)
-                if path.stat().st_size > limits[path.name]:
+                try:
+                    info = cls._private(path, repair=False)
+                except FileNotFoundError:
+                    if path.name in cls._sidecars():
+                        # A writer's SQLite removed it after this listing saw it.
+                        continue
+                    raise
+                if info.st_size > limits[path.name]:
                     raise StoreError("state_invalid")
         except OSError:
             raise StoreError("state_invalid") from None
@@ -357,17 +396,220 @@ class ActivityStore(CredentialStore):
         )
 
     @classmethod
-    def existing_page(cls, directory, *, limit=20, before_id=None):
+    def existing_page(cls, directory, *, limit=20, before_id=None, clock=time.time):
         _bounds(limit, before_id)
         directory = Path(directory)
         cls._preflight(directory)
         if not directory.exists():
             return {"entries": [], "has_more": False, "next_before_id": None}
-        history = cls.open_existing(directory, readonly=True)
+        history = cls.open_existing(directory, readonly=True, clock=clock)
         try:
             return history.page(limit=limit, before_id=before_id)
         finally:
             history.close()
+
+    @contextmanager
+    def _activity_transaction(self):
+        """Activity-only atomic rollback; credential rejection semantics stay untouched."""
+        with self._locked():
+            db = None
+            try:
+                self._check_anchors()
+                if self._readonly:
+                    raise StoreError("state_invalid")
+                db = self._connect()
+                db.execute("BEGIN IMMEDIATE")
+                self._validate_database(db)
+                yield db
+                self._commit_activity(db)
+            except Exception as exc:
+                if db is not None and db.in_transaction:
+                    db.rollback()
+                if isinstance(exc, StoreError):
+                    raise
+                raise StoreError("temporarily_unavailable") from None
+            finally:
+                if db is not None:
+                    db.close()
+
+    def _commit_activity(self, db):
+        db.commit()
+
+    def reserve_ids(self, count=1024):
+        """Publish only a confirmed range; ambiguous reservations are burned locally."""
+        if type(count) is not int or not 1 <= count <= 1024:
+            raise StoreError("invalid_request")
+        with self._activity_transaction() as db:
+            row = db.execute("SELECT value FROM meta WHERE name='activity_highwater'").fetchone()
+            try:
+                high = int(row[0]) if row else 0
+                if high < 0 or high > MAX_ID or (row and str(high) != row[0]):
+                    raise ValueError
+            except (TypeError, ValueError):
+                raise StoreError("state_invalid") from None
+            sequence = db.execute(
+                "SELECT seq FROM sqlite_sequence WHERE name='activity'"
+            ).fetchone()
+            high = max(
+                high,
+                sequence[0] if sequence else 0,
+                db.execute("SELECT COALESCE(MAX(id),0) FROM activity").fetchone()[0],
+                getattr(self, "_reservation_floor", 0),
+            )
+            if high > MAX_ID - count:
+                raise StoreError("state_invalid")
+            self._reservation_floor = high + count
+            db.execute(
+                "INSERT INTO meta(name,value) VALUES ('activity_highwater',?) "
+                "ON CONFLICT(name) DO UPDATE SET value=excluded.value",
+                (str(high + count),),
+            )
+        return high + 1, high + count
+
+    _COLUMNS = (
+        "id",
+        "created_at",
+        "updated_at",
+        "actor_id",
+        "actor_name",
+        "tool",
+        "targets",
+        "summary",
+        "status",
+        "saved",
+        "applied",
+        "scheduled",
+        "restart_required",
+        "error_code",
+    )
+
+    @classmethod
+    def snapshot_values(cls, snapshot):
+        """Validate a bounded complete snapshot before opening any write transaction."""
+        if type(snapshot) is not dict or set(snapshot) != set(cls._COLUMNS):
+            raise StoreError("invalid_request")
+        _bounds(1, snapshot["id"])
+        if snapshot["id"] is None:
+            raise StoreError("invalid_request")
+        _record_fields(
+            {"grant_id": snapshot["actor_id"], "grant_name": snapshot["actor_name"]},
+            snapshot["tool"],
+            snapshot["targets"],
+            snapshot["summary"],
+        )
+        _result_fields(snapshot)
+        for field in ("created_at", "updated_at"):
+            value = snapshot[field]
+            if type(value) not in (int, float) or not math.isfinite(value) or value < 0:
+                raise StoreError("invalid_request")
+        if snapshot["updated_at"] < snapshot["created_at"]:
+            raise StoreError("invalid_request")
+        values = tuple(
+            json.dumps(snapshot[key]) if key in ("targets", "summary") else snapshot[key]
+            for key in cls._COLUMNS
+        )
+        if len(json.dumps(values).encode("utf-8")) > 16384:
+            raise StoreError("invalid_request")
+        return values
+
+    def apply_batch(self, changes, *, protected_ids=()):
+        """CAS full snapshots, reconcile lost acknowledgements, then confirm retention.
+
+        A missing previously-existing row is never resurrected. Callers retain the
+        same immutable batch until its ambiguous commit has been reconciled.
+        """
+        if not isinstance(changes, (list, tuple)) or not 1 <= len(changes) <= 64:
+            raise StoreError("invalid_request")
+        if len(protected_ids) > 256:
+            raise StoreError("invalid_request")
+        protected = tuple(protected_ids)
+        for identifier in protected:
+            _bounds(1, identifier)
+        validated = [
+            (None if old is None else self.snapshot_values(old), self.snapshot_values(new))
+            for old, new in changes
+        ]
+        if len({new[0] for _, new in validated}) != len(validated):
+            raise StoreError("invalid_request")
+        for expected, desired in validated:
+            if expected is not None and (expected[0] != desired[0] or expected[1] != desired[1]):
+                raise StoreError("invalid_request")
+        confirmed = set()
+        with self._activity_transaction() as db:
+            cutoff = self._now() - self.MAX_AGE_SECONDS
+            retired = db.execute(
+                "SELECT value FROM meta WHERE name='activity_retired_through'"
+            ).fetchone()
+            try:
+                retired_through = int(retired[0]) if retired else 0
+                if not 0 <= retired_through <= MAX_ID or (
+                    retired and str(retired_through) != retired[0]
+                ):
+                    raise ValueError
+            except (TypeError, ValueError):
+                raise StoreError("state_invalid") from None
+            for expected, desired in validated:
+                if expected is not None and expected[0] != desired[0]:
+                    raise StoreError("invalid_request")
+                current = db.execute("SELECT * FROM activity WHERE id=?", (desired[0],)).fetchone()
+                current = tuple(current) if current else None
+                if current == desired:
+                    continue
+                if current is None:
+                    if (
+                        expected is not None
+                        or desired[0] <= retired_through
+                        or (desired[1] < cutoff and desired[0] not in protected)
+                    ):
+                        continue
+                    db.execute("INSERT INTO activity VALUES (" + ",".join("?" * 14) + ")", desired)
+                elif current == expected:
+                    db.execute(
+                        "UPDATE activity SET "
+                        + ",".join(key + "=?" for key in self._COLUMNS[1:])
+                        + " WHERE id=?",
+                        (*desired[1:], desired[0]),
+                    )
+                else:
+                    raise StoreError("state_invalid")
+            exclusion = (
+                " AND id NOT IN (" + ",".join("?" * len(protected)) + ")" if protected else ""
+            )
+            aged = db.execute(
+                "SELECT COALESCE(MAX(id),0) FROM activity WHERE created_at<?" + exclusion,
+                (cutoff, *protected),
+            ).fetchone()[0]
+            retired_through = max(retired_through, aged)
+            db.execute("DELETE FROM activity WHERE created_at<?" + exclusion, (cutoff, *protected))
+            excess = max(
+                0, db.execute("SELECT COUNT(*) FROM activity").fetchone()[0] - self.MAX_RECORDS
+            )
+            if excess:
+                pruned = db.execute(
+                    "SELECT id FROM activity WHERE 1=1" + exclusion + " ORDER BY id LIMIT ?",
+                    (*protected, excess),
+                ).fetchall()
+                if pruned:
+                    retired_through = max(retired_through, max(row[0] for row in pruned))
+                db.execute(
+                    "DELETE FROM activity WHERE id IN (SELECT id FROM activity WHERE 1=1"
+                    + exclusion
+                    + " ORDER BY id LIMIT ?)",
+                    (*protected, excess),
+                )
+            if retired_through:
+                db.execute(
+                    "INSERT INTO meta(name,value) VALUES ('activity_retired_through',?) "
+                    "ON CONFLICT(name) DO UPDATE SET value=excluded.value",
+                    (str(retired_through),),
+                )
+            for _, desired in validated:
+                row = db.execute("SELECT * FROM activity WHERE id=?", (desired[0],)).fetchone()
+                if row is not None and tuple(row) == desired:
+                    confirmed.add(desired[0])
+            retained_ids = frozenset(row[0] for row in db.execute("SELECT id FROM activity"))
+        self.retained_ids = retained_ids
+        return confirmed
 
     def begin(self, actor, tool, targets, summary):
         _record_fields(actor, tool, targets, summary)
@@ -412,17 +654,20 @@ class ActivityStore(CredentialStore):
                 == 1
             )
 
-    def finish(self, identifier, result):
+    def finish(self, identifier, result, *, targets=None):
+        """Record the outcome; ``targets`` also replaces what the attempt named."""
         _bounds(1, identifier)
         if identifier is None:
             raise StoreError("invalid_request")
         _result_fields(result)
+        _replacement_targets(targets)
         now = self._now()
+        replaced = None if targets is None else json.dumps(targets)
         with self._transaction(auth=False) as db:
             return (
                 db.execute(
                     "UPDATE activity SET updated_at=MAX(created_at,?),status=?,saved=?,applied=?,scheduled=?,"
-                    "restart_required=?,error_code=? WHERE id=?",
+                    "restart_required=?,error_code=?,targets=COALESCE(?,targets) WHERE id=?",
                     (
                         now,
                         result["status"],
@@ -431,6 +676,7 @@ class ActivityStore(CredentialStore):
                         result["scheduled"],
                         result["restart_required"],
                         result["error_code"],
+                        replaced,
                         identifier,
                     ),
                 ).rowcount

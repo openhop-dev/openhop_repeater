@@ -40,6 +40,8 @@ def harness(monkeypatch, tmp_path, *, stop_at=None, ready=True):
         block=None,
         ready=asyncio.Event(),
         serving=asyncio.Event(),
+        serve_exit=asyncio.Event(),
+        serve_error=None,
     )
     if ready:
         state.ready.set()
@@ -110,8 +112,10 @@ def harness(monkeypatch, tmp_path, *, stop_at=None, ready=True):
             if not self.should_exit:
                 self.started = True
                 state.events.append("server_started")
-            while not self.should_exit:
+            while not self.should_exit and not state.serve_exit.is_set():
                 await asyncio.sleep(0.001)
+            if state.serve_error is not None:
+                raise state.serve_error
 
     socket = service_module.socket
     monkeypatch.setattr(
@@ -128,7 +132,13 @@ def harness(monkeypatch, tmp_path, *, stop_at=None, ready=True):
     )
     monkeypatch.setattr(service_module, "MCPTokenStore", store_factory, raising=False)
     monkeypatch.setattr(service_module, "MCPRuntime", Runtime)
-    monkeypatch.setattr(service_module, "MCPApplication", lambda *args: SimpleNamespace(app=None))
+    monkeypatch.setattr(
+        service_module,
+        "MCPApplication",
+        lambda *args, **kwargs: SimpleNamespace(
+            app=None, activity_buffer=kwargs["activity_buffer"]
+        ),
+    )
     monkeypatch.setattr(service_module, "EmbeddedServer", Server)
     state.service = MCPService(daemon, parse_settings(config))
     return state
@@ -147,6 +157,9 @@ async def test_token_profile_constructs_and_owns_only_agent_state(monkeypatch, t
             assert state.service.health()["state"] == "running"
         else:
             assert "runtime_created" not in state.events
+            assert state.service.activity_buffer is None, (
+                "cancelled startup must not start new history ownership"
+            )
         await state.service.stop()
         assert_released(state)
     finally:
@@ -160,6 +173,8 @@ async def cleanup(state):
         await state.service.stop()
     with contextlib.suppress(Exception, asyncio.CancelledError):
         await state.service.auth_lane.close()
+    with contextlib.suppress(Exception, asyncio.CancelledError):
+        await state.service.activity_lane.close()
     for listener in state.listeners:
         listener.close()
     for store in state.stores:
@@ -169,10 +184,18 @@ async def cleanup(state):
 def assert_released(state):
     assert all(listener.closed for listener in state.listeners)
     assert all(store._closed for store in state.stores)
-    assert state.service.auth_lane.active_count == 0
-    assert state.service.auth_lane.pending_count == 0
+    for lane in (state.service.auth_lane, state.service.activity_lane):
+        assert lane.active_count == 0 and lane.pending_count == 0
     assert state.service.task is None or state.service.task.done()
-    assert not any(thread.name.startswith("mcp-auth") for thread in threading.enumerate())
+    if state.service.activity_buffer is not None:
+        assert state.service.activity_buffer.wait_closed(0)
+        assert (
+            state.service.application is None
+            or state.service.application.activity_buffer is state.service.activity_buffer
+        )
+    assert not any(
+        thread.name.startswith(("mcp-auth", "mcp-activity")) for thread in threading.enumerate()
+    )
     for store in state.stores:
         fd = os.open(store.directory / store.LOCK_NAME, os.O_RDWR)
         try:
@@ -351,6 +374,48 @@ async def test_stop_is_idempotent_and_preserves_failure_reason(monkeypatch, tmp_
         await asyncio.gather(state.service.stop(), state.service.stop())
         await state.service.stop()
         assert state.service.health() == {"state": "failed", "reason": "auth_state_unavailable"}
+        assert_released(state)
+    finally:
+        await cleanup(state)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("error", [RuntimeError("listener exploded"), SystemExit(1)])
+async def test_unexpected_listener_exception_after_running_reclaims_resources(
+    monkeypatch, tmp_path, error
+):
+    state = harness(monkeypatch, tmp_path)
+    try:
+        await state.service.start()
+        assert state.service.health() == {"state": "running", "reason": "ready"}
+        state.serve_error = error
+        state.serve_exit.set()
+        await asyncio.wait_for(state.service.task, 2)
+        assert state.service._stop_task is not None
+        await asyncio.wait_for(asyncio.shield(state.service._stop_task), 2)
+        assert state.service.health() == {"state": "failed", "reason": "listener_failed"}
+        assert "runtime_closed" in state.events
+        assert_released(state)
+        await state.service.stop()
+        assert state.service.health() == {"state": "failed", "reason": "listener_failed"}
+    finally:
+        await cleanup(state)
+
+
+@pytest.mark.asyncio
+async def test_unexpected_listener_clean_exit_after_running_reclaims_resources(
+    monkeypatch, tmp_path
+):
+    state = harness(monkeypatch, tmp_path)
+    try:
+        await state.service.start()
+        assert state.service.health() == {"state": "running", "reason": "ready"}
+        state.serve_exit.set()
+        await asyncio.wait_for(state.service.task, 2)
+        assert state.service._stop_task is not None
+        await asyncio.wait_for(asyncio.shield(state.service._stop_task), 2)
+        assert state.service.health() == {"state": "failed", "reason": "listener_stopped"}
+        assert "runtime_closed" in state.events
         assert_released(state)
     finally:
         await cleanup(state)

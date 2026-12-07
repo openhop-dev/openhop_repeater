@@ -42,7 +42,7 @@ WRITE_TOOLS = {
 
 
 @pytest_asyncio.fixture
-async def controls(tmp_path, monkeypatch):
+async def controls(tmp_path, monkeypatch, request):
     import repeater.service_utils as services
 
     def no_real_restart():
@@ -112,8 +112,20 @@ async def controls(tmp_path, monkeypatch):
         for access in ("read_only", "read_write")
     }
     runtime = MCPRuntime(daemon, settings)
-    lane = WorkerLane(4, 0, 2, "synthetic-control-auth")
-    app = MCPApplication(daemon, settings, store, lane, runtime)
+    # Same shape as MCPService: token decisions queue up to RPC capacity, and
+    # history has its own lane.
+    capacity = settings.limits.max_concurrent_calls + settings.limits.max_pending_calls
+    lane = WorkerLane(4, capacity, 2, "synthetic-control-auth")
+    activity_lane = WorkerLane(4, 2 * capacity, 2, "synthetic-control-activity")
+    app = MCPApplication(daemon, settings, store, lane, runtime, activity_lane=activity_lane)
+    activity_buffer = None
+    if getattr(request, "param", {}).get("buffered"):
+        from repeater.mcp.buffer import ActivityBuffer
+
+        activity_buffer = ActivityBuffer(store.directory / "activity")
+        activity_buffer.start()
+        assert await asyncio.to_thread(activity_buffer.wait_ready, 2)
+        app.activity_buffer = activity_buffer
 
     @asynccontextmanager
     async def client(access="read_write"):
@@ -157,6 +169,10 @@ async def controls(tmp_path, monkeypatch):
         await lifecycle
         await runtime.close()
         await lane.close()
+        await activity_lane.close()
+        if activity_buffer is not None:
+            activity_buffer.shutdown(timeout=2)
+            assert await asyncio.to_thread(activity_buffer.wait_closed, 3)
         store.close()
 
 
@@ -576,10 +592,17 @@ async def test_invalid_advert_never_reaches_callback(controls, arguments):
     "ok,message,status,scheduled",
     [
         (True, "Service restart initiated (scheduled in 2 seconds)", "scheduled", True),
+        (True, "Service restart initiated (legacy fallback)", "scheduled", True),
         (False, "Restart failed: synthetic unavailable", "failed", False),
         (
             False,
             "Restart unconfirmed: submission timeout; check service status before retrying",
+            "unknown",
+            None,
+        ),
+        (
+            True,
+            "Service restart likely initiated (legacy fallback interrupted by signal)",
             "unknown",
             None,
         ),
@@ -612,6 +635,17 @@ async def test_restart_reports_scheduling_not_completion(
     assert result["saved"] is None
     assert calls == [True]
     assert controls.path.read_bytes() == before
+    from repeater.mcp.activity import ActivityStore
+
+    activity = ActivityStore.open_existing(controls.store.directory / "activity")
+    try:
+        entries = [entry for entry in activity.page()["entries"] if entry["kind"] == "control"]
+    finally:
+        activity.close()
+    assert len(entries) == 1
+    assert entries[0]["tool"] == "restart_repeater"
+    assert entries[0]["status"] == status
+    assert entries[0]["scheduled"] is scheduled
 
 
 @pytest.mark.asyncio
@@ -842,8 +876,8 @@ async def test_revocation_after_config_lock_wait_is_rechecked_before_save(contro
     original = controls.store.verify
     count = [0]
 
-    def observe_verify(*args):
-        result = original(*args)
+    def observe_verify(*args, **kwargs):
+        result = original(*args, **kwargs)
         count[0] += 1
         if count[0] >= 3:
             loop.call_soon_threadsafe(verified.set)

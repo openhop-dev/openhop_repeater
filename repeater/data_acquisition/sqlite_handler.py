@@ -14,6 +14,22 @@ from openhop_core.protocol.packet_utils import calculate_lora_airtime_ms
 
 logger = logging.getLogger("SQLiteHandler")
 
+# Only this fixed expression is interpolated in MCP queries. Values are bound separately.
+_MONITORING_DROP_REASON = """CASE
+    WHEN drop_reason IS NULL OR drop_reason = '' THEN NULL
+    WHEN drop_reason IN ('Duplicate', 'No TX mode', 'Repeat disabled', 'Duty cycle limit',
+        'Empty payload', 'Path too long', 'Invalid advert packet', 'Direct: no path',
+        'Direct: not for us', 'Max flood hops limit reached', 'Path hop count at maximum',
+        'Marked do not retransmit', 'Unscoped flood policy disabled',
+        'Transport code not allowed to flood', 'Multipart', 'Path would exceed MAX_PATH_SIZE',
+        'FLOOD loop detected (minimal)', 'FLOOD loop detected (moderate)',
+        'FLOOD loop detected (strict)', 'advert rate limit exceeded', 'trace_received')
+        THEN drop_reason
+    WHEN drop_reason GLOB 'Max flood hops limit reached (*)' THEN 'Max flood hops limit reached'
+    WHEN drop_reason GLOB 'advert penalty box active (*)' THEN 'advert penalty box active'
+    WHEN drop_reason GLOB 'advert min-interval hit (*)' THEN 'advert min-interval hit'
+    ELSE 'Other recorded reason' END"""
+
 # Every column the airtime charts read. idx_packets_airtime must hold all of
 # them: on slow storage the difference between an index-only range scan and a
 # heap lookup per row is what keeps a 24 h window inside the client timeout.
@@ -813,6 +829,8 @@ class SQLiteHandler:
         end_timestamp,
         packet_type=None,
         route=None,
+        packet_hash=None,
+        before=None,
         limit=50,
         cancel_event,
         deadline,
@@ -820,25 +838,28 @@ class SQLiteHandler:
         """Strict half-open metadata-only SQL read; never deserialize packet bodies."""
         if type(limit) is not int or not 1 <= limit <= 1000:
             raise ValueError("invalid row limit")
+        filters = " AND timestamp < ?"
+        params = [start_timestamp, end_timestamp]
+        if before is not None and before["timestamp"] < end_timestamp:
+            # Make the cursor the index seek bound instead of rescanning earlier pages.
+            filters = " AND (timestamp, id) < (?, ?)"
+            params = [start_timestamp, before["timestamp"], before["id"]]
+        if packet_hash is not None:
+            filters += " AND packet_hash = ?"
+            params.append(packet_hash)
         with self.monitoring_read_connection(cancel_event=cancel_event, deadline=deadline) as conn:
+            # The query fragments are fixed; every caller-supplied value is bound.
             rows = conn.execute(
-                """SELECT id, timestamp, type, route, length, rssi, snr, score,
+                f"""SELECT id, timestamp, type, route, length, rssi, snr, score,
                     transmitted, is_duplicate, payload_length,
                     substr(packet_hash,1,64) AS packet_hash,
                     substr(rx_radio_id,1,128) AS rx_radio_id,
                     substr(tx_radio_id,1,128) AS tx_radio_id,
-                    CASE WHEN drop_reason IS NULL OR drop_reason = '' THEN NULL
-                         WHEN drop_reason IN ('Duplicate', 'No TX mode', 'Repeat disabled',
-                              'Duty cycle limit', 'Empty payload', 'Path too long',
-                              'Invalid advert packet', 'Direct: no path', 'Direct: not for us',
-                              'Max flood hops limit reached', 'Path hop count at maximum',
-                              'Marked do not retransmit', 'Unscoped flood policy disabled',
-                              'Transport code not allowed to flood', 'Multipart')
-                         THEN drop_reason ELSE 'Other recorded reason' END AS drop_reason
-                    FROM packets WHERE timestamp >= ? AND timestamp < ?
+                    {_MONITORING_DROP_REASON} AS drop_reason
+                    FROM packets WHERE timestamp >= ?{filters}
                         AND (? IS NULL OR type = ?) AND (? IS NULL OR route = ?)
-                    ORDER BY timestamp DESC, id DESC LIMIT ?""",
-                (start_timestamp, end_timestamp, packet_type, packet_type, route, route, limit + 1),
+                    ORDER BY timestamp DESC, id DESC LIMIT ?""",  # nosec B608
+                (*params, packet_type, packet_type, route, route, limit + 1),
             ).fetchall()
             return {"packets": [dict(row) for row in rows[:limit]], "truncated": len(rows) > limit}
 
@@ -962,6 +983,7 @@ class SQLiteHandler:
         start_timestamp,
         end_timestamp,
         limit=50,
+        bucket_seconds=None,
         cancel_event,
         deadline,
     ) -> dict:
@@ -969,21 +991,38 @@ class SQLiteHandler:
         if type(limit) is not int or not 1 <= limit <= 1000:
             raise ValueError("invalid row limit")
         params = (start_timestamp, end_timestamp)
+        counts = """COUNT(*) AS record_count,
+                    COALESCE(SUM(transmitted=1),0) AS local_tx_recorded_count,
+                    COALESCE(SUM(transmitted=0),0) AS not_transmitted_count,
+                    COALESCE(SUM(is_duplicate=1),0) AS duplicate_count"""
+        window = "FROM packets WHERE timestamp >= ? AND timestamp < ?"
         with self.monitoring_read_connection(cancel_event=cancel_event, deadline=deadline) as conn:
             conn.execute("BEGIN")
             totals = dict(
                 conn.execute(
-                    """SELECT COUNT(*) AS record_count, MAX(timestamp) AS last_observed_timestamp,
-                    COALESCE(SUM(CASE WHEN transmitted=1 THEN 1 ELSE 0 END),0)
-                        AS local_tx_recorded_count,
-                    COALESCE(SUM(CASE WHEN transmitted=0 THEN 1 ELSE 0 END),0)
-                        AS not_transmitted_count,
-                    COALESCE(SUM(CASE WHEN is_duplicate=1 THEN 1 ELSE 0 END),0)
-                        AS duplicate_count
-                    FROM packets WHERE timestamp >= ? AND timestamp < ?""",
-                    params,
+                    f"SELECT {counts}, MAX(timestamp) AS last_observed_timestamp {window}", params
                 ).fetchone()
             )
+            series = {}
+            if bucket_seconds is not None:
+                # Compare against actual bucket edges; subtracting two REAL
+                # timestamps can round an exact boundary into the previous bin.
+                rows = conn.execute(
+                    f"""WITH RECURSIVE bins(i) AS (
+                            SELECT 0 UNION ALL SELECT i+1 FROM bins
+                            WHERE i+1 < :limit AND :start + (i+1)*:step < :end
+                        ) SELECT :start + i*:step AS start_timestamp, {counts}
+                        FROM bins JOIN packets ON timestamp >= :start + i*:step
+                            AND timestamp < MIN(:end, :start + (i+1)*:step)
+                        GROUP BY i ORDER BY i""",  # nosec B608
+                    {
+                        "start": start_timestamp,
+                        "end": end_timestamp,
+                        "step": bucket_seconds,
+                        "limit": limit,
+                    },
+                )
+                series = {"bucket_seconds": bucket_seconds, "buckets": [dict(row) for row in rows]}
             types = conn.execute(
                 """SELECT type AS packet_type, COUNT(*) AS record_count FROM packets
                     WHERE timestamp >= ? AND timestamp < ? GROUP BY type
@@ -991,16 +1030,10 @@ class SQLiteHandler:
                 (*params, limit + 1),
             ).fetchall()
             drops = conn.execute(
-                """SELECT CASE WHEN drop_reason IS NULL OR drop_reason='' THEN 'No recorded reason'
-                    WHEN drop_reason IN ('Duplicate', 'No TX mode', 'Repeat disabled',
-                        'Duty cycle limit', 'Empty payload', 'Path too long', 'Invalid advert packet',
-                        'Direct: no path', 'Direct: not for us', 'Max flood hops limit reached',
-                        'Path hop count at maximum', 'Marked do not retransmit',
-                        'Unscoped flood policy disabled', 'Transport code not allowed to flood',
-                        'Multipart') THEN drop_reason ELSE 'Other recorded reason' END AS reason,
+                f"""SELECT COALESCE({_MONITORING_DROP_REASON}, 'No recorded reason') AS reason,
                     COUNT(*) AS record_count FROM packets
                     WHERE timestamp >= ? AND timestamp < ? AND transmitted=0
-                    GROUP BY reason ORDER BY record_count DESC, reason LIMIT ?""",
+                    GROUP BY reason ORDER BY record_count DESC, reason LIMIT ?""",  # nosec B608
                 (*params, limit + 1),
             ).fetchall()
             radios = conn.execute(
@@ -1016,6 +1049,7 @@ class SQLiteHandler:
             conn.commit()
             return {
                 "totals": totals,
+                **series,
                 "packet_types": [dict(row) for row in types[:limit]],
                 "not_transmitted_reasons": [dict(row) for row in drops[:limit]],
                 "radios": [dict(row) for row in radios[:limit]],

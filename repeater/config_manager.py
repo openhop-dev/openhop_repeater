@@ -191,6 +191,8 @@ class ConfigManager:
         values until restart.
         """
         with _CONFIG_WRITE_LOCK:
+            if pending_radio_configuration(self.config_path) is not None:
+                return False
             snapshot = {
                 k: copy.deepcopy(self.config[k])
                 for k in self._FRONTEND_SNAPSHOT_KEYS
@@ -530,13 +532,9 @@ class ConfigManager:
             logger.warning("Daemon not available for HTTP live update")
             return False
 
-        http_server = getattr(self.daemon, "http_server", None)
-        if http_server is None:
-            # Early in daemon lifecycle, there is nothing to control yet.
-            logger.info("HTTP server not initialized yet; skipping live HTTP update")
-            return True
-
         http_cfg = self.config.get("http", {}) if isinstance(self.config, dict) else {}
+        if not isinstance(http_cfg, dict):
+            http_cfg = {}
         enabled = self._parse_bool(http_cfg.get("enabled", True), default=True)
         host = str(http_cfg.get("host", "0.0.0.0") or "0.0.0.0")  # nosec B104 - intentional LAN bind default
 
@@ -545,6 +543,23 @@ class ConfigManager:
         except (TypeError, ValueError):
             logger.warning("Invalid http.port=%r, falling back to 8000", http_cfg.get("port"))
             port = 8000
+
+        http_server = getattr(self.daemon, "http_server", None)
+        if http_server is None:
+            if not enabled:
+                logger.info("HTTP server not initialized and http.enabled=false; skipping stop")
+                return True
+            ensure_http_server = getattr(self.daemon, "ensure_http_server", None)
+            if callable(ensure_http_server):
+                try:
+                    http_server = ensure_http_server()
+                except Exception as exc:
+                    logger.warning("Failed live HTTP config apply: %s", exc)
+                    return False
+            if http_server is None:
+                # Early in daemon lifecycle, there is nothing to control yet.
+                logger.info("HTTP server not initialized yet; skipping live HTTP update")
+                return True
 
         # Keep runtime server settings aligned with config before start/restart.
         http_server.host = host
@@ -593,11 +608,27 @@ class ConfigManager:
         )
         return True
 
-    def save_to_file(self) -> bool:
-        """Atomically save current config, normalizing shared state only on success."""
+    def save_to_file(self, sections: Optional[List[str]] = None) -> bool:
+        """Atomically save current config, normalizing shared state only on success.
+
+        When ``sections`` is provided and a pending radio configuration exists,
+        only those non-radio sections are merged onto the saved on-disk config,
+        keeping unrelated non-radio saves resilient.
+        """
         with _CONFIG_WRITE_LOCK:
             try:
-                candidate = copy.deepcopy(self.config)
+                pending = pending_radio_configuration(self.config_path)
+                if pending is not None and sections is not None:
+                    if set(sections).intersection(RADIO_CONFIG_KEYS):
+                        return False
+                    candidate = read_pending_saved_config(self.config_path)
+                    for section in sections:
+                        if section in self.config:
+                            candidate[section] = copy.deepcopy(self.config[section])
+                        else:
+                            candidate.pop(section, None)
+                else:
+                    candidate = copy.deepcopy(self.config)
                 if not self._persist_config(candidate):
                     return False
                 normalize_modem_config_in_place(self.config)

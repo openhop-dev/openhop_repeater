@@ -256,14 +256,14 @@ async def test_slow_final_activity_write_cannot_hide_known_result_behind_http_de
         assert entered.is_set()
         assert result["status"] == "applied" and result["saved"] is True
         assert result["activity_recorded"] is False
-        assert controls.app.auth_lane.active_count == 1
+        assert controls.app.activity_lane.active_count == 1
         with pytest.raises(Exception, match="store_locked"):
             ActivityStore(controls.store.directory / "activity")
     finally:
         release.set()
 
         async def drained():
-            while controls.app.auth_lane.active_count:
+            while controls.app.activity_lane.active_count:
                 await asyncio.sleep(0.005)
 
         await asyncio.wait_for(drained(), 3)
@@ -295,12 +295,12 @@ async def test_cancelled_asgi_request_during_durable_initial_attempt_never_hands
             pending.cancel()
             with pytest.raises(asyncio.CancelledError):
                 await pending
-            assert controls.app.auth_lane.active_count == 1
+            assert controls.app.activity_lane.active_count == 1
     finally:
         release.set()
 
         async def drained():
-            while controls.app.auth_lane.active_count:
+            while controls.app.activity_lane.active_count:
                 await asyncio.sleep(0.005)
 
         await asyncio.wait_for(drained(), 3)

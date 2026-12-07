@@ -271,13 +271,17 @@ async def test_missing_same_row_refinement_denies_control_handoff(controls, monk
 
 @pytest.mark.asyncio
 async def test_full_worker_admission_is_bounded_and_reports_unconfirmed_history(controls):
-    entered, release = threading.Barrier(5), threading.Event()
+    lane, auth = controls.app.activity_lane, controls.app.auth_lane
+    assert lane is not auth
+    entered, release = threading.Event(), threading.Event()
 
     def occupy(cancel, deadline):
-        entered.wait(3)
+        entered.set()
         assert release.wait(4)
 
-    tasks = [asyncio.create_task(controls.app.auth_lane.run(occupy)) for _ in range(4)]
+    tasks = [
+        asyncio.create_task(lane.run(occupy)) for _ in range(lane.max_workers + lane.max_pending)
+    ]
     try:
         await asyncio.to_thread(entered.wait, 3)
         began = time.monotonic()
@@ -285,10 +289,10 @@ async def test_full_worker_admission_is_bounded_and_reports_unconfirmed_history(
         assert time.monotonic() - began < 1
         assert start["status"] == 404 and receives == []
         assert dict(start["headers"])[b"x-openhop-mcp-activity-recorded"] == b"false"
-        assert (
-            controls.app.auth_lane.active_count == 4 and controls.app.auth_lane.pending_count == 0
-        )
+        assert lane.active_count == lane.max_workers and lane.pending_count == lane.max_pending
+        # A full history queue never spends a token decision's capacity.
+        assert auth.active_count == 0 and auth.pending_count == 0
         assert controls.app.activity_health()["unconfirmed_requests"] == 1
     finally:
         release.set()
-        await asyncio.gather(*tasks)
+        await asyncio.gather(*tasks, return_exceptions=True)

@@ -273,6 +273,14 @@ def start_http_server(daemon_instance) -> Tuple[bool, str]:
 
     http_server = getattr(daemon_instance, "http_server", None)
     if not http_server:
+        ensure_http_server = getattr(daemon_instance, "ensure_http_server", None)
+        if callable(ensure_http_server):
+            try:
+                http_server = ensure_http_server()
+            except Exception as exc:
+                logger.error(f"Failed to initialize HTTP server: {exc}", exc_info=True)
+                return False, f"Failed to initialize HTTP server: {exc}"
+    if not http_server:
         return False, "HTTP server not initialized"
 
     running = _is_cherrypy_engine_running()

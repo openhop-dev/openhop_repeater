@@ -81,7 +81,9 @@ async def test_owner_disabled_listener_reads_real_sdk_producer_page(
         "scheduled",
         "restart_required",
         "error_code",
+        "recording_state",
     }
+    assert entry["recording_state"] == "durable"
 
 
 @pytest.mark.parametrize(

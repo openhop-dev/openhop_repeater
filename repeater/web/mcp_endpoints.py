@@ -184,9 +184,12 @@ class MCPAdminAPI:
                 desired = parse_settings(candidate)
             except ConfigError as error:
                 return self._error(error.code, str(error))
+            canonical = {"host": desired.host, "public_url": desired.public_url}
             try:
                 saved_config = self._read_saved_config()
-                if parse_settings(saved_config) != parse_settings(self.config):
+                saved_settings = parse_settings(saved_config)
+                loaded_settings = parse_settings(self.config)
+                if saved_settings != loaded_settings:
                     return self._error(
                         "configuration_changed",
                         "MCP configuration changed on disk. Restart to load it before editing.",
@@ -195,7 +198,7 @@ class MCPAdminAPI:
                 # Validate against the actual saved web listener as well.
                 candidate = copy.deepcopy(saved_config)
                 candidate["mcp"] = copy.deepcopy(saved_config["mcp"])
-                candidate["mcp"].update(body)
+                candidate["mcp"].update(canonical)
                 parse_settings(candidate)
             except ConfigError as error:
                 return self._error(error.code, str(error))
@@ -203,8 +206,10 @@ class MCPAdminAPI:
                 return self._error(
                     "config_unavailable", "The saved configuration could not be read.", 503
                 )
-            current = self._settings()
-            if desired.host != current["host"] or desired.public_url != current["public_url"]:
+            if (
+                desired.host != loaded_settings.host
+                or desired.public_url != loaded_settings.public_url
+            ):
                 # Stage from disk so an unrelated unloaded manual edit is not
                 # overwritten by the daemon's older in-memory configuration.
                 saved_config["mcp"] = copy.deepcopy(saved_config["mcp"])
@@ -214,7 +219,7 @@ class MCPAdminAPI:
                         "save_failed", "Connection settings could not be saved.", 503
                     )
                 # Break an optional YAML alias to an unrelated operator section.
-                self.config["mcp"] = {**source, **body}
+                self.config["mcp"] = {**source, **canonical}
                 try:
                     observed = self._read_saved_config()
                     if observed.get("mcp") != candidate["mcp"]:
@@ -254,7 +259,9 @@ class MCPAdminAPI:
         store = getattr(getattr(wrapper, "service", None), "store", None)
         if store is not None and getattr(store, "directory", None) is not None:
             return store.directory
-        return resolve_storage_dir(self.config, config_path=self.config_path) / "mcp"
+        # Same resolved root as the listener: a linked storage root is allowed,
+        # while the MCP leaves below it are still checked without following links.
+        return resolve_storage_dir(self.config, config_path=self.config_path).resolve() / "mcp"
 
     def _credential(self):
         return admin_credential_state(self.config)
@@ -340,16 +347,23 @@ class MCPAdminAPI:
             )
         except ValueError:
             return self._error("invalid_request", "Use limit 1–50 and a positive before_id.")
+        service = getattr(getattr(self.daemon, "mcp_service", None), "service", None)
+        application = getattr(service, "application", None)
+        buffer = getattr(application, "activity_buffer", None)
         try:
             from repeater.mcp.activity import ActivityStore
 
-            page = ActivityStore.existing_page(
-                self._directory() / "activity", limit=limit, before_id=before
+            page = (
+                buffer.page(limit=limit, before_id=before)
+                if buffer is not None
+                else ActivityStore.existing_page(
+                    self._directory() / "activity", limit=limit, before_id=before
+                )
             )
+            for entry in page["entries"]:
+                entry.setdefault("recording_state", "durable")
         except Exception:
             return self._error("activity_unavailable", "MCP activity storage is unavailable.", 503)
-        service = getattr(getattr(self.daemon, "mcp_service", None), "service", None)
-        application = getattr(service, "application", None)
         recording = (
             application.activity_health()
             if application is not None

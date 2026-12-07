@@ -210,12 +210,23 @@ class MCPTokenStore(CredentialStore):
         with self._transaction() as db:
             return db.execute("DELETE FROM agent_tokens WHERE id=?", (token_id,)).rowcount > 0
 
-    def verify(self, token, resource):
+    # Reasons why the authority could not answer, as opposed to a denial.
+    UNAVAILABLE = frozenset(
+        {"temporarily_unavailable", "state_invalid", "store_locked", "store_closed"}
+    )
+
+    def verify(self, token, resource, *, strict=False):
+        """Return the grant or None. ``strict`` raises when storage could not answer,
+
+        so that a caller can report a retryable failure, not an invalid credential.
+        """
         if not isinstance(token, str) or not token.startswith(self.PREFIX) or len(token) > 256:
             return None
         try:
             return self._verify(token, resource)
-        except StoreError:
+        except StoreError as error:
+            if strict and error.code in self.UNAVAILABLE:
+                raise
             return None
 
     # Recheck after the existing five-tool worker's queue wait, independently

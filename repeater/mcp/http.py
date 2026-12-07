@@ -12,7 +12,14 @@ from .traffic import REQUEST_ACTIVITY, RequestActivity, outcome
 
 
 class HTTPEdge:
-    CORS_HEADERS = ("Authorization", "Content-Type", "MCP-Protocol-Version")
+    # Mcp-Method and Mcp-Name are sent by the pinned SDK's browser-capable client.
+    CORS_HEADERS = (
+        "Authorization",
+        "Content-Type",
+        "MCP-Protocol-Version",
+        "Mcp-Method",
+        "Mcp-Name",
+    )
 
     def __init__(self, application):
         self.application = application
@@ -78,6 +85,10 @@ class HTTPEdge:
                     headers=[
                         *message.get("headers", []),
                         (b"x-openhop-mcp-activity-recorded", b"true" if recorded else b"false"),
+                        (
+                            b"x-openhop-mcp-activity-state",
+                            self.application.request_activity_state(request).encode("ascii"),
+                        ),
                     ],
                 )
                 started = True
@@ -101,9 +112,12 @@ class HTTPEdge:
             return await self.inner(scope, receive, send)
         original_send = send
         cors_headers = []
+        response_started = False
 
         async def secure_send(message):
-            if message["type"] == "http.response.start":
+            nonlocal response_started
+            starting = message["type"] == "http.response.start"
+            if starting:
                 response_headers = list(message.get("headers", []))
                 if cors_headers:
                     # One policy covers early errors as well as SDK responses.
@@ -119,6 +133,9 @@ class HTTPEdge:
                     response_headers.append((b"x-content-type-options", b"nosniff"))
                 message = dict(message, headers=response_headers)
             await original_send(message)
+            if starting:
+                # Only after the owner accepted it: an interrupted start was not sent.
+                response_started = True
 
         send = secure_send
         headers = self._headers(scope)
@@ -157,7 +174,10 @@ class HTTPEdge:
                 (b"vary", b"Origin"),
                 (b"access-control-allow-methods", ", ".join(methods).encode("ascii")),
                 (b"access-control-allow-headers", ", ".join(self.CORS_HEADERS).encode("ascii")),
-                (b"access-control-expose-headers", b"WWW-Authenticate, MCP-Protocol-Version"),
+                (
+                    b"access-control-expose-headers",
+                    b"WWW-Authenticate, MCP-Protocol-Version, X-OpenHop-MCP-Activity-Recorded, X-OpenHop-MCP-Activity-State",
+                ),
             ]
         if self.application.daemon._stop_requested:
             return await JSONResponse({"error": "temporarily_unavailable"}, status_code=503)(
@@ -198,15 +218,25 @@ class HTTPEdge:
                 self._request(scope, receive, send, headers), max(0, end - time.monotonic())
             )
         except asyncio.TimeoutError:
-            await JSONResponse({"error": "request_timeout"}, status_code=503)(scope, receive, send)
+            # A response which already started cannot be replaced by a second one.
+            if not response_started:
+                request = REQUEST_ACTIVITY.get()
+                if request is not None and not request.finalized:
+                    request.result = request.timeout_outcome()
+                await JSONResponse({"error": "request_timeout"}, status_code=503)(
+                    scope, receive, send
+                )
         except asyncio.CancelledError:
             raise
         except Exception:
             # Neither arguments, credentials nor underlying exception text enters
             # logs/HTTP. The optional service remains available for later reads.
-            await JSONResponse({"error": "temporarily_unavailable"}, status_code=503)(
-                scope, receive, send
-            )
+            # This is also where an unreachable token decision ends: a retryable
+            # 503, never the SDK's 401 invalid_token for a credential nobody judged.
+            if not response_started:
+                await JSONResponse({"error": "temporarily_unavailable"}, status_code=503)(
+                    scope, receive, send
+                )
         finally:
             HTTP_RPC_DEADLINE.reset(deadline_token)
             self.rpc_active -= 1

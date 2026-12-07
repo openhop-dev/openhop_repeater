@@ -98,6 +98,10 @@ replaces `repeater.security.credential_epoch`, a device-local marker that is
 never exported or imported. Web JWTs and agent tokens are bound to the password
 and that marker, so existing sessions and tokens stop working at once and are
 not revived by changing back to an earlier password, even while MCP is disabled.
+Login and refresh recheck the verified credential state under the configuration
+writer lock before issuing a JWT; a request overtaken by a password change must
+log in again. WebUI and CLI password changes keep the candidate private until
+persistence succeeds, so a failed save leaves the old credential and sessions intact.
 Automatic-mode tokens are tied to the local authority and MCP path, not its
 current DHCP address. They survive a newly detected IP after restart. Explicit
 URL overrides retain exact resource binding: changing an override or switching
@@ -124,6 +128,9 @@ its model provider; that is a separate client data-sharing decision.
   without saving, hardware I/O, restart or transmission.
 - `get_radio_diagnostics`: loaded endpoint caches and bounded physical-egress
   history, with explicit unknown readiness/freshness and local-only outcomes.
+  Physical sends are recorded separately only on multi-radio nodes. Earlier
+  records for still-loaded radio IDs remain visible after a topology change.
+  Counts describe recorded rows, not all sends. Use `get_traffic_summary` for station-level local TX.
 - `get_radio_capabilities`: loaded backend identity, supported configuration
   fields, restart requirements, application input bounds, driver-declared limits
   and cached device feature advertisements, without probing hardware. Hardware
@@ -133,9 +140,16 @@ its model provider; that is a separate client data-sharing decision.
 - `get_neighbor_links`: observed link samples with bounded recency/row limits;
   recency is not proof of reachability.
 - `query_packets`: metadata only, not packet bodies or decrypted content; optional
-  aware RFC3339 half-open time bounds, packet type, route and row limit.
+  aware RFC3339 half-open time bounds, exact stored `packet_hash` (case-sensitive),
+  packet type, route and row limit. When `truncated` is true, repeat the returned
+  `data.window` bounds and the same filters, setting `before` to the last visible
+  row's `{timestamp, id}`. Both bounds are required for continuation. If even one
+  packet cannot fit the response budget, the tool returns `response_too_large`.
 - `get_traffic_summary`: coherent observed traffic aggregates for a supported
-  rolling hour window (`1`, `6`, `24`, `48`, `168`).
+  rolling hour window (`1`, `6`, `24`, `48`, `168`) or an explicit half-open
+  RFC3339 `start_time` and `end_time` pair. Optional `bucket_seconds` groups the
+  same counts from the window start, oldest first, omitting empty buckets.
+  Choose a width that fits the configured row limit.
 
 Hard monitoring ceilings are **200 rows** and **168 hours**; configuration may
 lower them. Envelopes identify source, generation/observation time, data source,
@@ -208,6 +222,20 @@ including controls. Write scope is still required independently. Limits include
 `max_rows`, `max_history_hours`, `max_request_bytes` and `max_response_bytes`.
 See [the canonical configuration example](../config.yaml.example) and OpenAPI
 for defaults/bounds. There is no `mcp.auth` selector or OAuth client/grant schema.
+
+`401 invalid_token` means the token was checked and refused. When the check
+itself could not be made (busy workers or token storage), the answer is a
+retryable `503 temporarily_unavailable`; a client should keep its token.
+
+`tools/list` is about 22 KiB for a read-only token and 40 KiB for a read/write
+token. When one page would exceed `max_response_bytes`, the list is returned in
+pages with the standard MCP `nextCursor`; clients must follow it to see every
+tool. The largest single definition is about 9 KiB, so a smaller limit still
+answers `503 response_too_large` for that page.
+
+Browser clients on an allowed origin may send `Authorization`, `Content-Type`,
+`MCP-Protocol-Version`, `Mcp-Method` and `Mcp-Name`; a preflight naming any
+other request header is refused.
 
 Token hashes and private store anchors live in `storage.storage_dir/mcp`, outside
 YAML. Preserve the complete authority with its ownership/modes when backing up;

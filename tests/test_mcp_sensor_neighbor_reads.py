@@ -105,6 +105,17 @@ def test_neighbor_top_n_preserves_inactive_and_per_radio_observations_without_mu
     assert tracker.links["2:0000"].radios["radio-a"].sample_count == 1
 
 
+def test_neighbor_limit_selects_most_recent_after_wall_clock_moves_back():
+    tracker = NeighbourLinkTracker({})
+    mono = time.monotonic()
+    tracker.links["1:AA"] = NeighbourLink("AA", 1, 2000, 2000, mono - 300)
+    tracker.links["1:BB"] = NeighbourLink("BB", 1, 1000, 1000, mono - 5)
+
+    (link,) = tracker.get_monitoring_links(limit=1, active_within_seconds=90)["links"]
+    assert link["peer_hash"] == "BB"
+    assert link["active"] and link["last_seen"] == 1000
+
+
 def test_neighbor_hash_is_not_shortened_to_a_different_width_identity():
     tracker = NeighbourLinkTracker({})
     tracker.links["4:000000AA"] = NeighbourLink("000000AA", 4, 1, 2, time.monotonic())
@@ -114,17 +125,25 @@ def test_neighbor_hash_is_not_shortened_to_a_different_width_identity():
 
 
 @pytest.mark.asyncio
-async def test_runtime_sensor_selection_has_observation_time_and_transport_headroom():
+@pytest.mark.parametrize(
+    "budget,names,observed_at",
+    [
+        (16384, ["sensor-1", "sensor-2"], "2026-11-26T04:02:00Z"),
+        (8192, ["sensor-1"], "2026-11-26T04:01:00.125000Z"),
+        (4096, [], None),
+    ],
+)
+async def test_runtime_sensor_observation_time_tracks_returned_readings(budget, names, observed_at):
     manager = SensorManager({})
     manager._latest_readings = [
         {
             "name": f"sensor-{i}",
             "type": "synthetic",
             "ok": True,
-            "timestamp": "2026-11-26T04:00:00.125+00:00",
-            "data": {f"reading-{j}": "x" * 1000 for j in range(100)},
+            "timestamp": f"2026-11-26T04:0{i}:00{'.125' if i == 1 else ''}+00:00",
+            "data": {f"reading-{j}": "x" * 170 for j in range(8)},
         }
-        for i in range(4)
+        for i in range(3)
     ]
     settings = SimpleNamespace(
         limits=SimpleNamespace(
@@ -133,7 +152,7 @@ async def test_runtime_sensor_selection_has_observation_time_and_transport_headr
             request_timeout_seconds=1,
             max_rows=50,
             max_history_hours=168,
-            max_response_bytes=3000,
+            max_response_bytes=budget,
         ),
         permissions=SimpleNamespace(monitoring=True),
         public_url="",
@@ -141,14 +160,15 @@ async def test_runtime_sensor_selection_has_observation_time_and_transport_headr
     daemon = SimpleNamespace(sensor_manager=manager, config={}, local_identity=None)
     runtime = MCPRuntime(daemon, settings)
     try:
-        result = await runtime.call("get_sensor_readings", {"names": ["sensor-2"], "limit": 1})
+        result = await runtime.call("get_sensor_readings", {"names": ["sensor-1", "sensor-2"]})
     finally:
         await runtime.close()
     assert result["availability"] == "available"
-    assert result["data_source"] == "runtime-cache" and result["truncated"]
-    assert result["observed_at"] == "2026-11-26T04:00:00.125000Z"
+    assert result["data_source"] == "runtime-cache"
+    assert result["truncated"] is (len(names) < 2)
+    assert [row["name"] for row in result["data"]["readings"]] == names
+    assert result["observed_at"] == observed_at
     assert len(json.dumps(result).encode()) < settings.limits.max_response_bytes // 3
-    assert all(row["name"] == "sensor-2" for row in result["data"]["readings"])
 
 
 @pytest.mark.asyncio

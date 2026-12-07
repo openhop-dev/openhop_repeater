@@ -229,7 +229,8 @@ def test_password_change_invalidates_issued_jwts_and_blocks_their_refresh(env):
 def test_failed_password_save_keeps_the_old_password_and_sessions(env, monkeypatch):
     token = env.login(OLD)[0]["token"]
     disk = env.path.read_bytes()
-    monkeypatch.setattr(env.manager, "save_to_file", Mock(return_value=False))
+    # Both Web and CLI password changes now stage a private candidate.
+    monkeypatch.setattr(env.manager, "_persist_config", Mock(return_value=False))
     out, status = env.change(OLD, NEW, token)
     assert status == 500 and out["success"] is False
     assert env.config["repeater"]["security"]["admin_password"] == OLD

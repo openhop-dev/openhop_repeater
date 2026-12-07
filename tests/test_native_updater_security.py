@@ -101,6 +101,9 @@ def test_built_wheel_contains_service_without_checkout(tmp_path):
     assert result.returncode == 0, result.stderr
     wheel = next((project / "dist").glob("*.whl"))
     with ZipFile(wheel) as archive:
+        notes = archive.read("repeater/release_notes.json")
+        assert notes == (ROOT / "repeater/release_notes.json").read_bytes()
+        assert json.loads(notes)["schema_version"] == 1
         assert (
             archive.read("repeater/plugins/openhop-plugin-manager.service")
             == (ROOT / "openhop-plugin-manager.service").read_bytes()

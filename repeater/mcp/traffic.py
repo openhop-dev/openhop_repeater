@@ -98,6 +98,8 @@ class RequestActivity:
     recorded: bool = False
     reported: bool = False
     closed: bool = False
+    recording_state: str | None = None
+    durable_control: bool = False
 
     @classmethod
     def for_method(cls, method):
@@ -107,6 +109,12 @@ class RequestActivity:
     def identify(self, actor):
         if not self.closed:
             self.actor = {"grant_id": actor["grant_id"], "grant_name": actor["grant_name"]}
+
+    def timeout_outcome(self):
+        # The HTTP request failed. An interrupted control may still have been
+        # applied, so its effect stays unknown, exactly as for any other fault.
+        control = OPERATION_KINDS.get(self.operation) == "control"
+        return outcome("unknown" if control else "failed", "request_timeout")
 
     def http_outcome(self, status):
         if self.result is not None:
