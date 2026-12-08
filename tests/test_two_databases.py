@@ -109,20 +109,59 @@ def test_vacuum_covers_both_databases(tmp_path):
     handler.vacuum()
 
 
-def test_an_old_single_file_database_keeps_its_durable_rows_and_hides_its_old_volatile_ones(
-    tmp_path,
-):
-    # Pre-split layout: everything in repeater.db. The cleanup of its old volatile
-    # tables is deferred; until then they must stay unread, not shadow the new ones.
-    legacy = SQLiteHandler(tmp_path)
+def _make_legacy_install(path):
+    """Pre-split layout: tokens and a packet with its index, all in repeater.db."""
+    legacy = SQLiteHandler(path)
     legacy.create_api_token("ci", "hash-1")
+    for p in path.glob("repeater-volatile.db*"):
+        p.unlink()
     with sqlite3.connect(legacy.sqlite_path) as conn:
         conn.execute("CREATE TABLE packets (id INTEGER PRIMARY KEY, timestamp REAL, type INTEGER)")
+        conn.execute("CREATE INDEX idx_legacy_packets_ts ON packets(timestamp)")
         conn.execute("INSERT INTO packets (timestamp, type) VALUES (1.0, 1)")
-    for path in tmp_path.glob("repeater-volatile.db*"):
-        path.unlink()
+    return legacy.sqlite_path
+
+
+def test_upgrade_without_volatile_dir_imports_the_old_history(tmp_path):
+    _make_legacy_install(tmp_path)
 
     upgraded = SQLiteHandler(tmp_path)
+    with upgraded._connect() as conn:
+        assert conn.execute("SELECT name FROM api_tokens").fetchall() == [("ci",)]
+        assert conn.execute("SELECT COUNT(*) FROM packets").fetchone()[0] == 1
+        assert conn.execute(
+            "SELECT 1 FROM main.sqlite_master WHERE name='idx_legacy_packets_ts'"
+        ).fetchone()
+    assert not list(tmp_path.glob("*.import"))
+    # The old tables stay in repeater.db until an explicit cleanup.
+    with sqlite3.connect(upgraded.sqlite_path) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM packets").fetchone()[0] == 1
+
+
+def test_import_logs_its_start_and_the_number_of_rows_copied(tmp_path, caplog):
+    _make_legacy_install(tmp_path)
+
+    with caplog.at_level("INFO"):
+        SQLiteHandler(tmp_path)
+
+    messages = [r.getMessage() for r in caplog.records]
+    assert any(m.startswith("Starting migration of 1 volatile tables") for m in messages)
+    assert any("Migration done: copied 1 rows in 1 volatile tables" in m for m in messages)
+
+
+def test_import_happens_once(tmp_path):
+    _make_legacy_install(tmp_path)
+    SQLiteHandler(tmp_path)
+    with sqlite3.connect(tmp_path / "repeater-volatile.db") as conn:
+        conn.execute("DELETE FROM packets")
+    again = SQLiteHandler(tmp_path)
+    with again._connect() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM packets").fetchone()[0] == 0
+
+
+def test_upgrade_with_volatile_dir_does_not_import_stale_history(tmp_path):
+    _make_legacy_install(tmp_path / "disk")
+    upgraded = SQLiteHandler(tmp_path / "disk", volatile_dir=tmp_path / "ram")
     with upgraded._connect() as conn:
         assert conn.execute("SELECT name FROM api_tokens").fetchall() == [("ci",)]
         assert conn.execute("SELECT COUNT(*) FROM packets").fetchone()[0] == 0
