@@ -2,6 +2,7 @@ import base64
 import json
 import logging
 import math
+import os
 import secrets
 import sqlite3
 import threading
@@ -250,6 +251,19 @@ LBT_EGRESS_DISTRIBUTION_QUERY = """
 """
 
 ROUTE_NAMES = {0: "Transport Flood", 1: "Flood", 2: "Direct", 3: "Transport Direct"}
+
+# Tables that stay in repeater.db (attached as ``durable``). Everything else
+# found in a pre-split repeater.db is volatile.
+DURABLE_TABLES = frozenset(
+    {
+        "api_tokens",
+        "acl_entries",
+        "transport_keys",
+        "companion_contacts",
+        "companion_channels",
+        "companion_prefs",
+    }
+)
 
 
 def decode_tx_radio_ids(value) -> Optional[list]:
@@ -723,8 +737,75 @@ class SQLiteHandler:
         # executor and one for the event-loop / HTTP threads), eliminating
         # repeated setup overhead while maintaining correct isolation.
         self._local = threading.local()
+        self._import_legacy_volatile_tables()
         self._init_database()
         self._run_migrations()
+
+    def _import_legacy_volatile_tables(self) -> None:
+        """Carry the history of a pre-split ``repeater.db`` over to ``repeater-volatile.db``.
+
+        Runs only when the volatile file sits next to ``repeater.db`` (no separate
+        ``volatile_dir``) and does not exist yet, i.e. on the first start after an
+        upgrade. With a ``volatile_dir`` on tmpfs the file is absent at every boot, and
+        copying stale rows from the SD card each time would defeat the purpose, so
+        nothing is imported there. The old tables stay in ``repeater.db``: removing them
+        is a separate, explicit step. The import is built in a temporary file and
+        renamed, so an interrupted import leaves no half-filled volatile database.
+        """
+        try:
+            same_dir = self.volatile_path.parent.resolve() == self.sqlite_path.parent.resolve()
+        except OSError:
+            return
+        if not same_dir or self.volatile_path.exists() or not self.sqlite_path.exists():
+            return
+        tmp_path = self.volatile_path.with_name(self.volatile_path.name + ".import")
+        try:
+            tmp_path.unlink(missing_ok=True)
+            conn = sqlite3.connect(str(tmp_path))
+            try:
+                conn.execute("ATTACH DATABASE ? AS legacy", (str(self.sqlite_path),))
+                tables = [
+                    (name, sql)
+                    for name, sql in conn.execute(
+                        "SELECT name, sql FROM legacy.sqlite_master WHERE type='table' "
+                        "AND name NOT LIKE 'sqlite_%' AND name != 'migrations'"
+                    ).fetchall()
+                    if name not in DURABLE_TABLES and sql
+                ]
+                if not tables:
+                    tmp_path.unlink(missing_ok=True)
+                    return
+                logger.warning(
+                    f"Starting migration of {len(tables)} volatile tables from legacy "
+                    f"{self.sqlite_path} to {self.volatile_path}"
+                )
+                total_rows = 0
+                for name, sql in tables:
+                    conn.execute(sql)
+                    # name comes from sqlite_master (not user input) and is quoted.
+                    quoted = '"' + name.replace('"', '""') + '"'
+                    sql = f"INSERT INTO main.{quoted} SELECT * FROM legacy.{quoted}"  # nosec B608
+                    copied = conn.execute(sql).rowcount
+                    total_rows += max(copied, 0)
+                names = [name for name, _ in tables]
+                for tbl, sql in conn.execute(
+                    "SELECT tbl_name, sql FROM legacy.sqlite_master WHERE type='index' "
+                    "AND sql IS NOT NULL"
+                ).fetchall():
+                    if tbl in names:
+                        conn.execute(sql)
+                conn.commit()
+            finally:
+                conn.close()
+            os.replace(tmp_path, self.volatile_path)
+            logger.info(
+                f"Migration done: copied {total_rows} rows in {len(tables)} volatile tables "
+                f"from {self.sqlite_path} to {self.volatile_path}; "
+                f"the old tables were left in place"
+            )
+        except Exception as e:
+            logger.warning(f"Could not import legacy history from {self.sqlite_path}: {e}")
+            tmp_path.unlink(missing_ok=True)
 
     def _connect(self) -> sqlite3.Connection:
         """Return a persistent thread-local SQLite connection.
