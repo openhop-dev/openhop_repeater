@@ -2,6 +2,7 @@ import base64
 import json
 import logging
 import math
+import os
 import secrets
 import sqlite3
 import threading
@@ -250,6 +251,19 @@ LBT_EGRESS_DISTRIBUTION_QUERY = """
 """
 
 ROUTE_NAMES = {0: "Transport Flood", 1: "Flood", 2: "Direct", 3: "Transport Direct"}
+
+# Tables that stay in repeater.db (attached as ``durable``). Everything else
+# found in a pre-split repeater.db is volatile.
+DURABLE_TABLES = frozenset(
+    {
+        "api_tokens",
+        "acl_entries",
+        "transport_keys",
+        "companion_contacts",
+        "companion_channels",
+        "companion_prefs",
+    }
+)
 
 
 def decode_tx_radio_ids(value) -> Optional[list]:
@@ -693,9 +707,14 @@ def _packet_stats_by_radio(groups, resolver: RadioResolver) -> Tuple[dict, dict]
 
 
 class SQLiteHandler:
-    def __init__(self, storage_dir: Path):
+    def __init__(self, storage_dir: Path, volatile_dir: Optional[Path] = None):
         self.storage_dir = storage_dir
+        self.storage_dir.mkdir(parents=True, exist_ok=True)
         self.sqlite_path = self.storage_dir / "repeater.db"
+        # volatile_dir lets the volatile database live elsewhere (e.g. tmpfs) than storage_dir.
+        self.volatile_dir = Path(volatile_dir) if volatile_dir else self.storage_dir
+        self.volatile_dir.mkdir(parents=True, exist_ok=True)
+        self.volatile_path = self.volatile_dir / "repeater-volatile.db"
         self._api_token_last_used_updates = {}
         self._api_token_last_used_interval_sec = 300
         self._hot_cache_ttl_sec = 60
@@ -718,8 +737,75 @@ class SQLiteHandler:
         # executor and one for the event-loop / HTTP threads), eliminating
         # repeated setup overhead while maintaining correct isolation.
         self._local = threading.local()
+        self._import_legacy_volatile_tables()
         self._init_database()
         self._run_migrations()
+
+    def _import_legacy_volatile_tables(self) -> None:
+        """Carry the history of a pre-split ``repeater.db`` over to ``repeater-volatile.db``.
+
+        Runs only when the volatile file sits next to ``repeater.db`` (no separate
+        ``volatile_dir``) and does not exist yet, i.e. on the first start after an
+        upgrade. With a ``volatile_dir`` on tmpfs the file is absent at every boot, and
+        copying stale rows from the SD card each time would defeat the purpose, so
+        nothing is imported there. The old tables stay in ``repeater.db``: removing them
+        is a separate, explicit step. The import is built in a temporary file and
+        renamed, so an interrupted import leaves no half-filled volatile database.
+        """
+        try:
+            same_dir = self.volatile_path.parent.resolve() == self.sqlite_path.parent.resolve()
+        except OSError:
+            return
+        if not same_dir or self.volatile_path.exists() or not self.sqlite_path.exists():
+            return
+        tmp_path = self.volatile_path.with_name(self.volatile_path.name + ".import")
+        try:
+            tmp_path.unlink(missing_ok=True)
+            conn = sqlite3.connect(str(tmp_path))
+            try:
+                conn.execute("ATTACH DATABASE ? AS legacy", (str(self.sqlite_path),))
+                tables = [
+                    (name, sql)
+                    for name, sql in conn.execute(
+                        "SELECT name, sql FROM legacy.sqlite_master WHERE type='table' "
+                        "AND name NOT LIKE 'sqlite_%' AND name != 'migrations'"
+                    ).fetchall()
+                    if name not in DURABLE_TABLES and sql
+                ]
+                if not tables:
+                    tmp_path.unlink(missing_ok=True)
+                    return
+                logger.warning(
+                    f"Starting migration of {len(tables)} volatile tables from legacy "
+                    f"{self.sqlite_path} to {self.volatile_path}"
+                )
+                total_rows = 0
+                for name, sql in tables:
+                    conn.execute(sql)
+                    # name comes from sqlite_master (not user input) and is quoted.
+                    quoted = '"' + name.replace('"', '""') + '"'
+                    sql = f"INSERT INTO main.{quoted} SELECT * FROM legacy.{quoted}"  # nosec B608
+                    copied = conn.execute(sql).rowcount
+                    total_rows += max(copied, 0)
+                names = [name for name, _ in tables]
+                for tbl, sql in conn.execute(
+                    "SELECT tbl_name, sql FROM legacy.sqlite_master WHERE type='index' "
+                    "AND sql IS NOT NULL"
+                ).fetchall():
+                    if tbl in names:
+                        conn.execute(sql)
+                conn.commit()
+            finally:
+                conn.close()
+            os.replace(tmp_path, self.volatile_path)
+            logger.info(
+                f"Migration done: copied {total_rows} rows in {len(tables)} volatile tables "
+                f"from {self.sqlite_path} to {self.volatile_path}; "
+                f"the old tables were left in place"
+            )
+        except Exception as e:
+            logger.warning(f"Could not import legacy history from {self.sqlite_path}: {e}")
+            tmp_path.unlink(missing_ok=True)
 
     def _connect(self) -> sqlite3.Connection:
         """Return a persistent thread-local SQLite connection.
@@ -735,11 +821,12 @@ class SQLiteHandler:
           operate concurrently — critical on SD-card storage where a single
           write can take 5–20 ms.
 
-        synchronous=NORMAL:
-          Default FULL flushes WAL frames to disk after every transaction.
-          NORMAL flushes only at WAL checkpoints — safe (no data loss on power
-          failure beyond the current transaction) and significantly faster on
-          SD cards, which have slow fsync.
+        synchronous (per database):
+          ``main`` (volatile) uses NORMAL: WAL frames are flushed only at
+          checkpoints, significantly faster on SD cards, and losing the last
+          transactions is harmless for statistics.  ``durable`` uses FULL so
+          that tokens, ACL and transport keys are flushed at every commit;
+          those writes are rare, so the fsync cost is negligible.
 
         busy_timeout=5000:
           Under concurrent access SQLite would immediately raise
@@ -749,9 +836,20 @@ class SQLiteHandler:
         """
         conn = getattr(self._local, "conn", None)
         if conn is None:
-            conn = sqlite3.connect(str(self.sqlite_path))
-            conn.execute("PRAGMA journal_mode=WAL")
-            conn.execute("PRAGMA synchronous=NORMAL")
+            # Two databases on one connection. ``main`` is repeater-volatile.db
+            # (packets, stats; may live on tmpfs and start empty at every boot);
+            # ``durable`` is repeater.db (tokens, ACL, transport keys, companion
+            # contacts/channels/prefs; stays on disk). Unqualified table names
+            # resolve in ``main`` first, then ``durable``, so queries are
+            # unchanged; only the DDL of durable tables names its schema.
+            conn = sqlite3.connect(str(self.volatile_path))
+            conn.execute("ATTACH DATABASE ? AS durable", (str(self.sqlite_path),))
+            conn.execute("PRAGMA main.journal_mode=WAL")
+            conn.execute("PRAGMA durable.journal_mode=WAL")
+            # NORMAL for volatile data (fast, losing the tail is harmless); FULL for
+            # durable data so tokens, ACL and transport keys survive a power loss.
+            conn.execute("PRAGMA main.synchronous=NORMAL")
+            conn.execute("PRAGMA durable.synchronous=FULL")
             conn.execute("PRAGMA busy_timeout=5000")
             self._local.conn = conn
         return conn
@@ -1017,7 +1115,7 @@ class SQLiteHandler:
 
                 conn.execute(
                     """
-                    CREATE TABLE IF NOT EXISTS transport_keys (
+                    CREATE TABLE IF NOT EXISTS durable.transport_keys (
                         id INTEGER PRIMARY KEY AUTOINCREMENT,
                         name TEXT NOT NULL UNIQUE,
                         flood_policy TEXT NOT NULL CHECK (flood_policy IN ('allow', 'deny')),
@@ -1033,7 +1131,7 @@ class SQLiteHandler:
 
                 conn.execute(
                     """
-                    CREATE TABLE IF NOT EXISTS api_tokens (
+                    CREATE TABLE IF NOT EXISTS durable.api_tokens (
                         id INTEGER PRIMARY KEY AUTOINCREMENT,
                         name TEXT NOT NULL,
                         token_hash TEXT NOT NULL UNIQUE,
@@ -1084,10 +1182,12 @@ class SQLiteHandler:
                     "timestamp, radio_id, success, lbt_attempts, lbt_channel_busy)"
                 )
                 conn.execute(
-                    "CREATE INDEX IF NOT EXISTS idx_transport_keys_name ON transport_keys(name)"
+                    "CREATE INDEX IF NOT EXISTS durable.idx_transport_keys_name "
+                    "ON transport_keys(name)"
                 )
                 conn.execute(
-                    "CREATE INDEX IF NOT EXISTS idx_transport_keys_parent ON transport_keys(parent_id)"
+                    "CREATE INDEX IF NOT EXISTS durable.idx_transport_keys_parent "
+                    "ON transport_keys(parent_id)"
                 )
 
                 # Room server tables
@@ -1149,7 +1249,7 @@ class SQLiteHandler:
                 # firmware keeps it in RAM only, we keep it for the web UI.
                 conn.execute(
                     """
-                    CREATE TABLE IF NOT EXISTS acl_entries (
+                    CREATE TABLE IF NOT EXISTS durable.acl_entries (
                         identity_pubkey TEXT NOT NULL,
                         identity_label TEXT NOT NULL,
                         client_pubkey TEXT NOT NULL,
@@ -1161,18 +1261,22 @@ class SQLiteHandler:
                 """
                 )
                 conn.execute(
-                    "CREATE INDEX IF NOT EXISTS idx_acl_entries_label ON acl_entries(identity_label)"
+                    "CREATE INDEX IF NOT EXISTS durable.idx_acl_entries_label "
+                    "ON acl_entries(identity_label)"
                 )
                 # Added to a table created before last_login, here rather than
                 # in the migrations: the ACL load reads it, and a failed
                 # earlier migration must not stop stored admins logging in.
-                columns = [c[1] for c in conn.execute("PRAGMA table_info(acl_entries)")]
+                columns = [c[1] for c in conn.execute("PRAGMA durable.table_info(acl_entries)")]
                 if "last_login" not in columns:
-                    conn.execute("ALTER TABLE acl_entries ADD COLUMN last_login REAL")
+                    conn.execute("ALTER TABLE durable.acl_entries ADD COLUMN last_login REAL")
                     logger.info("Added last_login column to acl_entries table")
 
                 conn.commit()
-                logger.info(f"SQLite database initialized: {self.sqlite_path}")
+                logger.info(
+                    f"SQLite databases initialized: durable={self.sqlite_path} "
+                    f"volatile={self.volatile_path}"
+                )
 
         except Exception as e:
             logger.error(f"Failed to initialize SQLite: {e}")
@@ -1262,13 +1366,14 @@ class SQLiteHandler:
                 if not existing:
                     # Check if api_tokens table already exists
                     cursor = conn.execute(
-                        "SELECT name FROM sqlite_master WHERE type='table' AND name='api_tokens'"
+                        "SELECT name FROM durable.sqlite_master "
+                        "WHERE type='table' AND name='api_tokens'"
                     )
 
                     if not cursor.fetchone():
                         conn.execute(
                             """
-                            CREATE TABLE api_tokens (
+                            CREATE TABLE durable.api_tokens (
                                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                                 name TEXT NOT NULL,
                                 token_hash TEXT NOT NULL UNIQUE,
@@ -1294,13 +1399,17 @@ class SQLiteHandler:
                 ).fetchone()
 
                 if not existing:
+                    # companion_contacts and companion_channels are durable;
+                    # companion_messages (the delivery queue) is volatile and is
+                    # recreated below on every boot.
                     cursor = conn.execute(
-                        "SELECT name FROM sqlite_master WHERE type='table' AND name='companion_contacts'"
+                        "SELECT name FROM durable.sqlite_master "
+                        "WHERE type='table' AND name='companion_contacts'"
                     )
                     if not cursor.fetchone():
                         conn.execute(
                             """
-                            CREATE TABLE companion_contacts (
+                            CREATE TABLE durable.companion_contacts (
                                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                                 companion_hash TEXT NOT NULL,
                                 pubkey BLOB NOT NULL,
@@ -1321,7 +1430,7 @@ class SQLiteHandler:
                         )
                         conn.execute(
                             """
-                            CREATE TABLE companion_channels (
+                            CREATE TABLE durable.companion_channels (
                                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                                 companion_hash TEXT NOT NULL,
                                 channel_idx INTEGER NOT NULL,
@@ -1332,45 +1441,49 @@ class SQLiteHandler:
                         """
                         )
                         conn.execute(
-                            """
-                            CREATE TABLE companion_messages (
-                                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                                companion_hash TEXT NOT NULL,
-                                sender_key BLOB NOT NULL,
-                                txt_type INTEGER NOT NULL DEFAULT 0,
-                                timestamp INTEGER NOT NULL DEFAULT 0,
-                                text TEXT NOT NULL,
-                                is_channel INTEGER NOT NULL DEFAULT 0,
-                                channel_idx INTEGER NOT NULL DEFAULT 0,
-                                path_len INTEGER NOT NULL DEFAULT 0,
-                                sender_prefix TEXT NOT NULL DEFAULT '',
-                                snr REAL,
-                                rssi INTEGER,
-                                channel_data_type INTEGER,
-                                channel_data_payload BLOB,
-                                packet_hash TEXT,
-                                created_at REAL NOT NULL
-                            )
+                            "CREATE INDEX IF NOT EXISTS durable.idx_companion_contacts_hash "
+                            "ON companion_contacts(companion_hash)"
+                        )
+                        conn.execute(
+                            "CREATE INDEX IF NOT EXISTS durable.idx_companion_contacts_pubkey "
+                            "ON companion_contacts(companion_hash, pubkey)"
+                        )
+                        conn.execute(
+                            "CREATE INDEX IF NOT EXISTS durable.idx_companion_channels_hash "
+                            "ON companion_channels(companion_hash)"
+                        )
+                        logger.info("Created companion_contacts, companion_channels tables")
+
+                    conn.execute(
                         """
+                        CREATE TABLE IF NOT EXISTS companion_messages (
+                            id INTEGER PRIMARY KEY AUTOINCREMENT,
+                            companion_hash TEXT NOT NULL,
+                            sender_key BLOB NOT NULL,
+                            txt_type INTEGER NOT NULL DEFAULT 0,
+                            timestamp INTEGER NOT NULL DEFAULT 0,
+                            text TEXT NOT NULL,
+                            is_channel INTEGER NOT NULL DEFAULT 0,
+                            channel_idx INTEGER NOT NULL DEFAULT 0,
+                            path_len INTEGER NOT NULL DEFAULT 0,
+                            sender_prefix TEXT NOT NULL DEFAULT '',
+                            snr REAL,
+                            rssi INTEGER,
+                            channel_data_type INTEGER,
+                            channel_data_payload BLOB,
+                            packet_hash TEXT,
+                            created_at REAL NOT NULL
                         )
-                        conn.execute(
-                            "CREATE INDEX IF NOT EXISTS idx_companion_contacts_hash ON companion_contacts(companion_hash)"
-                        )
-                        conn.execute(
-                            "CREATE INDEX IF NOT EXISTS idx_companion_contacts_pubkey ON companion_contacts(companion_hash, pubkey)"
-                        )
-                        conn.execute(
-                            "CREATE INDEX IF NOT EXISTS idx_companion_channels_hash ON companion_channels(companion_hash)"
-                        )
-                        conn.execute(
-                            "CREATE INDEX IF NOT EXISTS idx_companion_messages_hash ON companion_messages(companion_hash)"
-                        )
-                        conn.execute(
-                            "CREATE INDEX IF NOT EXISTS idx_companion_messages_hash_packet ON companion_messages(companion_hash, packet_hash)"
-                        )
-                        logger.info(
-                            "Created companion_contacts, companion_channels, companion_messages tables"
-                        )
+                    """
+                    )
+                    conn.execute(
+                        "CREATE INDEX IF NOT EXISTS idx_companion_messages_hash "
+                        "ON companion_messages(companion_hash)"
+                    )
+                    conn.execute(
+                        "CREATE INDEX IF NOT EXISTS idx_companion_messages_hash_packet "
+                        "ON companion_messages(companion_hash, packet_hash)"
+                    )
 
                     conn.execute(
                         "INSERT INTO migrations (migration_name, applied_at) VALUES (?, ?)",
@@ -1388,9 +1501,9 @@ class SQLiteHandler:
 
                 if not existing:
                     # Replace the non-unique index with a UNIQUE one
-                    conn.execute("DROP INDEX IF EXISTS idx_companion_contacts_pubkey")
+                    conn.execute("DROP INDEX IF EXISTS durable.idx_companion_contacts_pubkey")
                     conn.execute(
-                        "CREATE UNIQUE INDEX IF NOT EXISTS idx_companion_contacts_hash_pubkey "
+                        "CREATE UNIQUE INDEX IF NOT EXISTS durable.idx_companion_contacts_hash_pubkey "
                         "ON companion_contacts (companion_hash, pubkey)"
                     )
                     conn.execute(
@@ -1408,11 +1521,11 @@ class SQLiteHandler:
 
                 if not existing:
                     conn.execute(
-                        "UPDATE companion_contacts SET companion_hash = '0x' || companion_hash "
+                        "UPDATE durable.companion_contacts SET companion_hash = '0x' || companion_hash "
                         "WHERE companion_hash NOT LIKE '0x%'"
                     )
                     conn.execute(
-                        "UPDATE companion_channels SET companion_hash = '0x' || companion_hash "
+                        "UPDATE durable.companion_channels SET companion_hash = '0x' || companion_hash "
                         "WHERE companion_hash NOT LIKE '0x%'"
                     )
                     conn.execute(
@@ -1434,12 +1547,13 @@ class SQLiteHandler:
 
                 if not existing:
                     cursor = conn.execute(
-                        "SELECT name FROM sqlite_master WHERE type='table' AND name='companion_prefs'"
+                        "SELECT name FROM durable.sqlite_master "
+                        "WHERE type='table' AND name='companion_prefs'"
                     )
                     if not cursor.fetchone():
                         conn.execute(
                             """
-                            CREATE TABLE companion_prefs (
+                            CREATE TABLE durable.companion_prefs (
                                 companion_hash TEXT PRIMARY KEY,
                                 prefs_json TEXT NOT NULL
                             )
@@ -1535,11 +1649,11 @@ class SQLiteHandler:
                     (migration_name,),
                 ).fetchone()
                 if not existing:
-                    cursor = conn.execute("PRAGMA table_info(companion_contacts)")
+                    cursor = conn.execute("PRAGMA durable.table_info(companion_contacts)")
                     columns = [column[1] for column in cursor.fetchall()]
                     if "last_advert_packet" not in columns:
                         conn.execute(
-                            "ALTER TABLE companion_contacts ADD COLUMN last_advert_packet BLOB"
+                            "ALTER TABLE durable.companion_contacts ADD COLUMN last_advert_packet BLOB"
                         )
                         logger.info("Added last_advert_packet column to companion_contacts")
                     conn.execute(
@@ -2004,7 +2118,7 @@ class SQLiteHandler:
         try:
             with self._connect() as conn:
                 cursor = conn.execute(
-                    "INSERT INTO api_tokens (name, token_hash, created_at) VALUES (?, ?, ?)",
+                    "INSERT INTO durable.api_tokens (name, token_hash, created_at) VALUES (?, ?, ?)",
                     (name, token_hash, time.time()),
                 )
                 return cursor.lastrowid
@@ -2017,7 +2131,7 @@ class SQLiteHandler:
         try:
             with self._connect() as conn:
                 cursor = conn.execute(
-                    "SELECT id, name, created_at, last_used FROM api_tokens WHERE token_hash = ?",
+                    "SELECT id, name, created_at, last_used FROM durable.api_tokens WHERE token_hash = ?",
                     (token_hash,),
                 )
                 row = cursor.fetchone()
@@ -2030,7 +2144,8 @@ class SQLiteHandler:
                     last_update = self._api_token_last_used_updates.get(token_id, 0.0)
                     if now - last_update >= self._api_token_last_used_interval_sec:
                         conn.execute(
-                            "UPDATE api_tokens SET last_used = ? WHERE id = ?", (now, token_id)
+                            "UPDATE durable.api_tokens SET last_used = ? WHERE id = ?",
+                            (now, token_id),
                         )
                         conn.commit()
                         self._api_token_last_used_updates[token_id] = now
@@ -2045,7 +2160,7 @@ class SQLiteHandler:
         """Revoke (delete) an API token"""
         try:
             with self._connect() as conn:
-                cursor = conn.execute("DELETE FROM api_tokens WHERE id = ?", (token_id,))
+                cursor = conn.execute("DELETE FROM durable.api_tokens WHERE id = ?", (token_id,))
                 return cursor.rowcount > 0
         except Exception as e:
             logger.error(f"Failed to revoke API token: {e}")
@@ -2056,7 +2171,7 @@ class SQLiteHandler:
         try:
             with self._connect() as conn:
                 cursor = conn.execute(
-                    "SELECT id, name, created_at, last_used FROM api_tokens ORDER BY created_at DESC"
+                    "SELECT id, name, created_at, last_used FROM durable.api_tokens ORDER BY created_at DESC"
                 )
 
                 tokens = []
@@ -3961,7 +4076,7 @@ class SQLiteHandler:
     def get_table_stats(self) -> dict:
         """Get row counts, date ranges, and storage info for all tables."""
         try:
-            db_size = self.sqlite_path.stat().st_size if self.sqlite_path.exists() else 0
+            db_size = self.database_size_bytes()
 
             tables_with_timestamp = [
                 "packets",
@@ -3993,22 +4108,24 @@ class SQLiteHandler:
                 "migrations",
             ]
             count_queries = {
-                "transport_keys": "SELECT COUNT(*) FROM transport_keys",
-                "api_tokens": "SELECT COUNT(*) FROM api_tokens",
+                "transport_keys": "SELECT COUNT(*) FROM durable.transport_keys",
+                "api_tokens": "SELECT COUNT(*) FROM durable.api_tokens",
                 "room_client_sync": "SELECT COUNT(*) FROM room_client_sync",
-                "companion_contacts": "SELECT COUNT(*) FROM companion_contacts",
-                "companion_channels": "SELECT COUNT(*) FROM companion_channels",
-                "companion_prefs": "SELECT COUNT(*) FROM companion_prefs",
+                "companion_contacts": "SELECT COUNT(*) FROM durable.companion_contacts",
+                "companion_channels": "SELECT COUNT(*) FROM durable.companion_channels",
+                "companion_prefs": "SELECT COUNT(*) FROM durable.companion_prefs",
                 "migrations": "SELECT COUNT(*) FROM migrations",
             }
 
             table_info = []
             with self._connect() as conn:
                 # Get actual tables present in the database
+                # Unqualified sqlite_master only lists ``main``: read both schemas.
                 existing = {
                     row[0]
                     for row in conn.execute(
-                        "SELECT name FROM sqlite_master WHERE type='table'"
+                        "SELECT name FROM main.sqlite_master WHERE type='table' "
+                        "UNION SELECT name FROM durable.sqlite_master WHERE type='table'"
                     ).fetchall()
                 }
 
@@ -4082,10 +4199,10 @@ class SQLiteHandler:
             "crc_errors": "DELETE FROM crc_errors",
             "room_messages": "DELETE FROM room_messages",
             "room_client_sync": "DELETE FROM room_client_sync",
-            "companion_contacts": "DELETE FROM companion_contacts",
-            "companion_channels": "DELETE FROM companion_channels",
+            "companion_contacts": "DELETE FROM durable.companion_contacts",
+            "companion_channels": "DELETE FROM durable.companion_channels",
             "companion_messages": "DELETE FROM companion_messages",
-            "companion_prefs": "DELETE FROM companion_prefs",
+            "companion_prefs": "DELETE FROM durable.companion_prefs",
         }
 
         try:
@@ -4120,11 +4237,47 @@ class SQLiteHandler:
             logger.error(f"Failed to purge table {table_name}: {e}")
             raise
 
-    def vacuum(self):
-        """Reclaim disk space after purging tables."""
+    def database_size_bytes(self) -> int:
+        """Combined size of the durable and volatile database files."""
+        return sum(
+            path.stat().st_size for path in (self.sqlite_path, self.volatile_path) if path.exists()
+        )
+
+    def volatile_storage_info(self) -> dict:
+        """Describe where the volatile metrics live, for ``/api/stats``.
+
+        ``volatile`` is True when ``volatile_dir`` is on a RAM-backed filesystem, so
+        packets and statistics are lost at restart. ``since`` is the Unix timestamp of
+        the oldest data available (oldest packet, else creation time of the database
+        file), or None when unknown.
+        """
+        from repeater.utils.fs import is_volatile_fs
+
+        since = None
         try:
             with self._connect() as conn:
-                conn.execute("VACUUM")
+                row = conn.execute("SELECT MIN(timestamp) FROM packets").fetchone()
+            if row and row[0] is not None:
+                since = float(row[0])
+        except Exception as e:
+            logger.debug(f"Could not read oldest packet timestamp: {e}")
+        if since is None:
+            try:
+                info = self.volatile_path.stat()
+                since = float(getattr(info, "st_birthtime", None) or info.st_mtime)
+            except OSError:
+                since = None
+        return {
+            "volatile": is_volatile_fs(self.volatile_dir),
+            "since": since,
+        }
+
+    def vacuum(self):
+        """Reclaim disk space after purging tables (both databases)."""
+        try:
+            with self._connect() as conn:
+                conn.execute("VACUUM main")
+                conn.execute("VACUUM durable")
             logger.info("Database vacuumed successfully")
         except Exception as e:
             logger.error(f"Failed to vacuum database: {e}")
@@ -4334,7 +4487,7 @@ class SQLiteHandler:
             with self._connect() as conn:
                 cursor = conn.execute(
                     """
-                    INSERT INTO transport_keys (name, flood_policy, transport_key, parent_id, last_used, created_at, updated_at)
+                    INSERT INTO durable.transport_keys (name, flood_policy, transport_key, parent_id, last_used, created_at, updated_at)
                     VALUES (?, ?, ?, ?, ?, ?, ?)
                 """,
                     (
@@ -4361,7 +4514,7 @@ class SQLiteHandler:
                 rows = conn.execute(
                     """
                     SELECT id, name, flood_policy, transport_key, parent_id, last_used, created_at, updated_at
-                    FROM transport_keys
+                    FROM durable.transport_keys
                     ORDER BY created_at ASC
                 """
                 ).fetchall()
@@ -4390,7 +4543,7 @@ class SQLiteHandler:
                 row = conn.execute(
                     """
                     SELECT id, name, flood_policy, transport_key, parent_id, last_used, created_at, updated_at
-                    FROM transport_keys WHERE id = ?
+                    FROM durable.transport_keys WHERE id = ?
                 """,
                     (key_id,),
                 ).fetchone()
@@ -4456,7 +4609,7 @@ class SQLiteHandler:
             with self._connect() as conn:
                 cursor = conn.execute(
                     """
-                    UPDATE transport_keys
+                    UPDATE durable.transport_keys
                     SET
                         name = CASE WHEN ? THEN ? ELSE name END,
                         flood_policy = CASE WHEN ? THEN ? ELSE flood_policy END,
@@ -4479,7 +4632,7 @@ class SQLiteHandler:
     def delete_transport_key(self, key_id: int) -> bool:
         try:
             with self._connect() as conn:
-                cursor = conn.execute("DELETE FROM transport_keys WHERE id = ?", (key_id,))
+                cursor = conn.execute("DELETE FROM durable.transport_keys WHERE id = ?", (key_id,))
                 changed = cursor.rowcount > 0
             if changed:
                 self._notify_transport_keys_changed()
@@ -4564,7 +4717,7 @@ class SQLiteHandler:
         now = time.time()
         with self._connect() as conn:
             conn.execute("PRAGMA foreign_keys = ON")
-            conn.execute("DELETE FROM transport_keys")
+            conn.execute("DELETE FROM durable.transport_keys")
             db_ids: Dict[str, int] = {}
             for node in ordered:
                 transport_key = node.get("transport_key")
@@ -4576,7 +4729,7 @@ class SQLiteHandler:
                 )
                 cursor = conn.execute(
                     """
-                    INSERT INTO transport_keys (
+                    INSERT INTO durable.transport_keys (
                         name,
                         flood_policy,
                         transport_key,
@@ -5037,9 +5190,7 @@ class SQLiteHandler:
                     found[pubkey.lower()] = {"name": name, "contact_type": contact_type}
                 missing = [k for k in keys if k not in found]
                 if missing:
-                    query = (
-                        "SELECT lower(hex(pubkey)), name FROM companion_contacts WHERE name != ''"
-                    )
+                    query = "SELECT lower(hex(pubkey)), name FROM durable.companion_contacts WHERE name != ''"
                     query += f" AND lower(hex(pubkey)) IN ({','.join('?' * len(missing))})"
                     query += " ORDER BY lastmod DESC"
                     for pubkey, name in conn.execute(query, missing):
@@ -5078,7 +5229,7 @@ class SQLiteHandler:
 
         def select(conn):
             query = (
-                "SELECT client_pubkey, permissions, last_login FROM acl_entries "
+                "SELECT client_pubkey, permissions, last_login FROM durable.acl_entries "
                 "WHERE identity_pubkey = ?"
             )
             args = [identity_pubkey]
@@ -5091,7 +5242,7 @@ class SQLiteHandler:
             conn.row_factory = sqlite3.Row
             if label:
                 foreign = conn.execute(
-                    "SELECT identity_label, COUNT(*) AS n FROM acl_entries "
+                    "SELECT identity_label, COUNT(*) AS n FROM durable.acl_entries "
                     "WHERE identity_pubkey = ? AND identity_label != ? GROUP BY identity_label",
                     (identity_pubkey, label),
                 ).fetchall()
@@ -5108,8 +5259,8 @@ class SQLiteHandler:
             # This key owns no rows under this label, so moving the label's
             # rows onto it cannot hit the primary key.
             moved = conn.execute(
-                "UPDATE acl_entries SET identity_pubkey = ? WHERE identity_label = ? "
-                "AND client_pubkey NOT IN (SELECT client_pubkey FROM acl_entries "
+                "UPDATE durable.acl_entries SET identity_pubkey = ? WHERE identity_label = ? "
+                "AND client_pubkey NOT IN (SELECT client_pubkey FROM durable.acl_entries "
                 "WHERE identity_pubkey = ?)",
                 (identity_pubkey, adopt_label, identity_pubkey),
             ).rowcount
@@ -5136,7 +5287,7 @@ class SQLiteHandler:
         with self._connect() as conn:
             conn.execute(
                 """
-                INSERT INTO acl_entries (identity_pubkey, identity_label, client_pubkey,
+                INSERT INTO durable.acl_entries (identity_pubkey, identity_label, client_pubkey,
                                          permissions, updated_at, last_login)
                 VALUES (?, ?, ?, ?, ?, ?)
                 ON CONFLICT(identity_pubkey, client_pubkey) DO UPDATE SET
@@ -5163,14 +5314,14 @@ class SQLiteHandler:
         """Record a stored entry's last successful login. A missing entry is left missing."""
         with self._connect() as conn:
             conn.execute(
-                "UPDATE acl_entries SET last_login = ? WHERE identity_pubkey = ? AND client_pubkey = ?",
+                "UPDATE durable.acl_entries SET last_login = ? WHERE identity_pubkey = ? AND client_pubkey = ?",
                 (float(last_login), identity_pubkey.lower(), client_pubkey.lower()),
             )
 
     def delete_acl_entry(self, identity_pubkey: str, client_pubkey: str) -> None:
         with self._connect() as conn:
             conn.execute(
-                "DELETE FROM acl_entries WHERE identity_pubkey = ? AND client_pubkey = ?",
+                "DELETE FROM durable.acl_entries WHERE identity_pubkey = ? AND client_pubkey = ?",
                 (identity_pubkey.lower(), client_pubkey.lower()),
             )
 
@@ -5196,19 +5347,19 @@ class SQLiteHandler:
         new_key = new_identity_pubkey.lower()
         with self._connect() as conn:
             foreign = conn.execute(
-                "SELECT 1 FROM acl_entries WHERE identity_pubkey = ? AND identity_label != ? "
+                "SELECT 1 FROM durable.acl_entries WHERE identity_pubkey = ? AND identity_label != ? "
                 "LIMIT 1",
                 (new_key, new_label),
             ).fetchone()
             if foreign:
                 raise ValueError(f"key {new_key[:8]}... already has another identity's ACL entries")
-            conn.execute("DELETE FROM acl_entries WHERE identity_pubkey = ?", (new_key,))
+            conn.execute("DELETE FROM durable.acl_entries WHERE identity_pubkey = ?", (new_key,))
             return conn.execute(
                 """
-                INSERT INTO acl_entries (identity_pubkey, identity_label, client_pubkey,
+                INSERT INTO durable.acl_entries (identity_pubkey, identity_label, client_pubkey,
                                          permissions, updated_at, last_login)
                 SELECT ?, ?, client_pubkey, permissions, ?, last_login
-                FROM acl_entries WHERE identity_pubkey = ? AND identity_label = ?
+                FROM durable.acl_entries WHERE identity_pubkey = ? AND identity_label = ?
                 """,
                 (new_key, new_label, time.time(), old_key, old_label),
             ).rowcount
@@ -5217,7 +5368,7 @@ class SQLiteHandler:
         """Record a renamed identity's new label on its own entries."""
         with self._connect() as conn:
             conn.execute(
-                "UPDATE acl_entries SET identity_label = ? "
+                "UPDATE durable.acl_entries SET identity_label = ? "
                 "WHERE identity_pubkey = ? AND identity_label = ?",
                 (new_label, identity_pubkey.lower(), old_label),
             )
@@ -5233,11 +5384,11 @@ class SQLiteHandler:
         with self._connect() as conn:
             if except_key:
                 return conn.execute(
-                    "DELETE FROM acl_entries WHERE identity_label = ? AND identity_pubkey != ?",
+                    "DELETE FROM durable.acl_entries WHERE identity_label = ? AND identity_pubkey != ?",
                     (identity_label, except_key.lower()),
                 ).rowcount
             return conn.execute(
-                "DELETE FROM acl_entries WHERE identity_label = ?", (identity_label,)
+                "DELETE FROM durable.acl_entries WHERE identity_label = ?", (identity_label,)
             ).rowcount
 
     def delete_acl_identity(
@@ -5247,11 +5398,11 @@ class SQLiteHandler:
         with self._connect() as conn:
             if identity_label:
                 return conn.execute(
-                    "DELETE FROM acl_entries WHERE identity_pubkey = ? AND identity_label = ?",
+                    "DELETE FROM durable.acl_entries WHERE identity_pubkey = ? AND identity_label = ?",
                     (identity_pubkey.lower(), identity_label),
                 ).rowcount
             return conn.execute(
-                "DELETE FROM acl_entries WHERE identity_pubkey = ?",
+                "DELETE FROM durable.acl_entries WHERE identity_pubkey = ?",
                 (identity_pubkey.lower(),),
             ).rowcount
 
@@ -5261,7 +5412,7 @@ class SQLiteHandler:
         try:
             with self._connect() as conn:
                 cursor = conn.execute(
-                    "SELECT COUNT(*) FROM companion_contacts WHERE companion_hash = ?",
+                    "SELECT COUNT(*) FROM durable.companion_contacts WHERE companion_hash = ?",
                     (companion_hash,),
                 )
                 row = cursor.fetchone()
@@ -5284,7 +5435,7 @@ class SQLiteHandler:
                     SELECT pubkey, name, adv_type, flags, out_path_len, out_path,
                            last_advert_timestamp, last_advert_packet,
                            lastmod, gps_lat, gps_lon, sync_since
-                    FROM companion_contacts WHERE companion_hash = ?
+                    FROM durable.companion_contacts WHERE companion_hash = ?
                 """,
                     (companion_hash,),
                 )
@@ -5298,7 +5449,8 @@ class SQLiteHandler:
         try:
             with self._connect() as conn:
                 conn.execute(
-                    "DELETE FROM companion_contacts WHERE companion_hash = ?", (companion_hash,)
+                    "DELETE FROM durable.companion_contacts WHERE companion_hash = ?",
+                    (companion_hash,),
                 )
                 now = time.time()
                 # Batch insert all contacts at once instead of loop-based inserts
@@ -5324,7 +5476,7 @@ class SQLiteHandler:
                 if rows:
                     conn.executemany(
                         """
-                        INSERT INTO companion_contacts
+                        INSERT INTO durable.companion_contacts
                         (companion_hash, pubkey, name, adv_type, flags, out_path_len, out_path,
                          last_advert_timestamp, last_advert_packet,
                          lastmod, gps_lat, gps_lon, sync_since, updated_at)
@@ -5345,7 +5497,7 @@ class SQLiteHandler:
                 now = time.time()
                 conn.execute(
                     """
-                    INSERT INTO companion_contacts
+                    INSERT INTO durable.companion_contacts
                     (companion_hash, pubkey, name, adv_type, flags, out_path_len, out_path,
                      last_advert_timestamp, last_advert_packet,
                      lastmod, gps_lat, gps_lon, sync_since, updated_at)
@@ -5389,7 +5541,7 @@ class SQLiteHandler:
         try:
             with self._connect() as conn:
                 conn.execute(
-                    "DELETE FROM companion_contacts WHERE companion_hash = ? AND pubkey = ?",
+                    "DELETE FROM durable.companion_contacts WHERE companion_hash = ? AND pubkey = ?",
                     (companion_hash, pubkey),
                 )
                 conn.commit()
@@ -5498,7 +5650,7 @@ class SQLiteHandler:
                 with self._connect() as conn:
                     conn.executemany(
                         """
-                        INSERT INTO companion_contacts
+                        INSERT INTO durable.companion_contacts
                         (companion_hash, pubkey, name, adv_type, flags, out_path_len, out_path,
                          last_advert_timestamp, lastmod, gps_lat, gps_lon, sync_since, updated_at)
                         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -5525,7 +5677,7 @@ class SQLiteHandler:
         try:
             with self._connect() as conn:
                 cursor = conn.execute(
-                    "SELECT prefs_json FROM companion_prefs WHERE companion_hash = ?",
+                    "SELECT prefs_json FROM durable.companion_prefs WHERE companion_hash = ?",
                     (companion_hash,),
                 )
                 row = cursor.fetchone()
@@ -5544,7 +5696,7 @@ class SQLiteHandler:
             with self._connect() as conn:
                 conn.execute(
                     """
-                    INSERT INTO companion_prefs (companion_hash, prefs_json)
+                    INSERT INTO durable.companion_prefs (companion_hash, prefs_json)
                     VALUES (?, ?)
                     ON CONFLICT(companion_hash) DO UPDATE SET prefs_json = excluded.prefs_json
                     """,
@@ -5561,7 +5713,7 @@ class SQLiteHandler:
         try:
             with self._connect() as conn:
                 cursor = conn.execute(
-                    "SELECT COUNT(*) FROM companion_channels WHERE companion_hash = ?",
+                    "SELECT COUNT(*) FROM durable.companion_channels WHERE companion_hash = ?",
                     (companion_hash,),
                 )
                 row = cursor.fetchone()
@@ -5581,7 +5733,7 @@ class SQLiteHandler:
                 conn.row_factory = sqlite3.Row
                 cursor = conn.execute(
                     """
-                    SELECT channel_idx, name, secret FROM companion_channels
+                    SELECT channel_idx, name, secret FROM durable.companion_channels
                     WHERE companion_hash = ? ORDER BY channel_idx
                 """,
                     (companion_hash,),
@@ -5596,7 +5748,8 @@ class SQLiteHandler:
         try:
             with self._connect() as conn:
                 conn.execute(
-                    "DELETE FROM companion_channels WHERE companion_hash = ?", (companion_hash,)
+                    "DELETE FROM durable.companion_channels WHERE companion_hash = ?",
+                    (companion_hash,),
                 )
                 now = time.time()
                 # Batch insert all channels at once instead of loop-based inserts
@@ -5613,7 +5766,7 @@ class SQLiteHandler:
                 if rows:
                     conn.executemany(
                         """
-                        INSERT INTO companion_channels
+                        INSERT INTO durable.companion_channels
                         (companion_hash, channel_idx, name, secret, updated_at)
                         VALUES (?, ?, ?, ?, ?)
                     """,
