@@ -489,6 +489,10 @@ class AuthEndpoints:
                     return json.dumps(
                         {"success": False, "error": "Admin credentials changed. Log in again."}
                     ).encode("utf-8")
+                # Look the section up again under the lock: a CLI password save
+                # since the check above may have replaced it, and copying the
+                # stale dict would write its old guest/ro passwords back.
+                security_config = (self.config.get("repeater") or {}).get("security") or {}
                 if isinstance(self.config_manager, ConfigManager):
                     security = copy.deepcopy(security_config)
                     security["admin_password"] = new_password
