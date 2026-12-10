@@ -51,7 +51,7 @@ from repeater.packet_router import PacketRouter
 from repeater.region_map_builder import build_region_map, resolve_default_scope_key
 from repeater.sensors import SensorManager
 from repeater.sensors.voltage import battery_voltage_mv
-from repeater.utils_packet import create_scoped_advert_packet
+from repeater.utils_packet import advert_feature2, create_scoped_advert_packet
 from repeater.web.http_server import HTTPStatsServer, _log_buffer
 
 logger = logging.getLogger("RepeaterDaemon")
@@ -1724,6 +1724,7 @@ class RepeaterDaemon:
                 default_region=default_region,
                 scope_label="room server advert",
                 route_type=advert_route_type,
+                feature2=advert_feature2(self.config),
             )
 
             injector = getattr(getattr(self, "router", None), "inject_packet", None)
@@ -1916,6 +1917,7 @@ class RepeaterDaemon:
                 default_region=default_region,
                 scope_label="advert",
                 route_type=advert_route_type,
+                feature2=advert_feature2(self.config),
             )
 
             injector = getattr(getattr(self, "router", None), "inject_packet", None)

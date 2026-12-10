@@ -139,6 +139,8 @@ class RoomServer:
                     ADVERT_FLAG_IS_ROOM_SERVER,
                 )
 
+                from repeater.utils_packet import advert_feature2
+
                 # Get room config
                 room_config = config.get("identities", {}).get("room_servers", [])
                 room_settings = {}
@@ -165,7 +167,7 @@ class RoomServer:
                     lat=latitude,
                     lon=longitude,
                     feature1=0,
-                    feature2=0,
+                    feature2=advert_feature2(config),
                     flags=flags,
                     route_type="flood",
                 )

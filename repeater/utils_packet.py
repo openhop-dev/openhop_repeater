@@ -6,6 +6,22 @@ from openhop_core.protocol.constants import ROUTE_TYPE_TRANSPORT_FLOOD
 
 logger = logging.getLogger("RepeaterPacketUtils")
 
+FEATURE2_MAX = 0xFFFF
+
+
+def advert_feature2(config) -> int:
+    """The advert feature 2 value from ``mesh.advert_feature2``, or 0 (none).
+
+    Sent in this node's own adverts (flag 0x40), inside the signed appdata, so
+    a host can mark its nodes. A missing or invalid value sends no feature 2.
+    """
+    mesh = config.get("mesh") if isinstance(config, dict) else None
+    value = mesh.get("advert_feature2", 0) if isinstance(mesh, dict) else 0
+    if isinstance(value, bool) or not isinstance(value, int) or not 0 <= value <= FEATURE2_MAX:
+        logger.warning("Ignoring mesh.advert_feature2=%r: expected 0..%d", value, FEATURE2_MAX)
+        return 0
+    return value
+
 
 def create_scoped_advert_packet(
     *,
@@ -17,6 +33,7 @@ def create_scoped_advert_packet(
     default_region,
     scope_label: str,
     route_type: Literal["flood", "direct"] = "flood",
+    feature2: int = 0,
 ) -> Tuple[object, Optional[str]]:
     """Create an advert packet and apply flood scoping when configured."""
     packet = PacketBuilder.create_advert(
@@ -25,7 +42,7 @@ def create_scoped_advert_packet(
         lat=latitude,
         lon=longitude,
         feature1=0,
-        feature2=0,
+        feature2=feature2,
         flags=flags,
         route_type=route_type,
     )
