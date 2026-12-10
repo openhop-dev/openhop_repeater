@@ -38,7 +38,7 @@ from repeater.modem_config import (
 )
 from repeater.policy_engine import PolicyEngine
 from repeater.service_utils import get_buildroot_image_info
-from repeater.utils_packet import create_scoped_advert_packet
+from repeater.utils_packet import advert_feature2, create_scoped_advert_packet
 
 from .auth.middleware import require_auth
 from .auth_endpoints import AuthAPIEndpoints
@@ -7677,6 +7677,7 @@ class APIEndpoints:
                 flags=flags,
                 default_region=default_region,
                 scope_label="room server advert",
+                feature2=advert_feature2(self.config),
             )
 
             injector = getattr(getattr(self.daemon_instance, "router", None), "inject_packet", None)
