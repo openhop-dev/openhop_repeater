@@ -9,6 +9,7 @@ import cherrypy
 import pytest
 from openhop_core import LocalIdentity
 
+from repeater.authentication import CREDENTIAL_EPOCH_KEY
 from repeater.config_manager import ConfigManager
 from repeater.data_acquisition.gps_service import GPSService
 from repeater.handler_helpers.login import LoginHelper
@@ -628,12 +629,17 @@ async def test_cli_password_changes_apply_to_the_target_login(
             assert "must differ from" in _run(cli, f"{command} {conflict}")
     assert _run(cli, f"{command} new-secret") == reply
     target = room["settings"] if is_room else cfg["repeater"]["security"]
-    assert target == {
+
+    def without_epoch(security):
+        # Every real save stamps the device-local credential rotation epoch.
+        return {k: v for k, v in security.items() if k != CREDENTIAL_EPOCH_KEY}
+
+    assert without_epoch(target) == {
         **(room_security if is_room else repeater_security),
         password_key: "new-secret",
     }
     if is_room:
-        assert cfg["repeater"]["security"] == repeater_security
+        assert without_epoch(cfg["repeater"]["security"]) == repeater_security
         assert _run(cli, "get guest.password") == f"> {target['guest_password']}"
     else:
         assert room["settings"] == room_security

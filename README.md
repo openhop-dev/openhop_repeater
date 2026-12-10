@@ -39,6 +39,10 @@ for a release installation; `dev` contains ongoing development.
 - [Supported hardware](#supported-hardware)
 - [Installation](#installation)
 - [Configuration](#configuration)
+- [Optional LAN MCP access](repeater/mcp/README.md)
+- [MCP agent setup prompt and client configuration](docs/mcp-agent-setup.md)
+- [Native MCP radio management and diagnostics](docs/mcp-radio-management.md)
+- [MCP agent activity history](docs/mcp-activity.md)
 - [Policy engine](#policy-engine)
 - [Upgrading](#upgrading)
 - [Proxmox LXC](#proxmox-lxc-installation)
@@ -189,10 +193,11 @@ Use a virtual environment for source development:
 ```bash
 python3 -m venv .venv
 source .venv/bin/activate
-python -m pip install -e ".[dev]"
+python -m pip install -e ".[dev,mcp]"
 ```
 
 See [Contributing](#contributing) for pre-commit hooks and checks.
+SDK-free development installs may use `.[dev]` and run the dedicated disabled/configuration tests instead of the enabled MCP suite.
 
 ## Configuration
 
@@ -260,6 +265,38 @@ You can also launch the management menu:
 sudo ./manage.sh
 sudo systemctl restart openhop-repeater
 ```
+
+### Optional LAN MCP access
+
+The native MCP code lives in [`repeater/mcp/`](repeater/mcp/README.md), inside
+this Repeater repository. It exposes bounded monitoring/settings reads and explicit
+write-scoped controls through a separate Streamable HTTP listener, **off by default**. There is no separate MCP
+repository or server to install on the agent's machine, and no Core change is
+needed to connect a client.
+
+The normal profile is a direct trusted-LAN HTTP URL with a dedicated MCP token:
+manually set `mcp.enabled: true`, token mode and the advertised LAN URL in
+`config.yaml`, then restart Repeater. Like GPS, the **Configuration → Access →
+MCP** tab is hidden while disabled or absent. After opting in, use that tab to
+create a named token and select **Read-only** (default) or **Read-write** access.
+Read-write permits the explicit settings, radio, duty-cycle, advert and restart
+tools; it is not Web/API or credential administration. The WebUI does not enable
+or disable MCP. Keep the one-time
+token in the agent's credential store or
+`OPENHOP_MCP_TOKEN`, not in the URL, YAML, source or chat. Copy the
+[secret-free agent setup prompt](docs/mcp-agent-setup.md#copyable-agent-setup-prompt)
+and verify an actual `get_repeater_status` call, not just discovery.
+
+HTTP does not encrypt headers or results. Use a trusted LAN only; do not forward
+the port from the WAN. No proxy, TLS certificate, domain, external identity
+provider or SSH tunnel is required for this profile. Optional OAuth retains its
+separate transport requirements; token mode is not OAuth over plaintext HTTP.
+See the [operator guide](docs/mcp.md) and [acceptance record](docs/mcp-client-acceptance.md).
+
+These instructions describe an unreleased feature-branch candidate, not a published
+release. See the acceptance record for snapshot-specific verification. WebUI source
+belongs to the standalone RepeaterUI repository; backend packages still ship
+built UI assets, so a UI-source change alone does not deliver these controls.
 
 ### Optional pyMC_Glass Integration
 
@@ -510,6 +547,11 @@ docker compose up -d
 
 The Docker image includes the default RepeaterUI but no longer downloads or bundles
 openHop Console. Install optional Console functionality through the plugin catalogue.
+
+Compose publishes the WebUI on TCP `8000` and optional native MCP on TCP `8001`.
+MCP remains **off by default**, including its UI tab. For the manual YAML opt-in,
+Docker host LAN Connection URL, and applying the new mapping to an existing
+container, see [MCP Docker setup](docs/mcp.md#docker-compose).
 
 Before upgrading an older image with `/opt/pymc_console/web/html` selected as its
 frontend, switch back to the default RepeaterUI. The old bundled directory is absent

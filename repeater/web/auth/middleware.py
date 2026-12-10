@@ -6,6 +6,24 @@ import cherrypy
 logger = logging.getLogger(__name__)
 
 
+def is_owner_session() -> bool:
+    """True only for a password-derived Web JWT sent in the Authorization header.
+
+    API keys and query-string JWTs authenticate ordinary Web API calls, but never
+    carry owner authority over MCP settings, agent tokens or admin secrets.
+    """
+    request = cherrypy.request
+    user = getattr(request, "user", None)
+    headers = getattr(request, "headers", None) or {}
+    params = getattr(request, "params", None) or {}
+    return (
+        isinstance(user, dict)
+        and user.get("auth_type") == "jwt"
+        and headers.get("Authorization", "").startswith("Bearer ")
+        and "token" not in params
+    )
+
+
 def require_auth(func):
 
     @wraps(func)

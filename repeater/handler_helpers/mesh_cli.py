@@ -1,6 +1,8 @@
 import concurrent.futures
+import copy
 import logging
 import math
+import os
 import re
 import struct
 from pathlib import Path
@@ -10,8 +12,9 @@ import openhop_core
 
 from repeater import __version__ as repeater_version
 from repeater.config import AGC_RESET_INTERVAL_MAX_SEC, agc_reset_interval_error
-from repeater.config_manager import _CONFIG_WRITE_LOCK
+from repeater.config_manager import _CONFIG_WRITE_LOCK, ConfigManager
 from repeater.passwords import password_matches
+from repeater.radio_pending import pending_radio_configuration
 from repeater.utils_packet import resolve_advert_location
 
 # _save_setting: saved, but the live ACL still checks the old password.
@@ -163,6 +166,11 @@ class MeshCLI:
     def _get_room_config(self) -> Optional[Dict[str, Any]]:
         return self.room_config_lookup() if self.room_config_lookup else None
 
+    def _has_pending_radio_configuration(self) -> bool:
+        mgr_path = getattr(self.config_manager, "config_path", None)
+        path = mgr_path if isinstance(mgr_path, (str, os.PathLike)) else self.config_path
+        return bool(path) and pending_radio_configuration(path) is not None
+
     def _save_config_and_apply(self, sections=None) -> bool:
         """Persist the config, then live-apply the changed sections.
 
@@ -172,13 +180,47 @@ class MeshCLI:
         no sections to stage a change: saved to disk, applied on restart
         (radio parameters, matching firmware's reboot-to-apply).
         """
-        result = self.config_manager.save_to_file()
+        if sections and isinstance(self.config_manager, ConfigManager):
+            result = self.config_manager.save_to_file(sections=sections)
+        else:
+            result = self.config_manager.save_to_file()
         saved = result[0] if isinstance(result, tuple) else bool(result)
         if not saved:
             return False
         if sections:
             self.config_manager.live_update_daemon(sections)
         return True
+
+    def _save_radio_fields(self, updates: Dict[str, Any]) -> str:
+        """Persist default radio fields without mutating shared config on conflict or failure."""
+        with _CONFIG_WRITE_LOCK:
+            if self._has_pending_radio_configuration():
+                return "Error: Apply or restore pending radio configuration first"
+            had_radio = "radio" in self.config
+            previous_radio = copy.deepcopy(self.config.get("radio")) if had_radio else None
+            radio_config = self.config.get("radio")
+            if not isinstance(radio_config, dict):
+                radio_config = {}
+                self.config["radio"] = radio_config
+            radio_config.update(updates)
+            saved = False
+            try:
+                saved = self._save_config_and_apply()
+            finally:
+                if not saved:
+                    if had_radio:
+                        if isinstance(previous_radio, dict) and isinstance(
+                            self.config.get("radio"), dict
+                        ):
+                            self.config["radio"].clear()
+                            self.config["radio"].update(previous_radio)
+                        else:
+                            self.config["radio"] = previous_radio
+                    else:
+                        self.config.pop("radio", None)
+            if not saved:
+                return "Error: Failed to save config"
+            return "OK - restart repeater to apply"
 
     # CLI key -> (get_fem_state key, KissModemWrapper capability check)
     _FEM_KEYS = {
@@ -724,19 +766,35 @@ class MeshCLI:
                 error = check(settings)
                 if error:
                     return error
-            had_previous = key in settings
-            previous = settings.get(key)
-            settings[key] = value
-            saved = False
-            try:
-                result = self.config_manager.save_to_file()
-                saved = result[0] if isinstance(result, tuple) else bool(result)
-            finally:
-                if not saved:
-                    if had_previous:
-                        settings[key] = previous
+            repeater_security = (self.config.get("repeater") or {}).get("security")
+            if settings is repeater_security and isinstance(self.config_manager, ConfigManager):
+                # Login passwords commit from a private candidate: authentication
+                # never sees a value the file does not hold, and the manager
+                # stamps the credential epoch and keeps a pending radio save.
+                security = copy.deepcopy(settings)
+                security[key] = value
+                result = self.config_manager.update_and_save(
+                    {"repeater": {"security": security}}, live_update=False
+                )
+                saved = result.get("saved") is True
+            else:
+                had_previous = key in settings
+                previous = settings.get(key)
+                settings[key] = value
+                saved = False
+                try:
+                    # Named sections keep a pending radio configuration on disk.
+                    if sections and isinstance(self.config_manager, ConfigManager):
+                        result = self.config_manager.save_to_file(sections=sections)
                     else:
-                        settings.pop(key, None)
+                        result = self.config_manager.save_to_file()
+                    saved = result[0] if isinstance(result, tuple) else bool(result)
+                finally:
+                    if not saved:
+                        if had_previous:
+                            settings[key] = previous
+                        else:
+                            settings.pop(key, None)
             if saved and callable(refresh_acl):
                 active = refresh_acl() is not False
         if not saved:
@@ -1103,28 +1161,22 @@ class MeshCLI:
                 ):
                     return "Error, invalid radio params"
 
-                radio_config = self.config.setdefault("radio", {})
-                radio_config["frequency"] = int(round(freq_mhz * 1_000_000))
-                radio_config["bandwidth"] = int(round(bw_khz * 1_000))
-                radio_config["spreading_factor"] = sf
-                radio_config["coding_rate"] = cr
-                if not self._save_config_and_apply():
-                    return "Error: Failed to save config"
-                return "OK - restart repeater to apply"
+                return self._save_radio_fields(
+                    {
+                        "frequency": int(round(freq_mhz * 1_000_000)),
+                        "bandwidth": int(round(bw_khz * 1_000)),
+                        "spreading_factor": sf,
+                        "coding_rate": cr,
+                    }
+                )
 
             elif key == "freq":
                 # CLI input is MHz (firmware parity); the config stores Hz.
                 freq_mhz = float(value)
-                self.config.setdefault("radio", {})["frequency"] = int(round(freq_mhz * 1_000_000))
-                if not self._save_config_and_apply():
-                    return "Error: Failed to save config"
-                return "OK - restart repeater to apply"
+                return self._save_radio_fields({"frequency": int(round(freq_mhz * 1_000_000))})
 
             elif key == "tx":
-                self.config.setdefault("radio", {})["tx_power"] = int(value)
-                if not self._save_config_and_apply():
-                    return "Error: Failed to save config"
-                return "OK - restart repeater to apply"
+                return self._save_radio_fields({"tx_power": int(value)})
 
             elif key == "guest.password":
 
@@ -1250,16 +1302,19 @@ class MeshCLI:
                 error = agc_reset_interval_error(radio, interval)
                 if error:
                     return f"Error: {error}"
-                try:
-                    effective = radio.set_agc_reset_interval(interval)
-                except ValueError:
-                    return "Error: radio did not apply setting"
-                if effective is None:
-                    return "Error: radio did not apply setting"
-                if not self.config_manager.persist_default_kiss_settings(
-                    {"agc_reset_interval_seconds": effective}
-                ):
-                    return "Error: applied to radio but failed to save config"
+                with _CONFIG_WRITE_LOCK:
+                    if self._has_pending_radio_configuration():
+                        return "Error: Apply or restore pending radio configuration first"
+                    try:
+                        effective = radio.set_agc_reset_interval(interval)
+                    except ValueError:
+                        return "Error: radio did not apply setting"
+                    if effective is None:
+                        return "Error: radio did not apply setting"
+                    if not self.config_manager.persist_default_kiss_settings(
+                        {"agc_reset_interval_seconds": effective}
+                    ):
+                        return "Error: applied to radio but failed to save config"
                 if effective != interval:
                     return f"OK - interval now {effective}"
                 return "OK"
@@ -1273,12 +1328,15 @@ class MeshCLI:
                     return "Error: unsupported"
                 enabled = value == "on"
                 setter = radio.set_fem_rx_gain if state_key == "rx_gain" else radio.set_fem_tx_gain
-                if not setter(enabled):
-                    return "Error: radio did not apply setting"
-                if not self.config_manager.persist_default_kiss_settings(
-                    {f"fem_{state_key}": enabled}
-                ):
-                    return "Error: applied to radio but failed to save config"
+                with _CONFIG_WRITE_LOCK:
+                    if self._has_pending_radio_configuration():
+                        return "Error: Apply or restore pending radio configuration first"
+                    if not setter(enabled):
+                        return "Error: radio did not apply setting"
+                    if not self.config_manager.persist_default_kiss_settings(
+                        {f"fem_{state_key}": enabled}
+                    ):
+                        return "Error: applied to radio but failed to save config"
                 return "OK"
 
             elif key == "radio.rxgain":
@@ -1289,12 +1347,15 @@ class MeshCLI:
                 if radio is None:
                     return "Error: unsupported"
                 enabled = value == "on"
-                if radio.set_rx_boosted_gain(enabled) != enabled:
-                    return "Error: radio did not apply setting"
-                if not self.config_manager.persist_default_kiss_settings(
-                    {"rx_boosted_gain": enabled}
-                ):
-                    return "Error: applied to radio but failed to save config"
+                with _CONFIG_WRITE_LOCK:
+                    if self._has_pending_radio_configuration():
+                        return "Error: Apply or restore pending radio configuration first"
+                    if radio.set_rx_boosted_gain(enabled) != enabled:
+                        return "Error: radio did not apply setting"
+                    if not self.config_manager.persist_default_kiss_settings(
+                        {"rx_boosted_gain": enabled}
+                    ):
+                        return "Error: applied to radio but failed to save config"
                 return "OK"
 
             else:

@@ -1207,3 +1207,28 @@ def test_ver_survives_a_core_without_a_version(monkeypatch):
     monkeypatch.delattr(openhop_core, "__version__", raising=False)
     cli = MeshCLI("/tmp/cfg.yaml", _base_config(), _cfg_mgr(), identity_type="repeater")
     assert cli.handle_command(b"\x00" * 32, "ver", True).endswith("(core vunknown)")
+
+
+def test_http_start_lazily_initializes_server_when_booted_disabled(monkeypatch):
+    import repeater.service_utils as su
+
+    monkeypatch.setattr(su, "_is_cherrypy_engine_running", lambda: False)
+    started = []
+
+    class _LazyDaemon:
+        def __init__(self):
+            self.http_server = None
+
+        def ensure_http_server(self):
+            self.http_server = SimpleNamespace(
+                start=MagicMock(side_effect=lambda: started.append(True))
+            )
+            return self.http_server
+
+    mgr = _cfg_mgr()
+    mgr.daemon = _LazyDaemon()
+    cli = MeshCLI("/tmp/cfg.yaml", _base_config(), mgr)
+
+    assert cli.handle_command(b"\x00" * 32, "http start", True) == "OK - HTTP server started"
+    assert mgr.daemon.http_server is not None
+    assert started == [True]
