@@ -1246,9 +1246,10 @@ paths:
                 $ref: '#/components/schemas/ErrorResponse'
         '409':
           description: >
-            radio_id names a configured radio that is not running. The error names
-            the radio and advises restarting to apply radios[] changes. Nothing is
-            applied or persisted.
+            Nothing is applied or persisted. Either radio_id names a configured
+            radio that is not running (the error names the radio and advises
+            restarting to apply radios[] changes), or a native radio change is
+            pending (success=false, error_code=pending_radio_configuration).
           content:
             application/json:
               schema:
@@ -1271,12 +1272,6 @@ paths:
                     type: boolean
                   data:
                     $ref: '#/components/schemas/RadioFrontendApplyResult'
-        '409':
-          description: Pending native radio change; success=false and error_code=pending_radio_configuration. No hardware handoff or persistence.
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/ErrorResponse'
 
   /update_duty_cycle_config:
     post:
