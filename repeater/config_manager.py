@@ -9,13 +9,27 @@ from typing import Any, Dict, List, Optional
 
 import yaml
 
+from repeater.authentication import CREDENTIAL_EPOCH_KEY, new_credential_epoch
 from repeater.logging_utils import normalize_log_level
+from repeater.mcp.config import ConfigError as MCPConfigError, parse_settings as parse_mcp_settings
 from repeater.modem_config import normalize_modem_config_in_place
+from repeater.radio_pending import (
+    RADIO_CONFIG_KEYS,
+    pending_radio_configuration,
+    protect_pending_radio_configuration,
+    read_pending_saved_config,
+)
 
 logger = logging.getLogger("ConfigManager")
 
 # Serialize staging, persistence and publication across managers in this process.
 _CONFIG_WRITE_LOCK = threading.RLock()
+
+
+def _security_section(config) -> Optional[dict]:
+    repeater = config.get("repeater") if isinstance(config, dict) else None
+    security = repeater.get("security") if isinstance(repeater, dict) else None
+    return security if isinstance(security, dict) else None
 
 
 class ConfigManager:
@@ -177,6 +191,8 @@ class ConfigManager:
         values until restart.
         """
         with _CONFIG_WRITE_LOCK:
+            if pending_radio_configuration(self.config_path) is not None:
+                return False
             snapshot = {
                 k: copy.deepcopy(self.config[k])
                 for k in self._FRONTEND_SNAPSHOT_KEYS
@@ -516,13 +532,9 @@ class ConfigManager:
             logger.warning("Daemon not available for HTTP live update")
             return False
 
-        http_server = getattr(self.daemon, "http_server", None)
-        if http_server is None:
-            # Early in daemon lifecycle, there is nothing to control yet.
-            logger.info("HTTP server not initialized yet; skipping live HTTP update")
-            return True
-
         http_cfg = self.config.get("http", {}) if isinstance(self.config, dict) else {}
+        if not isinstance(http_cfg, dict):
+            http_cfg = {}
         enabled = self._parse_bool(http_cfg.get("enabled", True), default=True)
         host = str(http_cfg.get("host", "0.0.0.0") or "0.0.0.0")  # nosec B104 - intentional LAN bind default
 
@@ -531,6 +543,23 @@ class ConfigManager:
         except (TypeError, ValueError):
             logger.warning("Invalid http.port=%r, falling back to 8000", http_cfg.get("port"))
             port = 8000
+
+        http_server = getattr(self.daemon, "http_server", None)
+        if http_server is None:
+            if not enabled:
+                logger.info("HTTP server not initialized and http.enabled=false; skipping stop")
+                return True
+            ensure_http_server = getattr(self.daemon, "ensure_http_server", None)
+            if callable(ensure_http_server):
+                try:
+                    http_server = ensure_http_server()
+                except Exception as exc:
+                    logger.warning("Failed live HTTP config apply: %s", exc)
+                    return False
+            if http_server is None:
+                # Early in daemon lifecycle, there is nothing to control yet.
+                logger.info("HTTP server not initialized yet; skipping live HTTP update")
+                return True
 
         # Keep runtime server settings aligned with config before start/restart.
         http_server.host = host
@@ -579,25 +608,47 @@ class ConfigManager:
         )
         return True
 
-    def save_to_file(self) -> bool:
-        """Atomically save current config, normalizing shared state only on success."""
+    def save_to_file(self, sections: Optional[List[str]] = None) -> bool:
+        """Atomically save current config, normalizing shared state only on success.
+
+        When ``sections`` is provided and a pending radio configuration exists,
+        only those non-radio sections are merged onto the saved on-disk config,
+        keeping unrelated non-radio saves resilient.
+        """
         with _CONFIG_WRITE_LOCK:
             try:
-                candidate = copy.deepcopy(self.config)
+                pending = pending_radio_configuration(self.config_path)
+                if pending is not None and sections is not None:
+                    if set(sections).intersection(RADIO_CONFIG_KEYS):
+                        return False
+                    candidate = read_pending_saved_config(self.config_path)
+                    for section in sections:
+                        if section in self.config:
+                            candidate[section] = copy.deepcopy(self.config[section])
+                        else:
+                            candidate.pop(section, None)
+                else:
+                    candidate = copy.deepcopy(self.config)
                 if not self._persist_config(candidate):
                     return False
                 normalize_modem_config_in_place(self.config)
+                self._publish_credential_epoch(candidate)
                 return True
             except Exception:
                 logger.exception("Failed to save config to %s", self.config_path)
                 return False
 
-    def _persist_config(self, config: dict, *, normalize_modem: bool = True) -> bool:
+    def _persist_config(
+        self, config: dict, *, normalize_modem: bool = True, preserve_pending_radio: bool = True
+    ) -> bool:
         """Write a private candidate; the atomic replace is the commit point."""
         temporary_path = None
         try:
+            self._stamp_credential_epoch(config)
             if normalize_modem:
                 normalize_modem_config_in_place(config)
+            if preserve_pending_radio:
+                config = protect_pending_radio_configuration(config, self.config_path)
             # Follow existing symlinks rather than replacing the link itself.
             path = os.path.realpath(self.config_path)
             directory = os.path.dirname(path)
@@ -659,10 +710,55 @@ class ConfigManager:
             if temporary_path is not None:
                 os.unlink(temporary_path)
 
+    def _stamp_credential_epoch(self, candidate: dict) -> None:
+        """Give the candidate a new epoch when it commits a different admin password.
+
+        Every persistence path passes through here, so Web JWTs and MCP agent
+        tokens bound to the previous state can never be revived, even by a later
+        change back to an old password while MCP is disabled. The comparison is
+        against the saved file, the last committed state, because legacy handlers
+        edit the shared dictionary before saving. An unchanged password keeps the
+        saved epoch, so a backup or stale in-memory copy cannot roll it back.
+        """
+        security = _security_section(candidate)
+        if security is None:
+            return
+        try:
+            with open(self.config_path, encoding="utf-8") as source:
+                saved = _security_section(yaml.safe_load(source)) or {}
+        except Exception:
+            # Unreadable previous state is treated as a change, never as a match.
+            saved = {}
+        epoch = saved.get(CREDENTIAL_EPOCH_KEY)
+        if security.get("admin_password") != saved.get("admin_password"):
+            security[CREDENTIAL_EPOCH_KEY] = new_credential_epoch()
+        elif type(epoch) is str and epoch:
+            security[CREDENTIAL_EPOCH_KEY] = epoch
+        else:
+            security.pop(CREDENTIAL_EPOCH_KEY, None)
+
+    def _publish_credential_epoch(self, persisted: dict) -> None:
+        """Mirror the committed epoch into shared state without replacing sections."""
+        security = _security_section(self.config)
+        if security is None:
+            return
+        epoch = (_security_section(persisted) or {}).get(CREDENTIAL_EPOCH_KEY)
+        if epoch is None:
+            security.pop(CREDENTIAL_EPOCH_KEY, None)
+        else:
+            security[CREDENTIAL_EPOCH_KEY] = epoch
+
     @staticmethod
     def _apply_updates(config: dict, updates: dict) -> None:
         for section, values in updates.items():
-            if isinstance(values, dict):
+            if (
+                section == "mcp"
+                and isinstance(values, dict)
+                and not isinstance(config.get(section), dict)
+            ):
+                # Explicit MCP edits can repair an invalid optional-startup root.
+                config[section] = dict(values)
+            elif isinstance(values, dict):
                 config.setdefault(section, {}).update(values)
             else:
                 config[section] = values
@@ -701,6 +797,12 @@ class ConfigManager:
 
             # Update each section
             for section in sections:
+                if section == "mcp":
+                    # Desired state is persisted, but active settings/listeners
+                    # are immutable for this daemon lifecycle. Never live rebind.
+                    logger.info("MCP configuration change detected; service restart required")
+                    live_update_ok = False
+                    continue
                 if section in self.config:
                     if section not in daemon_config:
                         daemon_config[section] = {}
@@ -828,8 +930,36 @@ class ConfigManager:
             try:
                 # Stage privately so a failed write cannot leak into running state.
                 updates = copy.deepcopy(updates)
-                candidate = copy.deepcopy(self.config)
+                pending = pending_radio_configuration(self.config_path)
+                if pending is not None and not updates and live_update_sections:
+                    # Legacy owner handlers mutate their declared live sections
+                    # before calling this method. Carry those edits into the
+                    # disk-based candidate, never the pending radio definition.
+                    updates = {
+                        key: copy.deepcopy(self.config[key])
+                        for key in live_update_sections
+                        if key in self.config
+                    }
+                if pending is not None and set(updates).intersection(RADIO_CONFIG_KEYS):
+                    result["error"] = "Apply or restore pending radio configuration first"
+                    result["error_code"] = "pending_radio_configuration"
+                    return result
+                candidate = (
+                    read_pending_saved_config(self.config_path)
+                    if pending is not None
+                    else copy.deepcopy(self.config)
+                )
                 self._apply_updates(candidate, updates)
+                if "mcp" in updates:
+                    # Optional startup validation must not become a global config
+                    # load failure. Explicit MCP edits, however, validate before
+                    # the persistence commit or shared-state publication.
+                    try:
+                        parse_mcp_settings(candidate)
+                    except MCPConfigError as exc:
+                        result["error"] = str(exc)
+                        result["error_code"] = exc.code
+                        return result
                 result["saved"] = self._persist_config(candidate)
 
                 if not result["saved"]:
@@ -839,15 +969,21 @@ class ConfigManager:
                 # Preserve shared section references used by daemon helpers.
                 self._apply_updates(self.config, updates)
                 normalize_modem_config_in_place(self.config)
+                self._publish_credential_epoch(candidate)
 
                 # Live update daemon if requested
                 if live_update:
                     # Auto-detect sections if not specified
                     if live_update_sections is None:
                         live_update_sections = list(updates.keys())
+                    elif "mcp" in updates and "mcp" not in live_update_sections:
+                        live_update_sections = [*live_update_sections, "mcp"]
 
                     result["live_updated"] = self.live_update_daemon(live_update_sections)
 
+                if "mcp" in updates:
+                    result["restart_required"] = True
+                    result["live_updated"] = False
                 result["success"] = result["saved"]
                 return result
 

@@ -157,6 +157,7 @@ async def test_uptime_reports_elapsed_time_after_wall_clock_correction(
 
     assert engine.start_time == wall_start
     assert engine.get_stats()["uptime_seconds"] == 120.25
+    assert engine.get_monitoring_status()["uptime_seconds"] == 120.25
     daemon = RepeaterDaemon(engine.config, radio=engine.dispatcher.radio)
     daemon.repeater_handler = engine
     assert (await daemon._get_companion_stats(STATS_TYPE_CORE))["uptime_secs"] == 120

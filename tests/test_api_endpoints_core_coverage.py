@@ -128,6 +128,12 @@ def cherrypy_ctx(monkeypatch):
     return request, response
 
 
+def _owner_session(request):
+    """A password-derived Web JWT presented in the Authorization header."""
+    request.user = {"username": "admin", "client_id": "c1", "auth_type": "jwt"}
+    request.headers = {"Authorization": "Bearer synthetic-owner-session"}
+
+
 def test_set_cors_headers_enabled(cherrypy_ctx):
     _, response = cherrypy_ctx
     api = _make_api({"web": {"cors_enabled": True}})
@@ -707,6 +713,7 @@ def test_config_export_redacts_secrets_and_identity_keys(cherrypy_ctx):
 def test_config_export_full_backup_includes_hex_keys(cherrypy_ctx):
     request, _ = cherrypy_ctx
     request.method = "GET"
+    _owner_session(request)
 
     api = _make_api(
         {
@@ -766,6 +773,7 @@ def test_stats_replaces_mqtt_broker_passwords_with_the_sentinel(cherrypy_ctx):
 def test_config_export_canonicalizes_modem_keys_and_redacts_token(cherrypy_ctx):
     request, _ = cherrypy_ctx
     request.method = "GET"
+    _owner_session(request)
     api = _make_api(
         {
             "radio_type": "pymc_tcp",

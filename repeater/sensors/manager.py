@@ -2,7 +2,10 @@ from __future__ import annotations
 
 import importlib
 import logging
+import math
+import re
 import threading
+from itertools import islice
 import time
 from typing import Any, Dict, List, Optional
 
@@ -182,6 +185,150 @@ class SensorManager:
             self._stop_event.wait(max(0.1, next_due_in))
 
         self.log.debug("Sensor polling loop stopped")
+
+    def get_monitoring_readings(
+        self,
+        *,
+        names=None,
+        limit=50,
+        work_budget=4096,
+        entry_budget=2048,
+        max_depth=6,
+        max_string_length=256,
+    ) -> dict:
+        """Select before copying; export bounded observations, never configuration/errors.
+
+        All nested containers are detached and share one traversal budget. Partial
+        source traversal is explicit rather than claiming a complete selection.
+        """
+        limit = max(1, min(int(limit), 1000))
+        work_budget = max(1, min(int(work_budget), 4096))
+        remaining = max(1, min(int(entry_budget), 8192))
+        max_depth = max(1, min(int(max_depth), 8))
+        max_string_length = max(1, min(int(max_string_length), 1024))
+        selected_names = None if names is None else set(islice(names, 1000))
+        truncated = False
+        omitted = object()
+        sensitive = (
+            "password",
+            "passwd",
+            "secret",
+            "token",
+            "credential",
+            "authorization",
+            "cookie",
+            "private",
+            "username",
+            "config",
+            "settings",
+            "endpoint",
+            "url",
+            "connection_string",
+            "api_key",
+            "apikey",
+            "access_key",
+        )
+
+        def clean(value, depth=0):
+            nonlocal remaining, truncated
+            if remaining <= 0 or depth > max_depth:
+                truncated = True
+                return omitted
+            remaining -= 1
+            if value is None or type(value) is bool:
+                return value
+            if type(value) is int:
+                return value if value.bit_length() <= 64 else omitted
+            if type(value) is float:
+                return value if math.isfinite(value) else omitted
+            if type(value) is str:
+                text = value[:max_string_length]
+                truncated |= len(value) > max_string_length
+                if re.search(
+                    r"(?i)(?:[a-z][a-z0-9+.-]*://|bearer\s|password\s*[:=]|token\s*[:=])", text
+                ):
+                    return omitted
+                return text
+            if type(value) is dict:
+                # Descriptor identity is another route to a removed credential:
+                # do not export its label/display value after removing the data key.
+                for identity_key in ("source_path", "data_key", "path", "id"):
+                    identifier = value.get(identity_key)
+                    if isinstance(identifier, str):
+                        if len(identifier) > max_string_length:
+                            truncated = True
+                            return omitted
+                        if any(word in identifier.lower() for word in sensitive):
+                            return omitted
+                out = {}
+                for key, child in islice(value.items(), max(0, remaining)):
+                    if remaining <= 0:
+                        truncated = True
+                        break
+                    # Spend budget even for denied/unsupported keys.
+                    remaining -= 1
+                    if not isinstance(key, str) or len(key) > max_string_length:
+                        truncated = True
+                        continue
+                    lowered = key.lower()
+                    if any(word in lowered for word in sensitive):
+                        continue
+                    # Numeric device error codes/counters are measurements; raw
+                    # exception/diagnostic text is not a public observation.
+                    if any(
+                        word in lowered for word in ("error", "exception", "traceback")
+                    ) and type(child) not in (int, float, bool):
+                        continue
+                    copied = clean(child, depth + 1)
+                    if copied is not omitted:
+                        out[key] = copied
+                if remaining <= 0:
+                    truncated = True
+                return out
+            if type(value) in (list, tuple):
+                out = []
+                for child in islice(value, max(0, remaining)):
+                    if remaining <= 0:
+                        truncated = True
+                        break
+                    copied = clean(child, depth + 1)
+                    if copied is not omitted:
+                        out.append(copied)
+                if remaining <= 0:
+                    truncated = True
+                return out
+            return omitted
+
+        readings = []
+        if not self._readings_lock.acquire(timeout=0.05):
+            raise TimeoutError("sensor cache busy")
+        try:
+            source = self._latest_readings
+            inspected = 0
+            for reading in islice(source, work_budget):
+                inspected += 1
+                if not isinstance(reading, dict):
+                    continue
+                if selected_names is not None and reading.get("name") not in selected_names:
+                    continue
+                if len(readings) >= limit:
+                    truncated = True
+                    break
+                # Fixed top-level allowlist, never copy the whole plugin result.
+                item = {}
+                for key in ("name", "type", "ok", "timestamp", "data", "metrics", "units"):
+                    if key in reading:
+                        copied = clean(reading[key])
+                        if copied is not omitted:
+                            item[key] = copied
+                readings.append(item)
+                if remaining <= 0:
+                    break
+            complete = inspected >= len(source)
+            truncated |= not complete
+        finally:
+            self._readings_lock.release()
+        return {"readings": readings, "selection_complete": complete, "truncated": truncated}
 
     def get_summary(self) -> Dict[str, Any]:
         section = self.config.get("sensors", {})

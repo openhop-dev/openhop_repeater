@@ -143,3 +143,43 @@ def test_restart_scheduler_launch_errors(monkeypatch, error, expected):
     ok, message = su.restart_service()
     assert ok is False
     assert expected in message
+
+
+def test_start_http_server_lazily_initializes_from_daemon(monkeypatch):
+    monkeypatch.setattr(su, "_is_cherrypy_engine_running", lambda: False)
+    started = []
+
+    class FakeDaemon:
+        def __init__(self):
+            self.http_server = None
+            self.ensure_calls = 0
+
+        def ensure_http_server(self):
+            self.ensure_calls += 1
+            self.http_server = MagicMock()
+            self.http_server.start.side_effect = lambda: started.append(True)
+            return self.http_server
+
+    daemon = FakeDaemon()
+    ok, msg = su.start_http_server(daemon)
+    assert ok is True
+    assert msg == "HTTP server started"
+    assert daemon.ensure_calls == 1
+    assert started == [True]
+
+
+def test_start_http_server_handles_lazy_init_failure_and_missing_hook(monkeypatch):
+    monkeypatch.setattr(su, "_is_cherrypy_engine_running", lambda: False)
+
+    stub = MagicMock(spec=["http_server"])
+    stub.http_server = None
+    ok, msg = su.start_http_server(stub)
+    assert ok is False
+    assert msg == "HTTP server not initialized"
+
+    failing = MagicMock()
+    failing.http_server = None
+    failing.ensure_http_server.side_effect = RuntimeError("init boom")
+    ok, msg = su.start_http_server(failing)
+    assert ok is False
+    assert "Failed to initialize HTTP server: init boom" in msg

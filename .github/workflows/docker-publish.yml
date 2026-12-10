@@ -18,8 +18,7 @@ jobs:
   docker:
     if: |
       github.event_name == 'workflow_dispatch' ||
-      github.repository == 'openhop-dev/openhop_repeater' ||
-      github.repository_owner == 'yellowcooln'
+      github.repository == 'openhop-dev/openhop_repeater'
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -70,8 +69,6 @@ jobs:
         run: |
           if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ -n "${{ inputs.image_repository }}" ]; then
             image_repository="${{ inputs.image_repository }}"
-          elif [ "${{ github.repository_owner }}" = "yellowcooln" ]; then
-            image_repository="yellowcooln/openhop-repeater"
           else
             image_repository="openhop/openhop-repeater"
           fi
