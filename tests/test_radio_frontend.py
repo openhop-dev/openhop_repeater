@@ -860,3 +860,43 @@ def test_live_update_is_not_failed_by_another_radio_that_cannot_take_an_inherite
 
     assert mgr._apply_live_kiss_hardware_config() is True
     assert narrow.agc == 8  # the default radio still took the inherited interval
+
+
+def test_endpoint_get_explains_a_radio_saved_by_a_pending_radio_change(request_ctx, tmp_path):
+    """A radio only the staged config on disk has is configured, not unknown."""
+    import yaml
+
+    from repeater.radio_pending import (
+        clear_pending_radio_configuration,
+        record_pending_radio_configuration,
+    )
+
+    api, config, _, _ = _two_radio_api()
+    mgr = api.config_manager
+    mgr.config_path = str(tmp_path / "config.yaml")
+    saved = copy.deepcopy(config)
+    saved["radios"].append(
+        {"id": "g3", "radio_type": "kiss", "kiss": {"port": "/dev/ttyACM9", "fem_rx_gain": True}}
+    )
+    (tmp_path / "config.yaml").write_text(yaml.safe_dump(saved), encoding="utf-8")
+    record_pending_radio_configuration(mgr, config)
+    try:
+        status = api.radio_frontend(radio_id="g3")["data"]
+        assert status["radio_id"] == "g3"
+        assert status["available"] is False
+        assert status["radio_type"] == "kiss"
+        assert status["configured"]["fem_rx_gain"] is True
+        assert "restart" in status["unavailable_reason"]
+        assert not any(status["supports"].values())
+
+        result = api.radio_frontend(radio_id="nope")
+        assert result["success"] is False and cherrypy.response.status == 404
+
+        cherrypy.response.status = 200
+        request_ctx.method = "POST"
+        request_ctx.json = {"radio_id": "g3", "fem_tx_gain": True}
+        result = api.radio_frontend()
+        assert result["error_code"] == "pending_radio_configuration"
+        assert cherrypy.response.status == 409
+    finally:
+        clear_pending_radio_configuration(mgr)

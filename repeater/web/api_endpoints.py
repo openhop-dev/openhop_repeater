@@ -2266,6 +2266,11 @@ class APIEndpoints:
 
         try:
             if cherrypy.request.method == "GET":
+                if isinstance(radio_id, str) and radio_id:
+                    # A radio a staged radio change saved is configured, not unknown.
+                    pending = self.config_manager.pending_frontend_status(radio_id)
+                    if isinstance(pending, dict):
+                        return self._success(pending)
                 radio_id = self._frontend_radio_id(radio_id)
                 return self._success(self.config_manager.kiss_frontend_status(radio_id))
             self._require_post()

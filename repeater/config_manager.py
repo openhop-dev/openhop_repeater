@@ -304,6 +304,47 @@ class ConfigManager:
                 )
         return None
 
+    def pending_frontend_status(self, radio_id: str) -> Optional[Dict[str, Any]]:
+        """Front-end status of a radio saved in a pending radio configuration.
+
+        A radio added by a staged radio change is on disk but not in the running
+        config until restart. None when ``radio_id`` is running-configured, or no
+        pending saved config has it.
+        """
+        from repeater.config import _merge_radio_entry, radio_frontend_config
+
+        if radio_id in self.radio_ids() or pending_radio_configuration(self.config_path) is None:
+            return None
+        try:
+            saved = read_pending_saved_config(self.config_path)
+        except ValueError:
+            return None
+        radios_cfg = saved.get("radios")
+        entry = next(
+            (
+                e
+                for e in (radios_cfg if isinstance(radios_cfg, list) else [])
+                if isinstance(e, dict) and str(e.get("id") or e.get("radio_id")) == radio_id
+            ),
+            None,
+        )
+        if entry is None:
+            return None
+        board_config = _merge_radio_entry(saved, entry)
+        radio_type = board_config.get("radio_type")
+        return {
+            "radio_id": radio_id,
+            "available": False,
+            "radio_type": str(radio_type).lower().strip() if radio_type is not None else None,
+            "limits": {},
+            "supports": {key: False for key in self.KISS_FRONTEND_CONTROLS},
+            "running": {},
+            "configured": radio_frontend_config(board_config),
+            "unavailable_reason": (
+                f"radio {radio_id!r} is saved but not running (restart to apply radios[] changes)"
+            ),
+        }
+
     def kiss_frontend_status(self, radio_id: Optional[str] = None) -> Dict[str, Any]:
         """Front-end controls of one radio, read from the modem.
 
