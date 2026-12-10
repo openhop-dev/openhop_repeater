@@ -94,6 +94,7 @@ def _frame_dm(txt_type=0):
 def _frame_server(db, bridge):
     fs = CompanionFrameServer.__new__(CompanionFrameServer)
     fs.sqlite_handler = db
+    fs._pending_message_writes = set()
     fs.companion_hash = _HASH
     fs.bridge = bridge
     fs._app_target_ver = 3

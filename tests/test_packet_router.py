@@ -477,6 +477,24 @@ class TestInFlightCap(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(len(cancelled), 1, "Hanging task was not cancelled on shutdown")
 
+    async def test_idle_router_waits_on_queue_without_polling(self):
+        """An idle router blocks on the queue; it does not wake to re-check it."""
+        router = PacketRouter(_make_daemon())
+        gets = []
+        real_get = router.queue.get
+
+        def counting_get():
+            gets.append(1)
+            return real_get()
+
+        router.queue.get = counting_get
+
+        await router.start()
+        await asyncio.sleep(0.25)
+        await router.stop()
+
+        self.assertEqual(len(gets), 1)
+
     # ── 4. Route-tasks set stays in sync with counter ───────────────────────
 
     async def test_route_tasks_set_cleaned_up_on_completion(self):
@@ -1305,6 +1323,24 @@ class TestInjectedTxRawEcho(unittest.IsolatedAsyncioTestCase):
 
         self.assertFalse(ok)
         daemon._on_raw_rx_for_companions.assert_not_awaited()
+
+    async def test_inject_packet_failure_names_no_tx_mode(self):
+        """In no_tx mode the warning must say that the mode blocked the TX."""
+        for mode, expected in (
+            ("no_tx", "repeater mode is 'no_tx'"),
+            ("forward", "Injected packet failed local transmission"),
+        ):
+            with self.subTest(mode=mode):
+                daemon = _make_daemon()
+                daemon.config = {"repeater": {"mode": mode}}
+                daemon.repeater_handler = AsyncMock(return_value=False)
+                router = PacketRouter(daemon)
+
+                with self.assertLogs("PacketRouter", level="WARNING") as logs:
+                    ok = await router.inject_packet(_make_packet())
+
+                self.assertFalse(ok)
+                self.assertTrue(any(expected in line for line in logs.output), logs.output)
 
     async def test_inject_packet_survives_echo_failure(self):
         """An error while echoing must not fail the injection."""

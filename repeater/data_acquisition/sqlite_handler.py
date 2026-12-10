@@ -2349,6 +2349,7 @@ class SQLiteHandler:
     ) -> list:
         """Return CRC error records within the given time window (chronological).
 
+        Without an explicit limit, include the whole requested window.
         Rows carry ``radio_id`` only on a node with two or more radios, so a
         single-radio response is byte-for-byte what it was before per-radio
         sampling.
@@ -2356,7 +2357,7 @@ class SQLiteHandler:
         try:
             cutoff = time.time() - (hours * 3600)
             if limit is None:
-                limit = 1000
+                limit = -1  # SQLite's unlimited LIMIT; the time/radio filters still apply.
             resolver = RadioResolver(radio_profiles)
             with self._connect() as conn:
                 conn.row_factory = sqlite3.Row

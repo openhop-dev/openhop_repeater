@@ -5,7 +5,6 @@ import logging
 import os
 import re
 import ssl
-import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -281,8 +280,8 @@ class GlassHandler:
         uptime_seconds = int(stats.get("uptime_seconds", 0))
         if uptime_seconds <= 0:
             repeater_handler = getattr(self.daemon_instance, "repeater_handler", None)
-            if repeater_handler and getattr(repeater_handler, "start_time", None):
-                uptime_seconds = max(0, int(time.time() - repeater_handler.start_time))
+            if repeater_handler is not None:
+                uptime_seconds = max(0, int(getattr(repeater_handler, "uptime_seconds", 0)))
 
         tx_total = int(stats.get("sent_flood_count", 0)) + int(stats.get("sent_direct_count", 0))
         if tx_total <= 0:
