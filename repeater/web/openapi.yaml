@@ -62,8 +62,256 @@ tags:
     description: External plugin install and lifecycle management
   - name: Sensors
     description: Sensor manager — types, configuration, and readings
+  - name: MCP
+    description: Owner-only native MCP status and scoped per-agent credentials
 
 paths:
+  /mcp/settings:
+    get:
+      tags: [MCP]
+      summary: Read MCP settings and effective runtime state
+      description: Requires the existing WebUI session in the Authorization header. Does not initialize MCP state.
+      security:
+        - BearerAuth: []
+      responses:
+        '200':
+          description: Safe desired settings and separate effective state (no tokens)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MCPSettingsResponse'
+        '401':
+          description: Missing or invalid Web session
+        '403':
+          description: A header Web session is required; API, query and MCP credentials are not accepted
+
+    post:
+      tags: [MCP]
+      summary: Save the MCP bind address and optional connection URL override
+      description: Requires an owner WebUI session and manual YAML opt-in already enabled. Accepts only host and public_url; an empty public_url restores automatic local-LAN detection at the next restart. Does not enable, restart or live-rebind MCP. Preserves unrelated saved configuration. A transport failure or save_unconfirmed result must not be automatically retried.
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [host, public_url]
+              properties:
+                host:
+                  type: string
+                  minLength: 1
+                  maxLength: 253
+                  description: Listener bind address; normally 0.0.0.0.
+                public_url:
+                  type: string
+                  maxLength: 2048
+                  description: Empty for automatic detection, otherwise an exact canonical agent URL with the configured path.
+      responses:
+        '200':
+          description: Connection settings saved and read back; inspect runtime.restart_required separately
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MCPConnectionSaveResponse'
+        '400':
+          description: Invalid connection values or unsupported fields
+        '401':
+          description: Missing or invalid Web session
+        '403':
+          description: Header owner Web session required
+        '409':
+          description: MCP is disabled or saved MCP configuration differs from loaded state
+        '503':
+          description: Configuration unavailable or save not confirmed; data.saved can remain true after known persistence
+
+  /mcp/activity:
+    get:
+      tags: [MCP]
+      summary: Read recent agent control activity
+      description: >-
+        Owner header Web session only; API keys and agent credentials are not accepted.
+        Returns newest-first bounded persistent control-request history, not monitoring calls
+        or raw arguments. Existing history remains readable while MCP is disabled; an absent
+        store is empty and is not created by this read. Use next_before_id for an older page.
+        Entries can be pruned by retention. Unknown outcomes must be inspected, never retried
+        automatically; saved, scheduled and accepted do not prove live application, completed
+        restart or remote RF delivery. Responses use Cache-Control no-store.
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: limit
+          in: query
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 50
+            default: 20
+        - name: before_id
+          in: query
+          description: Exclusive positive activity ID from the preceding page, not an offset.
+          schema:
+            type: integer
+            format: int64
+            minimum: 1
+            maximum: 9223372036854775807
+      responses:
+        '200':
+          description: Verified history page or genuinely empty absent history
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MCPActivityResponse'
+        '400':
+          description: Invalid pagination or unknown query parameter
+        '401':
+          description: Missing or invalid Web session
+        '403':
+          description: Header Web session required
+        '405':
+          description: GET required
+        '503':
+          description: Activity storage unavailable; no empty-history success is implied
+
+  /mcp/tokens:
+    get:
+      tags: [MCP]
+      summary: List dedicated MCP agent token metadata
+      description: No raw credentials or hashes are returned. An absent store is empty, not created. Existing tokens remain manageable when MCP is disabled.
+      security:
+        - BearerAuth: []
+      responses:
+        '200':
+          description: Active token metadata only
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [success, data]
+                properties:
+                  success:
+                    type: boolean
+                  data:
+                    type: object
+                    required: [tokens]
+                    properties:
+                      tokens:
+                        type: array
+                        items:
+                          $ref: '#/components/schemas/MCPAgentToken'
+        '401':
+          description: Missing or invalid Web session
+        '403':
+          description: Header Web session required
+        '503':
+          description: Token state unavailable
+  /mcp/create_token:
+    post:
+      tags: [MCP]
+      summary: Create a named MCP agent token with explicit access
+      description: The raw token is returned once with no-store headers. Requires the effective MCP listener running with no pending configuration restart. Read-only tokens monitor; Read/write tokens also authorize the explicit MCP controls, including RF and restart. Neither can administer Web APIs or credentials.
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [name, access]
+              properties:
+                access:
+                  type: string
+                  enum: [read_only, read_write]
+                  description: Required explicit token access; the UI defaults to read_only.
+                name:
+                  type: string
+                  minLength: 1
+                  maxLength: 128
+                expires_days:
+                  type: integer
+                  minimum: 1
+                  maximum: 365
+                  default: 365
+      responses:
+        '200':
+          description: New one-time token and safe metadata; do not automatically retry an uncertain creation
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [success, data]
+                properties:
+                  success:
+                    type: boolean
+                  data:
+                    type: object
+                    required: [token, token_info]
+                    properties:
+                      token:
+                        type: string
+                        readOnly: true
+                        description: One-time dedicated credential. Never include in setup prompts, logs, URLs or config exports.
+                      token_info:
+                        $ref: '#/components/schemas/MCPAgentToken'
+        '400':
+          description: Invalid name, expiry or unsupported fields
+        '401':
+          description: Missing or invalid Web session
+        '403':
+          description: Header Web session required
+        '409':
+          description: MCP not ready, restart pending, or token quota reached
+        '503':
+          description: Token state unavailable; creation may be uncertain, so inspect metadata before retrying
+  /mcp/revoke_token:
+    post:
+      tags: [MCP]
+      summary: Revoke a dedicated MCP agent token
+      description: Idempotent owner operation. Verifies metadata readback after revocation. Denies subsequent use by existing clients as well as new connections.
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [id]
+              properties:
+                id:
+                  type: string
+                  minLength: 1
+                  maxLength: 128
+      responses:
+        '200':
+          description: Revocation confirmed; false means no matching active token
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [success, data]
+                properties:
+                  success:
+                    type: boolean
+                  data:
+                    type: object
+                    required: [revoked]
+                    properties:
+                      revoked:
+                        type: boolean
+        '400':
+          description: Invalid token identifier or unsupported fields
+        '401':
+          description: Missing or invalid Web session
+        '403':
+          description: Header Web session required
+        '503':
+          description: Token state unavailable or revocation readback unconfirmed
   # ============================================================================
   # Authentication Endpoints
   # ============================================================================
@@ -116,7 +364,10 @@ paths:
     post:
       tags: [Authentication]
       summary: Refresh JWT token
-      description: Extend session by refreshing JWT token
+      description: |
+        Extend an existing Web session. Only a valid Web JWT in the Authorization
+        header is accepted; an API key cannot be exchanged for a JWT. A JWT issued
+        before the admin password last changed is no longer valid.
       security:
         - BearerAuth: []
       requestBody:
@@ -145,6 +396,8 @@ paths:
                     type: integer
                   username:
                     type: string
+        '401':
+          description: Missing, expired or superseded Web JWT; API keys are not accepted
 
   /auth/verify:
     get:
@@ -330,6 +583,8 @@ paths:
                       type: string
                   sensors:
                     $ref: '#/components/schemas/SensorSummary'
+                  mcp:
+                    $ref: '#/components/schemas/MCPHealth'
 
   /gps:
     get:
@@ -963,6 +1218,12 @@ paths:
                     type: boolean
                   data:
                     $ref: '#/components/schemas/RadioFrontendApplyResult'
+        '409':
+          description: Pending native radio change; success=false and error_code=pending_radio_configuration. No hardware handoff or persistence.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
 
   /update_duty_cycle_config:
     post:
@@ -1048,6 +1309,12 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/SuccessResponse'
+        '409':
+          description: Pending native radio change; success=false and error_code=pending_radio_configuration. No loaded-state mutation or persistence.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
 
   # ============================================================================
   # Sensors Endpoints
@@ -2093,6 +2360,12 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/SuccessResponse'
+        '409':
+          description: Pending native radio change; no CAD hardware handoff or configuration mutation.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
 
   /cad_calibration_stream:
     get:
@@ -4842,6 +5115,11 @@ paths:
     get:
       tags: [System]
       summary: Export configuration
+      description: |
+        Secrets are redacted unless include_secrets=true. A backup that includes
+        secrets requires an owner session, a Web JWT in the Authorization header;
+        API keys and query-string JWTs receive 403 with
+        error_code=owner_session_required and may still take the redacted export.
       parameters:
         - name: include_secrets
           in: query
@@ -4879,24 +5157,65 @@ paths:
                         type: object
                   error:
                     type: string
+        '403':
+          description: include_secrets=true without an owner session; success=false and error_code=owner_session_required.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
 
   /config_import:
     post:
       tags: [System]
       summary: Import configuration
+      description: |
+        Merge supported sections into the authoritative config file. Adding or
+        changing mcp, or replacing the admin password or JWT secret, requires an
+        owner session: a Web JWT in the Authorization header. API keys and
+        query-string JWTs receive 403 with error_code=owner_session_required for
+        those changes and may import everything else, including an unchanged mcp
+        section. BearerAuth and ApiKeyAuth here are web API credentials, not MCP
+        credentials. First-run imports retain their setup exception; an mcp
+        section that only repeats the disabled defaults is ignored there and the
+        local section kept, while an enabled or customized one is refused.
+        repeater.security.credential_epoch is device-local and never imported.
+        Enabled MCP is strictly validated before persistence; errors return safe
+        field/rule messages and error_code, never submitted values. Disabled MCP
+        bypasses validation of its inactive fields. MCP settings are restart-only:
+        a successful import reports restart_required=true, not a live listener change.
+        The token-authenticated MCP protocol runs on a separate ASGI listener, not this web API.
+      security:
+        - BearerAuth: []
+        - ApiKeyAuth: []
       requestBody:
         required: true
         content:
           application/json:
             schema:
-              type: object
+              $ref: '#/components/schemas/ConfigImportRequest'
       responses:
         '200':
           description: Import result
           content:
             application/json:
               schema:
-                type: object
+                $ref: '#/components/schemas/ConfigImportResult'
+        '400':
+          description: Invalid enabled MCP settings; safe field/rule and error_code
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ConfigImportResult'
+        '403':
+          description: Authentication required for MCP import or completed setup, or an owner session required (error_code=owner_session_required)
+        '409':
+          description: Radio-bearing import conflicts with pending native radio settings; success=false and error_code=pending_radio_configuration.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '500':
+          description: Configuration could not be persisted; saved=false
 
   /identity_export:
     get:
@@ -6184,6 +6503,391 @@ components:
                 type: string
                 enum: [unknown]
   schemas:
+    MCPActivityEntry:
+      type: object
+      additionalProperties: false
+      required: [id, created_at, updated_at, actor_id, actor_name, actor_verified, kind, tool, targets, summary, status, saved, applied, scheduled, restart_required, error_code, recording_state]
+      properties:
+        id:
+          type: integer
+          format: int64
+          minimum: 1
+        created_at:
+          type: number
+          description: Unix seconds at request admission, retaining fractional precision; recording_state reports durability.
+        updated_at:
+          type: number
+          description: Unix seconds of the captured metadata/outcome update, retaining fractional precision.
+        actor_id:
+          type: string
+          maxLength: 128
+          description: Verified dedicated grant identifier when actor_verified is true; otherwise the fixed unverified-client sentinel. Never a bearer secret.
+        actor_name:
+          type: string
+          maxLength: 128
+        actor_verified:
+          type: boolean
+        kind:
+          type: string
+          enum: [read, control, protocol, transport]
+        tool:
+          type: string
+          description: Fixed known operation label; unknown client-supplied names are never retained.
+          enum: [apply_radio_changes, get_neighbor_links, get_radio_capabilities, get_radio_configuration, get_radio_diagnostics, get_repeater_settings, get_repeater_status, get_sensor_readings, get_traffic_summary, http.connect, http.delete, http.get, http.head, http.options, http.other, http.patch, http.post, http.put, http.trace, mcp.cancelled, mcp.complete, mcp.discover, mcp.initialize, mcp.initialized, mcp.invalid_request, mcp.logging_level, mcp.ping, mcp.progress, mcp.prompts_get, mcp.prompts_list, mcp.resource_templates_list, mcp.resources_list, mcp.resources_read, mcp.resources_subscribe, mcp.resources_unsubscribe, mcp.response, mcp.roots_changed, mcp.tools_list, mcp.unknown_method, mcp.unknown_tool, preview_radio_changes, query_packets, restart_repeater, send_advert, set_duty_cycle, set_repeater_mode, update_radio_settings, update_repeater_settings]
+        targets:
+          type: array
+          maxItems: 32
+          items:
+            type: string
+            maxLength: 128
+        summary:
+          type: array
+          items:
+            type: string
+        status:
+          type: string
+          enum: [completed, applied, saved, accepted, scheduled, rejected, failed, unknown]
+        saved:
+          type: boolean
+          nullable: true
+        applied:
+          type: boolean
+          nullable: true
+        scheduled:
+          type: boolean
+          nullable: true
+        restart_required:
+          type: boolean
+        error_code:
+          type: string
+          nullable: true
+        recording_state:
+          type: string
+          enum: [pending, durable, uncertain]
+          description: Durability of every field in this displayed row; pending activity is visible in bounded RAM and may be lost on power loss.
+    MCPActivityResponse:
+      type: object
+      additionalProperties: false
+      required: [success, data]
+      properties:
+        success:
+          type: boolean
+        data:
+          type: object
+          additionalProperties: false
+          required: [entries, has_more, next_before_id, recording]
+          properties:
+            recording:
+              type: object
+              additionalProperties: false
+              required: [available, unconfirmed_requests, basis]
+              description: In-memory recording evidence for this listener lifetime, not a guarantee of lossless history. Null availability means no observation; the count includes failed admission or unconfirmed final writes and resets with the listener.
+              properties:
+                available:
+                  type: boolean
+                  nullable: true
+                unconfirmed_requests:
+                  type: integer
+                  minimum: 0
+                  maximum: 2147483647
+                basis:
+                  type: string
+                  enum: [current-listener]
+                buffered:
+                  type: boolean
+                  enum: [true]
+                  description: Present only while an owned buffering listener exists; owner GET never starts a writer.
+                pending_requests:
+                  type: integer
+                  minimum: 0
+                  maximum: 256
+                flush_interval_seconds:
+                  type: number
+                  minimum: 0
+                  description: Healthy oldest-dirty flush target, not a hard power-loss bound.
+                oldest_pending_age_seconds:
+                  type: number
+                  minimum: 0
+                failure_code:
+                  type: string
+                  nullable: true
+                  enum: [temporarily_unavailable, state_invalid, null]
+                generation:
+                  type: string
+                  maxLength: 128
+                  description: Nonsecret listener-buffer generation; discard pending pages/cursors when it changes.
+            entries:
+              type: array
+              maxItems: 50
+              items:
+                $ref: '#/components/schemas/MCPActivityEntry'
+            has_more:
+              type: boolean
+            next_before_id:
+              type: integer
+              format: int64
+              minimum: 1
+              nullable: true
+
+    MCPAgentToken:
+      type: object
+      additionalProperties: false
+      required: [id, name, access, scope, created_at, expires_at, last_used_at]
+      properties:
+        id:
+          type: string
+        name:
+          type: string
+          maxLength: 128
+        access:
+          type: string
+          enum: [read_only, read_write]
+        scope:
+          type: string
+          enum: ['openhop:read', 'openhop:read openhop:write']
+        created_at:
+          type: number
+          format: double
+          description: UTC Unix seconds; fractional precision is valid
+        expires_at:
+          type: number
+          format: double
+          description: UTC Unix seconds
+        last_used_at:
+          type: number
+          format: double
+          nullable: true
+          description: UTC Unix seconds, or null before first use
+    MCPRuntime:
+      type: object
+      required: [state, reason, effective_endpoint, restart_required]
+      properties:
+        state:
+          type: string
+          enum: [disabled, starting, running, failed, stopping, stopped, unavailable]
+        reason:
+          type: string
+        effective_endpoint:
+          type: string
+          nullable: true
+        restart_required:
+          type: boolean
+    MCPSettings:
+      type: object
+      additionalProperties: false
+      description: Safe desired-state settings from YAML. Enablement remains YAML-only. The owner connection editor can save only host/public_url and requires restart. Raw agent tokens are runtime state, never configuration fields.
+      properties:
+        enabled:
+          type: boolean
+          default: false
+        host:
+          type: string
+          default: '0.0.0.0'
+          description: Native listener bind address; MCP enforces local-network socket-peer admission
+        port:
+          type: integer
+          minimum: 1
+          maximum: 65535
+          default: 8001
+        path:
+          type: string
+          default: /mcp
+        public_url:
+          type: string
+          maxLength: 2048
+          default: ''
+          description: Optional canonical agent-reachable MCP URL override. Empty means automatic local-LAN detection at startup; runtime.effective_endpoint is the current usable URL. The setting name does not imply public hosting.
+        additional_lan_cidrs:
+          type: array
+          maxItems: 64
+          default: []
+          items:
+            type: string
+          description: Optional extra actual LAN socket-peer prefixes; IPv4 /8-/32 or IPv6 /16-/128, excluding unspecified/multicast networks. Built-in private, loopback and CGNAT ranges are already admitted. Not a WAN forwarding allowance.
+        allowed_origins:
+          type: array
+          maxItems: 64
+          default: []
+          items:
+            type: string
+        permissions:
+          $ref: '#/components/schemas/MCPPermissionsConfig'
+        limits:
+          $ref: '#/components/schemas/MCPLimitsConfig'
+    MCPSettingsResponse:
+      type: object
+      required: [success, data]
+      properties:
+        success:
+          type: boolean
+        data:
+          type: object
+          required: [settings, runtime]
+          properties:
+            settings:
+              $ref: '#/components/schemas/MCPSettings'
+            runtime:
+              $ref: '#/components/schemas/MCPRuntime'
+
+
+    MCPConnectionSaveResponse:
+      type: object
+      required: [success, data]
+      properties:
+        success:
+          type: boolean
+        error:
+          type: string
+        error_code:
+          type: string
+        data:
+          type: object
+          required: [settings, runtime, saved]
+          properties:
+            settings:
+              $ref: '#/components/schemas/MCPSettings'
+            runtime:
+              $ref: '#/components/schemas/MCPRuntime'
+            saved:
+              type: boolean
+              description: Known persistence, not proof that a service restart occurred. Can be true in a save_unconfirmed error result.
+
+    ConfigImportRequest:
+      type: object
+      required: [config]
+      properties:
+        config:
+          type: object
+          minProperties: 1
+          additionalProperties: true
+          description: Supported sections merge shallowly; nested MCP permissions/limits mappings replace their previous mappings.
+          properties:
+            mcp:
+              $ref: '#/components/schemas/MCPConfig'
+        restart_after:
+          type: boolean
+          default: false
+          description: Legacy request field; does not automatically restart MCP. Inspect restart_required and restart explicitly.
+
+    ConfigImportResult:
+      type: object
+      required: [success]
+      properties:
+        success:
+          type: boolean
+        saved:
+          type: boolean
+        message:
+          type: string
+        error:
+          type: string
+          description: MCP validation exposes only a safe field/rule diagnostic.
+        error_code:
+          type: string
+          description: Stable invalid_mcp_* field code for MCP validation failures.
+        sections_updated:
+          type: array
+          items:
+            type: string
+        restart_required:
+          type: boolean
+          description: True for imported MCP settings; saved desired state is not applied to the running listener.
+
+    MCPHealth:
+      type: object
+      additionalProperties: false
+      required: [enabled, state, reason, effective_endpoint, capability_groups]
+      description: Safe loaded-YAML opt-in plus optional-listener lifecycle and effective validated endpoint/groups. No credentials or raw exceptions.
+      properties:
+        enabled:
+          type: boolean
+          default: false
+          description: True only when mcp.enabled is explicitly true in the loaded YAML configuration. Controls WebUI tab visibility independently of listener readiness.
+        state:
+          type: string
+          enum: [disabled, starting, running, failed, stopping, stopped]
+        reason:
+          type: string
+          enum: [disabled, starting, ready, invalid_config, missing_dependency, startup_failed, bind_failed, auth_state_unavailable, listener_failed, listener_stopped, startup_cancelled, resource_close_failed, stopping, stopped]
+        effective_endpoint:
+          type: string
+          nullable: true
+          description: Validated agent connection URL of the currently running listener, automatically resolved or explicitly overridden; null otherwise.
+        capability_groups:
+          type: array
+          maxItems: 1
+          items:
+            type: string
+            enum: [monitoring]
+
+    MCPConfig:
+      $ref: '#/components/schemas/MCPSettings'
+
+    MCPPermissionsConfig:
+      type: object
+      additionalProperties: false
+      properties:
+        monitoring:
+          type: boolean
+          default: true
+          description: Enables authenticated MCP tool admission. Write tools additionally require a Read/write token.
+
+    MCPLimitsConfig:
+      type: object
+      additionalProperties: false
+      properties:
+        max_concurrent_calls:
+          type: integer
+          minimum: 1
+          maximum: 32
+          default: 4
+        max_pending_calls:
+          type: integer
+          minimum: 0
+          maximum: 128
+          default: 4
+        request_timeout_seconds:
+          type: integer
+          minimum: 1
+          maximum: 120
+          default: 15
+        auth_request_timeout_seconds:
+          type: integer
+          minimum: 1
+          maximum: 60
+          default: 8
+        max_concurrent_auth_requests:
+          type: integer
+          minimum: 1
+          maximum: 32
+          default: 4
+        max_agent_tokens:
+          type: integer
+          minimum: 1
+          maximum: 4096
+          default: 128
+        max_rows:
+          type: integer
+          minimum: 1
+          maximum: 200
+          default: 200
+          description: Hard release ceiling for returned monitoring rows.
+        max_history_hours:
+          type: integer
+          minimum: 1
+          maximum: 168
+          default: 168
+          description: Maximum query duration, not a guarantee of retained history.
+        max_request_bytes:
+          type: integer
+          minimum: 1024
+          maximum: 1048576
+          default: 65536
+        max_response_bytes:
+          type: integer
+          minimum: 1024
+          maximum: 1048576
+          default: 65536
     ReleaseNotes:
       type: object
       required: [schema_version, id, version, core_version, content, contributors, changelog_url]
@@ -6627,6 +7331,10 @@ components:
         error:
           type: string
           description: Error message
+
+        error_code:
+          type: string
+          description: Optional stable machine-readable error code
 
     NeighborScopeRecord:
       type: object

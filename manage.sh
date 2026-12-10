@@ -73,11 +73,18 @@ determine_package_source() {
 
 build_package_requirement() {
     local package_source=$1
+    # [hardware] also carries MCP for older WebUI updaters. The Linux base
+    # dependency already selects Core hardware, so omit extras for SDK-free use.
+    local suffix=""
+
+    if [[ "${OPENHOP_INSTALL_MCP:-1}" == "1" ]]; then
+        suffix="[hardware,mcp]"
+    fi
 
     if [[ "$package_source" == git+* ]]; then
-        printf '%s\n' "${PACKAGE_DIST_NAME}[hardware] @ ${package_source}"
+        printf '%s\n' "${PACKAGE_DIST_NAME}${suffix} @ ${package_source}"
     else
-        printf '%s\n' "${package_source}[hardware]"
+        printf '%s\n' "${package_source}${suffix}"
     fi
 }
 
@@ -872,7 +879,7 @@ fi
 if "$VENV_PYTHON" -I -m pip install \
     --upgrade \
     --no-cache-dir \
-    "openhop_repeater[hardware] @ git+https://github.com/openhop-dev/openhop_repeater.git@${CHANNEL}"; then
+    "openhop_repeater[hardware,mcp] @ git+https://github.com/openhop-dev/openhop_repeater.git@${CHANNEL}"; then
     # Use the just-installed distribution, never a caller checkout or cwd.
     PLUGIN_UNIT=$("$VENV_PYTHON" -I -c 'from importlib.metadata import distribution; print(distribution("openhop_repeater").locate_file("repeater/plugins/openhop-plugin-manager.service"))')
     if [[ -f "$PLUGIN_UNIT" ]]; then
@@ -1423,7 +1430,7 @@ fi
 if "$VENV_PYTHON" -I -m pip install \
     --upgrade \
     --no-cache-dir \
-    "openhop_repeater[hardware] @ git+https://github.com/openhop-dev/openhop_repeater.git@${CHANNEL}"; then
+    "openhop_repeater[hardware,mcp] @ git+https://github.com/openhop-dev/openhop_repeater.git@${CHANNEL}"; then
     # Use the just-installed distribution, never a caller checkout or cwd.
     PLUGIN_UNIT=$("$VENV_PYTHON" -I -c 'from importlib.metadata import distribution; print(distribution("openhop_repeater").locate_file("repeater/plugins/openhop-plugin-manager.service"))')
     if [[ -f "$PLUGIN_UNIT" ]]; then

@@ -296,14 +296,15 @@ def test_refresh_paths(cp_ctx):
     out = json.loads(auth.refresh().decode())
     assert out["success"] is True  # falls back to payload client_id
 
-    # api token path
+    # An API key is a valid Web API credential but must never mint a session JWT.
     _req, _resp, cfg = cp_ctx(
         method="POST", headers={"X-API-Key": "k"}, body=json.dumps({"client_id": "z"}).encode()
     )
     cfg["jwt_handler"] = _jwt_handler(ok=False)
     cfg["token_manager"] = _token_mgr()
     out = json.loads(auth.refresh().decode())
-    assert out["success"] is True
+    assert out["success"] is False and "token" not in out
+    assert cherrypy.response.status == 401
 
 
 def test_change_password_paths(cp_ctx):

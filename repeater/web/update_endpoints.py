@@ -1075,7 +1075,7 @@ def _do_install() -> None:
         # Remove stale source trees that could shadow the venv package
         _cleanup_stale_source_trees()
 
-        install_spec = f"openhop_repeater[hardware] @ git+https://github.com/{GITHUB_OWNER}/{GITHUB_REPO}.git@{channel}"
+        install_spec = f"openhop_repeater[hardware,mcp] @ git+https://github.com/{GITHUB_OWNER}/{GITHUB_REPO}.git@{channel}"
         _state.append_line("[pyMC updater] Running as root – venv pip install")
         _state.append_line(f"[pyMC updater] Target: {install_spec}")
         cmd = [

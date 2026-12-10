@@ -2,145 +2,23 @@
 Authentication endpoints for login and token management
 """
 
-import hashlib
+import copy
 import logging
-import math
-import threading
-import time
 
 import cherrypy
 
+from repeater.authentication import (
+    LocalAuthentication,
+    _LoginThrottle as _LoginThrottle,  # Public compatibility re-export.
+    admin_credential_state,
+    get_local_authentication,
+)
+from repeater.config_manager import ConfigManager, _CONFIG_WRITE_LOCK
 from repeater.passwords import password_matches
 
 from .auth.middleware import require_auth
 
 logger = logging.getLogger(__name__)
-
-_MIN_ADMIN_PASSWORD_LEN = 8
-
-
-class _LoginThrottle:
-    """In-memory login throttle with exponential backoff."""
-
-    def __init__(
-        self,
-        per_ip_threshold: int = 5,
-        per_user_threshold: int = 5,
-        global_threshold: int = 20,
-        base_backoff_sec: int = 1,
-        max_backoff_sec: int = 60,
-        window_sec: int = 300,
-        time_fn=None,
-    ):
-        self.per_ip_threshold = per_ip_threshold
-        self.per_user_threshold = per_user_threshold
-        self.global_threshold = global_threshold
-        self.base_backoff_sec = base_backoff_sec
-        self.max_backoff_sec = max_backoff_sec
-        self.window_sec = window_sec
-        self.max_states = 4096
-        self._time_fn = time_fn or time.monotonic
-        self._lock = threading.Lock()
-        self._ip_states = {}
-        self._user_states = {}
-        self._global_state = {"failures": 0, "last_failure": 0.0, "blocked_until": 0.0}
-
-    @staticmethod
-    def _keys(client_ip: str, username: str) -> tuple[bytes, bytes]:
-        # Fixed-size digests also bound storage for oversized attacker input.
-        user_key = hashlib.sha256(
-            ((username or "").strip().lower() or "<unknown>").encode("utf-8")
-        ).digest()
-        ip_key = hashlib.sha256((client_ip or "<unknown>").encode("utf-8")).digest()
-        return ip_key, user_key
-
-    def _state(self, bucket: dict, key: bytes):
-        if key not in bucket:
-            bucket[key] = {"failures": 0, "last_failure": 0.0, "blocked_until": 0.0}
-        return bucket[key]
-
-    def _maybe_decay(self, state: dict, now: float) -> None:
-        last = state.get("last_failure", 0.0)
-        if (now - last) > self.window_sec and state.get("blocked_until", 0.0) <= now:
-            state["failures"] = 0
-            state["blocked_until"] = 0.0
-
-    def _record_failure(self, state: dict, threshold: int, now: float) -> None:
-        self._maybe_decay(state, now)
-        state["failures"] = int(state.get("failures", 0)) + 1
-        state["last_failure"] = now
-        if state["failures"] >= threshold:
-            exponent = state["failures"] - threshold
-            delay = min(self.max_backoff_sec, self.base_backoff_sec * (2**exponent))
-            state["blocked_until"] = max(float(state.get("blocked_until", 0.0)), now + delay)
-
-    def _retry_after(self, state: dict, now: float) -> int:
-        self._maybe_decay(state, now)
-        blocked_until = float(state.get("blocked_until", 0.0))
-        if blocked_until <= now:
-            return 0
-        return max(1, math.ceil(blocked_until - now))
-
-    def _get_retry_after(self, ip_key: bytes, user_key: bytes, now: float) -> int:
-        # Rejected requests must not allocate attacker-controlled keys.
-        global_retry = self._retry_after(self._global_state, now)
-        if global_retry:
-            return global_retry
-        for bucket in (self._ip_states, self._user_states):
-            expired = [
-                key
-                for key, state in bucket.items()
-                if now - state["last_failure"] > self.window_sec and state["blocked_until"] <= now
-            ]
-            for key in expired:
-                del bucket[key]
-        retry = 0
-        for bucket, key in ((self._ip_states, ip_key), (self._user_states, user_key)):
-            if key in bucket:
-                retry = max(retry, self._retry_after(bucket[key], now))
-            elif len(bucket) >= self.max_states:
-                # Fail closed until space expires; evicting active failures would
-                # let a rotating-key attacker reset another client's backoff.
-                expires = min(
-                    max(state["last_failure"] + self.window_sec, state["blocked_until"])
-                    for state in bucket.values()
-                )
-                retry = max(retry, max(1, math.ceil(expires - now)))
-        return retry
-
-    def get_retry_after(self, client_ip: str, username: str) -> int:
-        now = self._time_fn()
-        ip_key, user_key = self._keys(client_ip, username)
-        with self._lock:
-            return self._get_retry_after(ip_key, user_key, now)
-
-    def register_failure(self, client_ip: str, username: str) -> int:
-        now = self._time_fn()
-        ip_key, user_key = self._keys(client_ip, username)
-        with self._lock:
-            # Recheck under the lock: other requests may have filled or blocked
-            # the store while this request was validating credentials.
-            retry = self._get_retry_after(ip_key, user_key, now)
-            if retry:
-                return retry
-            self._record_failure(self._state(self._ip_states, ip_key), self.per_ip_threshold, now)
-            self._record_failure(
-                self._state(self._user_states, user_key), self.per_user_threshold, now
-            )
-            self._record_failure(self._global_state, self.global_threshold, now)
-            ip_retry = self._retry_after(self._state(self._ip_states, ip_key), now)
-            user_retry = self._retry_after(self._state(self._user_states, user_key), now)
-            global_retry = self._retry_after(self._global_state, now)
-            return max(ip_retry, user_retry, global_retry)
-
-    def register_success(self, client_ip: str, username: str) -> None:
-        ip_key, user_key = self._keys(client_ip, username)
-        with self._lock:
-            self._ip_states.pop(ip_key, None)
-            self._user_states.pop(user_key, None)
-            # So one successful login doesn't hide broad abuse patterns, keep global
-            # state but soften it.
-            self._global_state["failures"] = max(0, int(self._global_state.get("failures", 0)) - 1)
 
 
 class AuthAPIEndpoints:
@@ -271,17 +149,28 @@ class AuthEndpoints:
         self.jwt_handler = jwt_handler
         self.token_manager = token_manager
         self.config_manager = config_manager
-        self._login_throttle = login_throttle or _LoginThrottle()
+        self.local_authentication = (
+            LocalAuthentication(config, login_throttle)
+            if login_throttle is not None
+            else get_local_authentication(config)
+        )
+        self._login_throttle = self.local_authentication.throttle
+
+    def _credential_state(self):
+        with _CONFIG_WRITE_LOCK:
+            return admin_credential_state(self.config)
+
+    def _create_current_jwt(self, handler, username, client_id, credential):
+        # Verification may overlap a committed rotation. Recheck and issue under
+        # the writer's lock so old authority cannot acquire the replacement epoch.
+        with _CONFIG_WRITE_LOCK:
+            if admin_credential_state(self.config) != credential:
+                return None
+            return handler.create_jwt(username, client_id)
 
     @staticmethod
     def _get_request_ip() -> str:
-        """Extract client IP for login throttling/auditing."""
-        xff = cherrypy.request.headers.get("X-Forwarded-For", "")
-        if xff:
-            first = xff.split(",", 1)[0].strip()
-            if first:
-                return first
-
+        """Use the socket peer; untrusted forwarded headers cannot reset backoff."""
         remote = getattr(cherrypy.request, "remote", None)
         if remote and getattr(remote, "ip", None):
             return str(remote.ip)
@@ -310,10 +199,15 @@ class AuthEndpoints:
 
             body = cherrypy.request.body.read().decode("utf-8")
             data = json.loads(body) if body else {}
+            if not isinstance(data, dict):
+                data = {}
 
-            username = data.get("username", "").strip()
+            username = data.get("username", "")
             password = data.get("password", "")
-            client_id = data.get("client_id", "").strip()
+            client_id = data.get("client_id", "")
+            username = username.strip() if type(username) is str else ""
+            password = password if type(password) is str else ""
+            client_id = client_id.strip() if type(client_id) is str else ""
             client_ip = self._get_request_ip()
 
             if not username or not password or not client_id:
@@ -324,7 +218,10 @@ class AuthEndpoints:
                     }
                 ).encode("utf-8")
 
-            retry_after = self._login_throttle.get_retry_after(client_ip, username)
+            with _CONFIG_WRITE_LOCK:
+                credential = self._credential_state()
+                result = self.local_authentication.authenticate(username, password, client_ip)
+            retry_after = result.retry_after
             if retry_after > 0:
                 cherrypy.response.status = 429
                 cherrypy.response.headers["Retry-After"] = str(retry_after)
@@ -342,14 +239,8 @@ class AuthEndpoints:
                     }
                 ).encode("utf-8")
 
-            # Validate credentials against config
-            # Check if username is 'admin' and password matches config
-            repeater_config = self.config.get("repeater", {})
-            security_config = repeater_config.get("security", {})
-            config_password = security_config.get("admin_password", "")
-
-            # Don't allow login with empty or unconfigured password
-            if not config_password:
+            # The shared service owns credential verification and throttling.
+            if not result.configured:
                 logger.warning("Login attempt rejected - password not configured")
                 return json.dumps(
                     {
@@ -358,16 +249,14 @@ class AuthEndpoints:
                     }
                 ).encode("utf-8")
 
-            if len(config_password) < _MIN_ADMIN_PASSWORD_LEN:
-                logger.warning(
-                    "Weak admin password configured (len=%s). Login remains allowed for compatibility.",
-                    len(config_password),
-                )
-
-            if username == "admin" and password_matches(password, config_password):
-                self._login_throttle.register_success(client_ip, username)
-                # Create JWT token
-                token = self.jwt_handler.create_jwt(username, client_id)
+            if result.authenticated:
+                # Only the web adapter creates JWTs; these are not MCP tokens.
+                token = self._create_current_jwt(self.jwt_handler, username, client_id, credential)
+                if token is None:
+                    cherrypy.response.status = 401
+                    return json.dumps(
+                        {"success": False, "error": "Admin credentials changed. Log in again."}
+                    ).encode("utf-8")
 
                 logger.info(
                     "Successful login for user '%s' from client '%s...' ip=%s",
@@ -385,24 +274,6 @@ class AuthEndpoints:
                     }
                 ).encode("utf-8")
             else:
-                retry_after = self._login_throttle.register_failure(client_ip, username)
-                if retry_after > 0:
-                    cherrypy.response.status = 429
-                    cherrypy.response.headers["Retry-After"] = str(retry_after)
-                    logger.warning(
-                        "Failed login attempt throttled for user '%s' from %s (retry_after=%ss)",
-                        username,
-                        client_ip,
-                        retry_after,
-                    )
-                    return json.dumps(
-                        {
-                            "success": False,
-                            "error": "Too many login attempts. Please wait and try again.",
-                            "retry_after": retry_after,
-                        }
-                    ).encode("utf-8")
-
                 cherrypy.response.status = 401
                 logger.warning("Failed login attempt for user '%s' from %s", username, client_ip)
 
@@ -443,40 +314,24 @@ class AuthEndpoints:
         try:
             import json
 
-            # Manual authentication check (can't use @require_auth since we need to handle OPTIONS)
+            # Manual authentication check (can't use @require_auth since we need to handle OPTIONS).
+            # Only an existing Web session may be extended. An API key must never
+            # mint a JWT: /api/mcp/* treats a header JWT as the password-holding owner.
             auth_header = cherrypy.request.headers.get("Authorization", "")
-            api_key = cherrypy.request.headers.get("X-API-Key", "")
-
             jwt_handler = cherrypy.config.get("jwt_handler")
-            token_manager = cherrypy.config.get("token_manager")
+            with _CONFIG_WRITE_LOCK:
+                credential = self._credential_state()
+                payload = None
+                if jwt_handler and auth_header.startswith("Bearer "):
+                    payload = jwt_handler.verify_jwt(auth_header[7:])
 
-            user_info = None
-
-            # Check JWT first
-            if auth_header.startswith("Bearer "):
-                token = auth_header[7:]
-                payload = jwt_handler.verify_jwt(token)
-                if payload:
-                    user_info = {
-                        "username": payload["sub"],
-                        "client_id": payload.get("client_id"),
-                        "auth_method": "jwt",
-                    }
-
-            # Check API token
-            if not user_info and api_key:
-                token_data = token_manager.verify_token(api_key)
-                if token_data:
-                    user_info = {
-                        "username": "admin",
-                        "token_id": token_data["id"],
-                        "auth_method": "api_token",
-                    }
-
-            if not user_info:
+            if not payload:
+                cherrypy.response.status = 401
                 return json.dumps(
-                    {"success": False, "error": "Unauthorized - Valid JWT or API token required"}
+                    {"success": False, "error": "Unauthorized - Valid session token required"}
                 ).encode("utf-8")
+
+            user_info = {"username": payload["sub"], "client_id": payload.get("client_id")}
 
             # Parse request body
             body = cherrypy.request.body.read().decode("utf-8")
@@ -490,7 +345,14 @@ class AuthEndpoints:
                 )
 
             # Create new JWT token (refreshes expiry time)
-            new_token = self.jwt_handler.create_jwt(user_info["username"], client_id)
+            new_token = self._create_current_jwt(
+                self.jwt_handler, user_info["username"], client_id, credential
+            )
+            if new_token is None:
+                cherrypy.response.status = 401
+                return json.dumps(
+                    {"success": False, "error": "Admin credentials changed. Log in again."}
+                ).encode("utf-8")
 
             logger.info(
                 f"Token refreshed for user '{user_info['username']}' from client '{client_id[:8]}...'"
@@ -597,7 +459,8 @@ class AuthEndpoints:
                     {"success": False, "error": "New password must be at least 8 characters long"}
                 ).encode("utf-8")
 
-            # Verify current password
+            # Verify current password against one committed credential state.
+            credential = self._credential_state()
             repeater_config = self.config.get("repeater", {})
             security_config = repeater_config.get("security", {})
             config_password = security_config.get("admin_password", "")
@@ -614,34 +477,47 @@ class AuthEndpoints:
                     {"success": False, "error": "Current password is incorrect"}
                 ).encode("utf-8")
 
-            # Update password in config
-            if "repeater" not in self.config:
-                self.config["repeater"] = {}
-            if "security" not in self.config["repeater"]:
-                self.config["repeater"]["security"] = {}
-
-            self.config["repeater"]["security"]["admin_password"] = new_password
-
-            # Save to config file using ConfigManager
-            if self.config_manager:
-                if self.config_manager.save_to_file():
-                    logger.info(f"Admin password changed successfully by user {user['username']}")
-                    return json.dumps(
-                        {
-                            "success": True,
-                            "message": "Password changed successfully. Please log in again with your new password.",
-                        }
-                    ).encode("utf-8")
-                else:
-                    cherrypy.response.status = 500
-                    return json.dumps(
-                        {"success": False, "error": "Failed to save password to config file"}
-                    ).encode("utf-8")
-            else:
+            if not self.config_manager:
                 cherrypy.response.status = 500
                 return json.dumps(
                     {"success": False, "error": "Config manager not available"}
                 ).encode("utf-8")
+
+            with _CONFIG_WRITE_LOCK:
+                if admin_credential_state(self.config) != credential:
+                    cherrypy.response.status = 401
+                    return json.dumps(
+                        {"success": False, "error": "Admin credentials changed. Log in again."}
+                    ).encode("utf-8")
+                if isinstance(self.config_manager, ConfigManager):
+                    security = copy.deepcopy(security_config)
+                    security["admin_password"] = new_password
+                    result = self.config_manager.update_and_save(
+                        {"repeater": {"security": security}},
+                        live_update=True,
+                        live_update_sections=["repeater"],
+                    )
+                    saved = result.get("saved") is True
+                else:
+                    saved = False
+                    security_config["admin_password"] = new_password
+                    try:
+                        saved = self.config_manager.save_to_file()
+                    finally:
+                        if not saved:
+                            security_config["admin_password"] = config_password
+            if not saved:
+                cherrypy.response.status = 500
+                return json.dumps(
+                    {"success": False, "error": "Failed to save password to config file"}
+                ).encode("utf-8")
+            logger.info(f"Admin password changed successfully by user {user['username']}")
+            return json.dumps(
+                {
+                    "success": True,
+                    "message": "Password changed successfully. Please log in again with your new password.",
+                }
+            ).encode("utf-8")
 
         except Exception as e:
             logger.error(f"Password change error: {e}")

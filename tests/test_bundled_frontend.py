@@ -52,6 +52,16 @@ def test_bundle_includes_the_radio_front_end_controls():
         assert label in javascript
 
 
+def test_bundle_includes_native_mcp_token_management_and_activity():
+    # Packaging coverage: reject a refresh from a UI without the native MCP page.
+    # This does not substitute for the standalone UI's behavioral/auth tests.
+    javascript = reachable_javascript(BUNDLE)
+    for endpoint in ("/mcp/settings", "/mcp/create_token", "/mcp/revoke_token", "/mcp/activity"):
+        assert endpoint in javascript
+    for label in ("Connection URL", "Agent activity", "Read-only", "Read/write"):
+        assert label in javascript
+
+
 def test_bundle_has_verifiable_source_and_file_manifest():
     result = subprocess.run(
         [sys.executable, str(ROOT / "scripts/check_frontend_bundle.py")],
