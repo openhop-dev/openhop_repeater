@@ -5,6 +5,9 @@ services:
     restart: unless-stopped
     ports:
       - 8000:8000
+      # Optional native MCP; no application listener until mcp.enabled is true.
+      # Keep this port on a trusted LAN only. See docs/mcp.md for bridge-mode URLs.
+      - 8001:8001
     devices:
       # SPI DEVICES (Your path may differ)
       - /dev/spidev0.0

@@ -56,6 +56,7 @@ class CompanionFrameServer(_BaseFrameServer):
             control_handler=control_handler,
         )
         self.sqlite_handler = sqlite_handler
+        self._pending_message_writes: set[asyncio.Future] = set()
         self.batt_getter = batt_getter
         self.storage_dir = storage_dir
 
@@ -125,19 +126,25 @@ class CompanionFrameServer(_BaseFrameServer):
         if retention == 0:
             self._remove_queue_entry(queue_entry)
             return
-        persisted = await asyncio.to_thread(
-            self.sqlite_handler.companion_push_message,
-            self.companion_hash,
-            msg_dict,
-            retention,
-        )
-        if persisted:
-            self._remove_queue_entry(queue_entry)
-        else:
-            logger.debug(
-                "Companion %s: retaining message in memory after SQLite queue rejection",
+        pending = asyncio.get_running_loop().create_future()
+        self._pending_message_writes.add(pending)
+        try:
+            persisted = await asyncio.to_thread(
+                self.sqlite_handler.companion_push_message,
                 self.companion_hash,
+                msg_dict,
+                retention,
             )
+            if persisted:
+                self._remove_queue_entry(queue_entry)
+            else:
+                logger.debug(
+                    "Companion %s: retaining message in memory after SQLite queue rejection",
+                    self.companion_hash,
+                )
+        finally:
+            self._pending_message_writes.remove(pending)
+            pending.set_result(None)
 
     def _remove_queue_entry(self, queue_entry) -> None:
         """Remove exactly the persisted entry from the bridge queue by identity.
@@ -186,6 +193,11 @@ class CompanionFrameServer(_BaseFrameServer):
 
     async def _cmd_sync_next_message(self, data: bytes) -> None:
         """Sync next message; run persistence read in thread so SQLite does not block."""
+        # Finish each RAM-to-SQLite handoff before consuming either copy. Recheck
+        # for writes started while waiting; asyncio.wait does not cancel writers
+        # if the client disconnects and its sync request is cancelled.
+        while self._pending_message_writes:
+            await asyncio.wait(self._pending_message_writes)
         msg = self.bridge.sync_next_message()
         if msg is None:
             msg = await asyncio.to_thread(self._sync_next_from_persistence)

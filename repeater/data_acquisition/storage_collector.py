@@ -54,12 +54,12 @@ class StorageCollector:
         self.rrd_enabled = bool(metrics_config.get("rrd_enabled", True))
 
         # Dedicated single writer thread for all blocking storage work (the SQLite
-        # write, the cumulative-counts aggregate, RRD updates, and network
-        # publishing). This keeps that work off the asyncio event loop, which it
-        # was previously stalling for seconds per packet on a busy mesh — starving
-        # every other coroutine (e.g. send_advert would time out). One worker
-        # preserves packet write ordering and reuses a single thread-local SQLite
-        # connection (no WAL writer contention, no connection fan-out).
+        # write, RRD updates, and network publishing). This keeps that work off
+        # the asyncio event loop, which it was previously stalling for seconds per
+        # packet on a busy mesh — starving every other coroutine (e.g. send_advert
+        # would time out). One worker preserves packet write ordering and reuses a
+        # single thread-local SQLite connection (no WAL writer contention, no
+        # connection fan-out).
         self._db_executor = concurrent.futures.ThreadPoolExecutor(
             max_workers=1, thread_name_prefix="storage-writer"
         )
@@ -198,7 +198,7 @@ class StorageCollector:
                 "queue_len": 0,
             }
 
-        uptime_secs = int(time.time() - self.repeater_handler.start_time)
+        uptime_secs = int(self.repeater_handler.uptime_seconds)
 
         # Get airtime stats -- the node's, not the default radio's channel, so
         # a bridge's stored history covers every radio it transmits on.
@@ -319,8 +319,8 @@ class StorageCollector:
     ):
         """Record a packet to storage and publish it.
 
-        All blocking work — the SQLite write, the cumulative-counts aggregate, the
-        RRD update, and network publishing — runs on the dedicated writer thread so
+        All blocking work — the SQLite write, the RRD update, and network
+        publishing — runs on the dedicated writer thread so
         it never blocks the asyncio event loop. Callers treat this as
         fire-and-forget (the previous synchronous version blocked the loop).
 
@@ -361,7 +361,7 @@ class StorageCollector:
     def _record_packet_blocking(
         self, packet_record: dict, skip_mqtt: bool, tx_egress: Optional[list] = None
     ):
-        """Store, aggregate, update metrics, and publish one packet (writer thread)."""
+        """Store, update metrics, and publish one packet (writer thread)."""
         packet_id = self.sqlite_handler.store_packet(packet_record)
         if packet_id is not None:
             packet_record["id"] = packet_id
@@ -371,8 +371,7 @@ class StorageCollector:
                 )
 
         if self.rrd_handler is not None:
-            cumulative_counts = self.sqlite_handler.get_cumulative_counts()
-            self.rrd_handler.update_packet_metrics(packet_record, cumulative_counts)
+            self.rrd_handler.update_packet_metrics(packet_record)
 
         self._publish_packet_sync(packet_record, skip_mqtt)
 
@@ -424,7 +423,7 @@ class StorageCollector:
         """
         system_stats: Dict[str, Any] = {
             "uptime_seconds": (
-                time.time() - self.repeater_handler.start_time if self.repeater_handler else 0
+                self.repeater_handler.uptime_seconds if self.repeater_handler else 0
             ),
             "mode": self.config.get("repeater", {}).get("mode", "forward"),
         }
@@ -653,6 +652,14 @@ class StorageCollector:
 
     def get_packet_stats(self, hours: int = 24, radio_profiles: Optional[list] = None) -> dict:
         return self.sqlite_handler.get_packet_stats(hours, radio_profiles=radio_profiles)
+
+    def query_packet_metadata(self, **kwargs) -> dict:
+        """Strict bounded metadata projection; do not route through legacy packet decoders."""
+        return self.sqlite_handler.query_packet_metadata(**kwargs)
+
+    def get_monitoring_traffic(self, **kwargs) -> dict:
+        """Strict uncached traffic transaction, owned by its calling worker."""
+        return self.sqlite_handler.get_monitoring_traffic(**kwargs)
 
     def get_recent_packets(self, limit: int = 100) -> list:
         return self.sqlite_handler.get_recent_packets(limit)

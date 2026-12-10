@@ -104,7 +104,9 @@ def test_explicit_false_marker_cannot_override_custom_password():
 
 def test_authenticated_restore_of_defaults_does_not_reopen_provisioning(api_env):
     api, path = api_env
+    # Replacing the admin password is an owner action: a header Web JWT session.
     cherrypy.request.user = {"username": "admin", "auth_type": "jwt"}
+    cherrypy.request.headers = {"Authorization": "Bearer synthetic-owner-session"}
     cherrypy.request.json = {
         "config": dict(make_config(password="admin123"), setup_completed=False)
     }

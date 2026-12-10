@@ -471,7 +471,18 @@ class PacketRouter:
                 # Use local_transmission=True to bypass forwarding logic
                 sent = await self.daemon.repeater_handler(packet, metadata, local_transmission=True)
             if not sent:
-                logger.warning("Injected packet failed local transmission")
+                mode = (self.daemon.config.get("repeater") or {}).get("mode", "forward")
+                if mode == "no_tx":
+                    # The engine refuses every local TX in no_tx mode. Say so, otherwise the
+                    # only symptom is a generic warning and companions that silently stop
+                    # reaching the mesh (the mode is persisted, so it survives restarts).
+                    logger.warning(
+                        "Injected packet not transmitted: repeater mode is 'no_tx' "
+                        "(all TX disabled, companions included). Set mode to "
+                        "'forward' or 'monitor' to transmit again."
+                    )
+                else:
+                    logger.warning("Injected packet failed local transmission")
                 return False
 
             # Mark so when this packet is dequeued we don't pass to engine again (avoid double-send / double-count)
@@ -589,7 +600,8 @@ class PacketRouter:
     async def _process_queue(self):
         while self.running:
             try:
-                packet = await asyncio.wait_for(self.queue.get(), timeout=0.1)
+                # stop() cancels this task, so an idle router can simply wait.
+                packet = await self.queue.get()
                 # Drop early if the in-flight cap is reached.  This is a last-resort
                 # safety valve — under normal operation LoRa airtime and the duty-cycle
                 # gate keep _in_flight well below _max_in_flight.
@@ -607,8 +619,6 @@ class PacketRouter:
                 task = asyncio.create_task(self._route_packet(packet))
                 self._route_tasks.add(task)
                 task.add_done_callback(self._on_route_done)
-            except asyncio.TimeoutError:
-                continue
             except Exception as e:
                 logger.error(f"Router error: {e}", exc_info=True)
 

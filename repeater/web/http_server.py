@@ -15,6 +15,7 @@ from typing import Callable, Optional
 import cherrypy
 import cherrypy_cors
 
+from repeater.authentication import admin_credential_state
 from repeater.config import resolve_storage_dir
 from repeater.data_acquisition import SQLiteHandler
 
@@ -626,7 +627,12 @@ class HTTPStatsServer:
 
         # Initialize JWT handler with configurable expiry (default 1 hour)
         jwt_expiry_minutes = security_config.get("jwt_expiry_minutes", 60)
-        self.jwt_handler = JWTHandler(jwt_secret, expiry_minutes=jwt_expiry_minutes)
+        self.jwt_handler = JWTHandler(
+            jwt_secret,
+            expiry_minutes=jwt_expiry_minutes,
+            # Read live so a committed password change ends every open session.
+            credential_state=lambda: admin_credential_state(self.config),
+        )
         logger.info(f"JWT handler initialized (token expiry: {jwt_expiry_minutes} minutes)")
 
         # Initialize API token manager

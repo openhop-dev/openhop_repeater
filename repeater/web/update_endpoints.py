@@ -6,6 +6,7 @@ SSE progress streaming, and release-channel switching.
 
 Endpoints (mounted at /api/update/):
     GET  /api/update/status        – current + latest version, channel, update state
+    GET  /api/update/release_notes – offline notes bundled with the installed release
     POST /api/update/check         – force a fresh GitHub version check
     POST /api/update/install       – start the upgrade in a background thread
     GET  /api/update/progress      – SSE stream of live install log lines
@@ -34,6 +35,7 @@ from urllib.parse import urlparse
 
 import cherrypy
 
+from repeater.release_notes import release_notes_response
 from repeater.service_utils import get_container_restart_message, is_buildroot, is_container
 
 logger = logging.getLogger("HTTPServer")
@@ -1073,7 +1075,7 @@ def _do_install() -> None:
         # Remove stale source trees that could shadow the venv package
         _cleanup_stale_source_trees()
 
-        install_spec = f"openhop_repeater[hardware] @ git+https://github.com/{GITHUB_OWNER}/{GITHUB_REPO}.git@{channel}"
+        install_spec = f"openhop_repeater[hardware,mcp] @ git+https://github.com/{GITHUB_OWNER}/{GITHUB_REPO}.git@{channel}"
         _state.append_line("[pyMC updater] Running as root – venv pip install")
         _state.append_line(f"[pyMC updater] Target: {install_spec}")
         cmd = [
@@ -1171,6 +1173,19 @@ class UpdateAPIEndpoints:
     def _err(msg: str, status: int = 400) -> dict:
         cherrypy.response.status = status
         return {"success": False, "error": str(msg)}
+
+    # ------------------------------------------------------------------ #
+    # GET /api/update/release_notes                                        #
+    # ------------------------------------------------------------------ #
+    @cherrypy.expose
+    @cherrypy.tools.json_out()
+    def release_notes(self, **kwargs):
+        if cherrypy.request.method == "OPTIONS":
+            return ""
+        if cherrypy.request.method != "GET":
+            cherrypy.response.headers["Allow"] = "GET, OPTIONS"
+            raise cherrypy.HTTPError(405)
+        return self._ok(release_notes_response())
 
     # ------------------------------------------------------------------ #
     # GET /api/update/status                                               #

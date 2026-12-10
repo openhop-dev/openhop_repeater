@@ -34,9 +34,14 @@ git -C "$UI_SOURCE" status --short
     npm run test:unit -- --run
     npm run build-only -- --outDir "$BACKEND/repeater/web/html"
 )
-python scripts/check_frontend_bundle.py --record-source "$UI_SOURCE"
+python scripts/check_frontend_bundle.py
 python -m pytest -q tests/test_bundled_frontend.py tests/test_native_updater_security.py
 ```
+
+Vite automatically recreates `frontend-build.json` after writing the complete
+bundle, for both `npm run build` and `npm run build-only`, including custom output
+directories. Local builds with uncommitted source are marked `dirty`; release
+verification rejects those until the UI source is committed and rebuilt.
 
 Vite empties the output directory. Use only the intended backend packaging tree,
 not another developer's checkout or a live installation. Review and include the

@@ -8,6 +8,7 @@ from collections import OrderedDict, deque
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from enum import Enum
+from itertools import islice
 from typing import Dict, Optional, Tuple
 
 from openhop_core.node.handlers.base import BaseHandler
@@ -44,6 +45,7 @@ from repeater.policy_engine import PolicyDecision, PolicyEngine
 logger = logging.getLogger("RepeaterHandler")
 
 NOISE_FLOOR_INTERVAL = 30.0  # seconds
+NOISE_OBSERVATION_LIMIT = 64
 
 LOOP_DETECT_OFF = "off"
 LOOP_DETECT_MINIMAL = "minimal"
@@ -242,6 +244,7 @@ class RepeaterHandler(BaseHandler):
         self.recent_packets = deque(maxlen=self.max_recent_packets)
         self._recent_hash_index = {}
         self.start_time = time.time()
+        self._start_monotonic = time.monotonic()
         # Flood/direct and duplicate counters (for GET_STATUS / firmware RepeaterStats)
         self.recv_flood_count = 0
         self.recv_direct_count = 0
@@ -270,6 +273,11 @@ class RepeaterHandler(BaseHandler):
         # radio's figure as it always has; this carries the others so a bridge's
         # sidebar curves all advance on the same beat.
         self._cached_noise_floor_by_radio: Dict[str, float] = {}
+        # Replace complete observations and the outer map, never their fields:
+        # cache-only readers must not pair one sample's value with another time.
+        # None identifies the legacy single-radio sampling path; Fabric keys
+        # remain loaded IDs even when the legacy sampler omits their labels.
+        self._cached_noise_floor_observations: Dict[Optional[str], dict] = {}
         # Radio hardware CRC counter per radio id (None on a single-radio node),
         # so each radio's delta is measured against its own last reading.
         self._crc_error_baselines: Dict[Optional[str], int] = {}
@@ -1056,7 +1064,9 @@ class RepeaterHandler(BaseHandler):
             "payload_length": len(payload) if payload else 0,
             "type": payload_type,
             "route": route_type,
-            "length": payload_len,
+            # The whole frame on air; the airtime charts charge it. The payload
+            # alone is payload_length.
+            "length": packet.get_raw_length() if hasattr(packet, "get_raw_length") else payload_len,
             "rssi": rssi,
             "snr": snr,
             "score": flood_rx_metrics(
@@ -2509,16 +2519,69 @@ class RepeaterHandler(BaseHandler):
             counts[radio_id] = int(getattr(radio, "crc_error_count", 0) or 0)
         return counts
 
+    def get_monitoring_status(self) -> dict:
+        """Fixed cached scalar projection; no hardware, database, histories or config export."""
+        section = self.config.get("repeater", {})
+        mode = section.get("mode", "forward")
+        if mode not in ("forward", "monitor", "no_tx"):
+            mode = "forward"
+        result = {"mode": mode, "uptime_seconds": max(0.0, self.uptime_seconds)}
+        for key in (
+            "rx_count",
+            "forwarded_count",
+            "dropped_count",
+            "recv_flood_count",
+            "recv_direct_count",
+            "sent_flood_count",
+            "sent_direct_count",
+            "flood_dup_count",
+            "direct_dup_count",
+        ):
+            value = getattr(self, key, None)
+            if type(value) is int and 0 <= value <= 2**63 - 1:
+                result[key] = value
+        budgets = getattr(self, "airtime_budgets", None)
+        if budgets is not None:
+            if not budgets._lock.acquire(timeout=0.05):
+                raise TimeoutError("airtime cache busy")
+            try:
+                # Lifetime scalar counters only: no rolling TX-history copy/scan,
+                # no get_stats() (which prunes ledgers), and a fixed channel bound.
+                tx, rx = budgets._retired_tx, budgets._retired_rx
+                for index, ledger in enumerate(budgets._ledgers.values()):
+                    if index >= 16:
+                        result["truncated"] = True
+                        break
+                    tx += ledger.total_airtime_ms
+                    rx += ledger.total_rx_airtime_ms
+                result["airtime"] = {"total_airtime_ms": tx, "total_rx_airtime_ms": rx}
+            finally:
+                budgets._lock.release()
+        return result
+
+    @property
+    def uptime_seconds(self) -> float:
+        """Elapsed runtime unaffected by wall-clock corrections."""
+        return time.monotonic() - self._start_monotonic
+
     def get_stats(self) -> dict:
         runtime_config = normalize_modem_config(self.config, warn=False)
         redact_modem_tokens_in_place(runtime_config)
 
-        uptime_seconds = time.time() - self.start_time
+        uptime_seconds = self.uptime_seconds
 
         # Get config sections
         repeater_config = self.config.get("repeater", {})
         duty_cycle_config = self.config.get("duty_cycle", {})
         delays_config = self.config.get("delays", {})
+
+        radio_config = dict(self.config.get("radio", {}) or {})
+        radio = getattr(self.dispatcher, "radio", None)
+        actual_power = getattr(radio, "tx_power_actual", None)
+        if isinstance(actual_power, int):
+            # This config snapshot also refills the settings editor. Preserve
+            # the requested value and expose the modem's report separately.
+            radio_config["tx_power_actual"] = actual_power
 
         max_airtime_ms = duty_cycle_config.get("max_airtime_per_minute", 3600)
         max_duty_cycle_percent = (max_airtime_ms / 60000) * 100  # 60000ms = 1 minute
@@ -2586,9 +2649,7 @@ class RepeaterHandler(BaseHandler):
                     "advert_penalty_box": repeater_config.get("advert_penalty_box", {}),
                     "advert_adaptive": repeater_config.get("advert_adaptive", {}),
                 },
-                "radio": self.config.get(
-                    "radio", {}
-                ),  # Read from live config, not cached radio_config
+                "radio": radio_config,
                 "radios": runtime_config.get("radios") or [],
                 "fabric": self.config.get("fabric") or {},
                 "radio_type": runtime_config.get("radio_type"),
@@ -2711,6 +2772,22 @@ class RepeaterHandler(BaseHandler):
 
         loop = asyncio.get_running_loop()
         sampled = self._sampling_radios()
+        fabric, ids = self._fabric_endpoints()
+        observation_ids = {radio_id: radio_id for radio_id, _ in sampled}
+        if fabric is not None and ids is not None and len(ids) < 2:
+            # The legacy sampler omits labels for a one-radio fabric. Its
+            # observation still belongs to that loaded ID, not to stale defaults.
+            observation_ids = {None: ids[0]} if ids else {}
+        elif fabric is None and (not self.dispatcher or self.dispatcher.radio is None):
+            observation_ids = {}
+        # Limit retained observation state only, not existing polling/storage.
+        observation_ids = dict(islice(observation_ids.items(), NOISE_OBSERVATION_LIMIT))
+        observed_ids = set(observation_ids.values())
+        self._cached_noise_floor_observations = {
+            identifier: observation
+            for identifier, observation in self._cached_noise_floor_observations.items()
+            if identifier in observed_ids
+        }
         # A radio that has left the fabric keeps no stale figure in /stats.
         live_ids = {radio_id for radio_id, _ in sampled if radio_id is not None}
         for retired in set(self._cached_noise_floor_by_radio) - live_ids:
@@ -2720,20 +2797,41 @@ class RepeaterHandler(BaseHandler):
             try:
                 # Run in executor so KISS modem's blocking _send_command (up to 5s timeout)
                 # does not block the event loop and hang the process / delay Ctrl+C.
-                noise_floor = await loop.run_in_executor(
-                    None, self._read_noise_floor_for, radio_id, radio
+                observation = await loop.run_in_executor(
+                    None, self._sample_noise_floor, radio_id, radio
                 )
-                if noise_floor is None:
+                if observation is None:
                     logger.debug("Unable to read noise floor from radio %s", radio_id or "default")
                     continue
+                noise_floor = observation["dbm"]
                 if is_default:
                     self._cached_noise_floor = noise_floor
                 if radio_id is not None:
                     self._cached_noise_floor_by_radio[radio_id] = noise_floor
+                if radio_id in observation_ids:
+                    self._cached_noise_floor_observations = {
+                        **self._cached_noise_floor_observations,
+                        observation_ids[radio_id]: observation,
+                    }
                 self.storage.record_noise_floor(noise_floor, radio_id, publish=is_default)
                 logger.debug(f"Recorded noise floor: {noise_floor} dBm ({radio_id or 'default'})")
             except Exception as e:
                 logger.error(f"Error recording noise floor: {e}")
+
+    def _sample_noise_floor(self, radio_id: Optional[str], radio) -> Optional[dict]:
+        """Capture an accepted sample's clocks at the existing sampler I/O boundary."""
+        noise_floor = self._read_noise_floor_for(radio_id, radio)
+        try:
+            valid = type(noise_floor) in (int, float) and math.isfinite(noise_floor)
+        except OverflowError:
+            valid = False
+        if not valid:
+            return None
+        return {
+            "dbm": noise_floor,
+            "observed_at": time.time(),
+            "observed_monotonic": time.monotonic(),
+        }
 
     def _read_noise_floor_for(self, radio_id: Optional[str], radio) -> Optional[float]:
         """Read the noise floor of one sampled radio.

@@ -1,7 +1,7 @@
 import asyncio
+import copy
 import functools
 import logging
-import math
 import os
 import signal
 import socket
@@ -28,9 +28,8 @@ from repeater.config import (
     disconnected_modems,
     load_config,
     resolve_storage_dir,
-    save_config,
 )
-from repeater.config_manager import ConfigManager
+from repeater.config_manager import _CONFIG_WRITE_LOCK, ConfigManager
 from repeater.data_acquisition.glass_handler import GlassHandler
 from repeater.data_acquisition.gps_service import GPSService
 from repeater.engine import RepeaterHandler
@@ -51,6 +50,7 @@ from repeater.neighbors_publisher import NeighborsPublisher
 from repeater.packet_router import PacketRouter
 from repeater.region_map_builder import build_region_map, resolve_default_scope_key
 from repeater.sensors import SensorManager
+from repeater.sensors.voltage import battery_voltage_mv
 from repeater.utils_packet import create_scoped_advert_packet
 from repeater.web.http_server import HTTPStatsServer, _log_buffer
 
@@ -107,6 +107,11 @@ class RepeaterDaemon:
         self.identity_manager = None
         self.config_manager = None
         self.http_server = None
+        self._event_loop = None
+        # SDK imports and state creation are deferred until enabled startup.
+        from repeater.mcp import OptionalMCPService
+
+        self.mcp_service = OptionalMCPService(self)
         self.trace_helper = None
         self.advert_helper = None
         self.discovery_helper = None
@@ -340,17 +345,6 @@ class RepeaterDaemon:
     async def initialize(self):
 
         logger.info(f"Initializing repeater: {self.config['repeater']['node_name']}")
-
-        try:
-            from repeater.service_utils import ensure_plugin_manager_service
-
-            ok, msg = ensure_plugin_manager_service()
-            if ok:
-                logger.info("Plugin-manager bootstrap: %s", msg)
-            else:
-                logger.warning("Plugin-manager bootstrap: %s", msg)
-        except Exception as exc:  # pragma: no cover - defensive safeguard
-            logger.warning("Plugin-manager bootstrap check raised an exception: %s", exc)
 
         # -----------------------------------------------
         # Get the actual Network IP Address
@@ -862,6 +856,11 @@ class RepeaterDaemon:
             else self.config.get("radio", {})
         )
         settings = dict(config) if isinstance(config, dict) else {}
+        # The handler's live snapshot omits deployment-specific power limits.
+        limit_keys = ("max_tx_power_dbm", "max_tx_power")
+        configured = self.config.get("radio", {})
+        if isinstance(configured, dict) and not any(key in settings for key in limit_keys):
+            settings.update({key: configured[key] for key in limit_keys if key in configured})
         radio = self.radio
         if radio is None:
             return settings
@@ -876,6 +875,10 @@ class RepeaterDaemon:
             value = getattr(radio, attr, None)
             if value is not None:
                 settings[config_key] = value
+        actual_power = getattr(radio, "tx_power_actual", None)
+        if isinstance(actual_power, int):
+            settings["tx_power_requested"] = settings.get("tx_power")
+            settings["tx_power"] = actual_power
         return settings
 
     def _get_companion_max_tx_power_dbm(self):
@@ -934,20 +937,7 @@ class RepeaterDaemon:
                     """Return a callback that syncs node_name to config for this companion (binds name at creation)."""
 
                     def _sync(new_node_name: str) -> None:
-                        try:
-                            validated = validate_companion_node_name(new_node_name)
-                        except ValueError:
-                            return
-                        companions = (self.config.get("identities") or {}).get("companions") or []
-                        for entry in companions:
-                            if entry.get("name") == companion_name:
-                                if "settings" not in entry:
-                                    entry["settings"] = {}
-                                entry["settings"]["node_name"] = validated
-                                config_path = getattr(self, "config_path", None)
-                                if config_path:
-                                    save_config(self.config, config_path)
-                                break
+                        self._sync_companion_node_name_to_config(companion_name, new_node_name)
 
                     return _sync
 
@@ -1566,6 +1556,7 @@ class RepeaterDaemon:
             stats["sensors"] = self.sensor_manager.get_summary()
 
         stats["radio_status"] = self.radio_status
+        stats["mcp"] = self.mcp_service.health(details=True)
         stats["modem_disconnected"] = disconnected_modems(self.config, self.radio)
         if self.radio_error:
             stats["radio_error"] = self.radio_error
@@ -1590,8 +1581,8 @@ class RepeaterDaemon:
         MeshCore companion clients show the battery of the device they are
         connected to. A Python repeater has no battery of its own, but a sensor
         plug-in often reports one -- an attached UPS HAT, or the battery of an
-        openHop modem the repeater is driving -- so surface the first sensor
-        publishing a usable voltage instead of always reporting 0.
+        openHop modem the repeater is driving. Prefer a usable battery reading,
+        then fall back to a sensor's bus voltage, as remote status does.
 
         Returns 0 when nothing is available, which is what clients already
         expect for a mains-powered node.
@@ -1604,34 +1595,7 @@ class RepeaterDaemon:
             logger.debug("companion battery lookup failed", exc_info=True)
             return 0
 
-        for reading in readings:
-            if not isinstance(reading, dict) or not reading.get("ok"):
-                continue
-            data = reading.get("data")
-            if not isinstance(data, dict):
-                continue
-
-            millivolts = data.get("battery_voltage_mv")
-            if millivolts is None:
-                volts = data.get("battery_voltage_v")
-                if volts is None:
-                    continue
-                try:
-                    millivolts = float(volts) * 1000.0
-                except (TypeError, ValueError):
-                    continue
-            try:
-                millivolts = float(millivolts)
-            except (TypeError, ValueError, OverflowError):
-                continue
-            if not math.isfinite(millivolts):
-                continue
-            millivolts = round(millivolts)
-
-            # The core-stats frame packs battery_mv as an unsigned 16-bit int.
-            if 0 < millivolts <= 0xFFFF:
-                return millivolts
-        return 0
+        return battery_voltage_mv(readings)
 
     async def _get_companion_stats(self, stats_type: int) -> dict:
         """Return stats dict for companion CMD_GET_STATS (format expected by frame_server + meshcore_py)."""
@@ -1648,7 +1612,7 @@ class RepeaterDaemon:
         # the time it spent on air, however many radios it spent it on.
         airtime_stats = getattr(engine, "airtime_stats", None)
         airtime = airtime_stats() if callable(airtime_stats) else engine.airtime_mgr.get_stats()
-        uptime_secs = int(time.time() - engine.start_time)
+        uptime_secs = int(engine.uptime_seconds)
         queue_len = 0
         for bridge in getattr(self, "companion_bridges", {}).values():
             queue_len += getattr(getattr(bridge, "message_queue", None), "count", 0) or 0
@@ -2029,6 +1993,55 @@ class RepeaterDaemon:
         )
         return True
 
+    def _sync_companion_node_name_to_config(self, companion_name: str, new_node_name: str) -> bool:
+        """Persist a companion's node_name via ConfigManager while preserving pending radio config."""
+        try:
+            validated = validate_companion_node_name(new_node_name)
+        except ValueError:
+            return False
+
+        with _CONFIG_WRITE_LOCK:
+            identities = self.config.get("identities")
+            companions = identities.get("companions") if isinstance(identities, dict) else None
+            if not isinstance(companions, list):
+                return False
+
+            updated_companions = copy.deepcopy(companions)
+            matched = False
+            for entry in updated_companions:
+                if isinstance(entry, dict) and entry.get("name") == companion_name:
+                    settings = entry.get("settings")
+                    if not isinstance(settings, dict):
+                        settings = {}
+                        entry["settings"] = settings
+                    settings["node_name"] = validated
+                    matched = True
+                    break
+            if not matched:
+                return False
+
+            manager = getattr(self, "config_manager", None)
+            if manager is None:
+                config_path = getattr(self, "config_path", None)
+                if config_path:
+                    manager = ConfigManager(config_path, self.config, self)
+
+            if manager is not None:
+                result = manager.update_and_save(
+                    updates={"identities": {"companions": updated_companions}},
+                    live_update=True,
+                    live_update_sections=["identities"],
+                )
+                return bool(result.get("success"))
+
+            for entry in companions:
+                if isinstance(entry, dict) and entry.get("name") == companion_name:
+                    if not isinstance(entry.get("settings"), dict):
+                        entry["settings"] = {}
+                    entry["settings"]["node_name"] = validated
+                    return True
+            return False
+
     def _signal_shutdown(self, sig, loop):
         """Handle SIGTERM/SIGINT by scheduling async shutdown."""
         if self._shutdown_started or self._stop_requested:
@@ -2036,6 +2049,7 @@ class RepeaterDaemon:
             return
         logger.info(f"Received signal {sig.name}, shutting down...")
         self._stop_requested = True
+        self.mcp_service.stop_admission()
         # Unwind run() *cooperatively* rather than cancelling it: stopping the
         # dispatcher makes run_forever() return, and run()'s finally then does
         # the cleanup inside a task that is not being cancelled.
@@ -2084,6 +2098,10 @@ class RepeaterDaemon:
             return
         self._shutdown_started = True
         logger.info("Shutdown: stopping services and releasing hardware")
+
+        # Drain optional readers before taking away the caches/storage they own.
+        self.mcp_service.stop_admission()
+        await self._shutdown_step("mcp service", self.mcp_service.stop(), timeout=25)
 
         # Stop the dispatcher first so RX stops before its radio is taken away.
         if self.dispatcher is not None and hasattr(self.dispatcher, "stop"):
@@ -2222,6 +2240,53 @@ class RepeaterDaemon:
             pass
         return os.path.exists("/run/host/container-manager")
 
+    def ensure_http_server(self):
+        """Construct the in-process HTTP stats server on demand."""
+        if self.http_server is not None:
+            return self.http_server
+
+        http_config = self.config.get("http") if isinstance(self.config, dict) else {}
+        if not isinstance(http_config, dict):
+            http_config = {}
+        http_port = http_config.get("port", 8000)
+        http_host = http_config.get("host", "0.0.0.0")  # nosec B104
+
+        repeater_config = self.config.get("repeater") if isinstance(self.config, dict) else {}
+        if not isinstance(repeater_config, dict):
+            repeater_config = {}
+        node_name = repeater_config.get("node_name", "Repeater")
+
+        # Format public key for display
+        pub_key_formatted = ""
+        if self.local_identity:
+            pub_key_hex = self.local_identity.get_public_key().hex()
+            # Format as <first8...last8>
+            if len(pub_key_hex) >= 16:
+                pub_key_formatted = f"{pub_key_hex[:8]}...{pub_key_hex[-8:]}"
+            else:
+                pub_key_formatted = pub_key_hex
+
+        current_loop = getattr(self, "_event_loop", None)
+        if current_loop is None:
+            try:
+                current_loop = asyncio.get_running_loop()
+            except RuntimeError:
+                current_loop = None
+
+        self.http_server = HTTPStatsServer(
+            host=http_host,
+            port=http_port,
+            stats_getter=self.get_stats,
+            node_name=node_name,
+            pub_key=pub_key_formatted,
+            send_advert_func=self.send_advert,
+            config=self.config,
+            event_loop=current_loop,
+            daemon_instance=self,
+            config_path=getattr(self, "config_path", "/etc/openhop_repeater/config.yaml"),
+        )
+        return self.http_server
+
     async def run(self):
 
         logger.info("Repeater daemon started")
@@ -2229,6 +2294,7 @@ class RepeaterDaemon:
 
         # Register signal handlers for graceful shutdown
         loop = asyncio.get_running_loop()
+        self._event_loop = loop
         for sig in (signal.SIGTERM, signal.SIGINT):
             loop.add_signal_handler(
                 sig,
@@ -2244,11 +2310,13 @@ class RepeaterDaemon:
 
         try:
             await self.initialize()
+            if self._stop_requested:
+                return
 
             # Start HTTP stats server
             http_config = self.config.get("http", {})
-            http_port = http_config.get("port", 8000)
-            http_host = http_config.get("host", "0.0.0.0")  # nosec B104
+            if not isinstance(http_config, dict):
+                http_config = {}
             http_enabled_raw = http_config.get("enabled", True)
             if isinstance(http_enabled_raw, str):
                 http_enabled = http_enabled_raw.strip().lower() in (
@@ -2260,40 +2328,22 @@ class RepeaterDaemon:
             else:
                 http_enabled = bool(http_enabled_raw)
 
-            node_name = self.config.get("repeater", {}).get("node_name", "Repeater")
-
-            # Format public key for display
-            pub_key_formatted = ""
-            if self.local_identity:
-                pub_key_hex = self.local_identity.get_public_key().hex()
-                # Format as <first8...last8>
-                if len(pub_key_hex) >= 16:
-                    pub_key_formatted = f"{pub_key_hex[:8]}...{pub_key_hex[-8:]}"
-                else:
-                    pub_key_formatted = pub_key_hex
-
-            current_loop = asyncio.get_event_loop()
-
-            self.http_server = HTTPStatsServer(
-                host=http_host,
-                port=http_port,
-                stats_getter=self.get_stats,
-                node_name=node_name,
-                pub_key=pub_key_formatted,
-                send_advert_func=self.send_advert,
-                config=self.config,
-                event_loop=current_loop,
-                daemon_instance=self,
-                config_path=getattr(self, "config_path", "/etc/openhop_repeater/config.yaml"),
-            )
-
             if http_enabled:
+                self.ensure_http_server()
                 try:
                     self.http_server.start()
                 except Exception as e:
                     logger.error(f"Failed to start HTTP server: {e}")
             else:
                 logger.info("HTTP server startup skipped (http.enabled=false)")
+
+            await self.mcp_service.start()
+            logger.info("MCP service: %s (%s)", *self.mcp_service.health().values())
+            # A signal can stop the dispatcher while optional startup is awaiting
+            # readiness or failure cleanup. Never enter run_forever afterward:
+            # Core starts a new dispatch loop and would lose that earlier stop.
+            if self._stop_requested:
+                return
 
             # Run dispatcher (handles RX/TX via openhop_core)
             try:
@@ -2345,7 +2395,18 @@ def main():
     # message; only unexpected failures get the full traceback.
     try:
         config = load_config(args.config)
-        config_path = args.config if args.config else "/etc/openhop_repeater/config.yaml"
+        config_path = (
+            args.config
+            if args.config is not None
+            else os.getenv(
+                "OPENHOP_REPEATER_CONFIG",
+                os.getenv("PYMC_REPEATER_CONFIG", "/etc/openhop_repeater/config.yaml"),
+            )
+        )
+        # Package-only WebUI upgrades cannot merge the checkout's example YAML.
+        from repeater.mcp.defaults import sync_missing_mcp_defaults
+
+        sync_missing_mcp_defaults(config_path, config)
 
         if args.log_level:
             if "logging" not in config:

@@ -29,6 +29,8 @@ from openhop_core.protocol.cayenne_lpp import (
 )
 from openhop_core.protocol.constants import TELEM_PERM_ENVIRONMENT
 
+from repeater.sensors.voltage import battery_voltage_mv
+
 logger = logging.getLogger("ProtocolRequestHelper")
 
 
@@ -179,15 +181,11 @@ class ProtocolRequestHelper:
         # uint16 err_events, int16 last_snr (×4), uint16 n_direct_dups, n_flood_dups,
         # uint32 total_rx_air_time_secs, n_recv_errors  → 56 bytes
 
-        # Battery Readings: uses first configured sensor that reports bus/pack voltage.
+        # Use the same battery-first, bus-fallback selection as companion status.
         readings = self._get_sensor_readings()
-        batt = int(min(max(self._battery_voltage(readings) * 1000, 0), 0xFFFF))
+        batt = battery_voltage_mv(readings)
 
-        # Uptime: use engine start_time when available (fixes wrong "20521 days" from time.time())
-        if self.engine and hasattr(self.engine, "start_time"):
-            total_up_time_secs = int(time.time() - self.engine.start_time)
-        else:
-            total_up_time_secs = 0
+        total_up_time_secs = int(getattr(self.engine, "uptime_seconds", 0))
 
         # Radio: noise floor, last RSSI, last SNR (firmware stores SNR × 4)
         if self.radio:
@@ -350,18 +348,8 @@ class ProtocolRequestHelper:
 
     @staticmethod
     def _battery_voltage(readings) -> float:
-        """First configured sensor's pack/bus voltage, else 0.0 V."""
-        for reading in readings:
-            if not reading.get("ok"):
-                continue
-            data = reading.get("data") or {}
-            voltage = data.get("bus_voltage_v")
-            if voltage is not None:
-                try:
-                    return float(voltage)
-                except (TypeError, ValueError):
-                    continue
-        return 0.0
+        """Use the same battery/bus selection as companion status, in volts."""
+        return battery_voltage_mv(readings) / 1000.0
 
     @staticmethod
     def _encode_power_reading(channel: int, reading) -> bytes:

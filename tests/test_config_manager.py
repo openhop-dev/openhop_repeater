@@ -64,6 +64,7 @@ class _DummySX1262Radio:
         self.spreading_factor = 7
         self.coding_rate = 5
         self.tx_power = 14
+        self.preamble_length = 8
         self.calls = []
         self.apply_ok = apply_ok
 
@@ -188,6 +189,59 @@ def test_live_update_daemon_applies_kiss_radio_config():
     ]
     assert radio.radio_config == config["radio"]
     assert daemon.repeater_handler.radio_config == config["radio"]
+
+
+def test_preamble_change_without_live_setter_requires_restart():
+    config = {"radio": {"preamble_length": 8}}
+    radio = _DummySX1262Radio()
+    daemon = _DummyDaemon(config, radio)
+    manager = ConfigManager("/tmp/config.yaml", config, daemon)
+    config["radio"]["preamble_length"] = 16
+
+    assert manager.live_update_daemon(["radio"]) is False
+    assert radio.preamble_length == 8
+    assert daemon.repeater_handler.airtime_mgr.preamble_length == 8
+
+
+@pytest.mark.parametrize("wrapped", ["plain", "crc", "fabric"])
+def test_failed_preamble_push_is_not_reported_live_and_can_be_retried(monkeypatch, wrapped):
+    from openhop_core.hardware.tcp_radio import TCPLoRaRadio
+    from openhop_core.rf_fabric.fabric_radio import FabricRadio
+
+    from repeater.config import BaselineCrcCounterRadio
+
+    config = {
+        "radio": {
+            "frequency": 869618000,
+            "bandwidth": 62500,
+            "spreading_factor": 8,
+            "coding_rate": 8,
+            "tx_power": 22,
+            "preamble_length": 8,
+        }
+    }
+    radio = TCPLoRaRadio("127.0.0.1", preamble_length=8)
+    daemon_radio = radio if wrapped == "plain" else BaselineCrcCounterRadio(radio)
+    if wrapped == "fabric":
+        daemon_radio = FabricRadio(radio=daemon_radio)
+    daemon = _DummyDaemon(config, daemon_radio)
+    manager = ConfigManager("/tmp/config.yaml", config, daemon)
+    config["radio"]["preamble_length"] = 16
+    monkeypatch.setattr(radio, "_push_config_live", lambda changed: False)
+
+    assert manager.live_update_daemon(["radio"]) is False
+    assert daemon.repeater_handler.airtime_mgr.preamble_length == 8
+    assert radio.preamble_length == 8
+
+    monkeypatch.setattr(radio, "_push_config_live", lambda changed: True)
+    assert manager.live_update_daemon(["radio"]) is True
+    assert radio.preamble_length == 16
+    assert daemon.repeater_handler.airtime_mgr.preamble_length == 16
+
+    config["radio"]["preamble_length"] = 8
+    assert manager.live_update_daemon(["radio"]) is True
+    assert radio.preamble_length == 8
+    assert daemon.repeater_handler.airtime_mgr.preamble_length == 8
 
 
 def test_live_update_daemon_refreshes_airtime_manager_modulation():
@@ -568,3 +622,46 @@ def test_live_kiss_update_rx_boosted_gain_unsupported():
     config = {"kiss": {"port": "/dev/ttyACM0", "rx_boosted_gain": True}}
     manager, _ = _kiss_manager(config, _DummyKissHwRadio(caps=("agc",)))
     assert manager.live_update_daemon(["kiss"]) is False
+
+
+def test_live_http_update_lazily_initializes_server_only_when_enabled(monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+
+    import repeater.service_utils as su
+
+    monkeypatch.setattr(su, "_is_cherrypy_engine_running", lambda: False)
+    started = []
+    ensure_calls = []
+
+    class _HttpDaemon:
+        def __init__(self, cfg):
+            self.config = cfg
+            self.http_server = None
+
+        def ensure_http_server(self):
+            ensure_calls.append(True)
+            self.http_server = SimpleNamespace(
+                host="0.0.0.0",
+                port=8000,
+                start=MagicMock(
+                    side_effect=lambda: started.append(
+                        (self.http_server.host, self.http_server.port)
+                    )
+                ),
+                stop=MagicMock(),
+            )
+            return self.http_server
+
+    config = {"http": {"enabled": False, "host": "0.0.0.0", "port": 8000}}
+    daemon = _HttpDaemon(config)
+    manager = ConfigManager("/tmp/config.yaml", config, daemon)
+
+    assert manager.live_update_daemon(["http"]) is True
+    assert ensure_calls == []
+    assert daemon.http_server is None
+
+    config["http"].update({"enabled": True, "host": "127.0.0.1", "port": 8181})
+    assert manager.live_update_daemon(["http"]) is True
+    assert ensure_calls == [True]
+    assert started == [("127.0.0.1", 8181)]
