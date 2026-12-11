@@ -2226,42 +2226,66 @@ class APIEndpoints:
             logger.error(f"Error setting duty cycle: {e}", exc_info=True)
             return self._error(e)
 
+    def _frontend_radio_id(self, radio_id):
+        """Validate a ``radio_id`` for /api/radio_frontend; None means the default radio."""
+        if radio_id is None or radio_id == "":
+            return None
+        if not isinstance(radio_id, str):
+            raise cherrypy.HTTPError(400, "radio_id must be a string")
+        if radio_id not in self.config_manager.radio_ids():
+            raise cherrypy.HTTPError(404, f"Unknown radio_id {radio_id!r}")
+        return radio_id
+
     @cherrypy.expose
     @cherrypy.tools.json_out()
     @cherrypy.tools.json_in(force=False)
-    def radio_frontend(self):
-        """RF front-end controls of the default radio (KISS or OpenHop modem).
+    def radio_frontend(self, radio_id=None):
+        """RF front-end controls of one radio (KISS or OpenHop modem).
 
         AGC reset interval, external FEM gain, and the radio chip's boosted RX gain.
 
-        GET  /api/radio_frontend -> capabilities, running and configured values
-        POST /api/radio_frontend {"agc_reset_interval_seconds": 0-3600,
+        GET  /api/radio_frontend[?radio_id=<id>]
+             -> capabilities, running and configured values
+        POST /api/radio_frontend {"radio_id": "<id>",
+                                  "agc_reset_interval_seconds": 0-3600,
                                   "fem_rx_gain": bool, "fem_tx_gain": bool,
                                   "rx_boosted_gain": bool}
 
-        POST applies to the modem first and persists only what it confirms; no
-        restart is needed.
+        ``radio_id`` names a ``radios[]`` entry on a multi-radio node; without it
+        the default radio is used. POST applies to the modem first and persists
+        only what it confirms, into that radio's own section; no restart is
+        needed.
         """
         with _CONFIG_WRITE_LOCK:
             if cherrypy.request.method == "POST":
                 conflict = self._pending_radio_edit_error()
                 if conflict is not None:
                     return conflict
-            return self._radio_frontend_locked()
+            return self._radio_frontend_locked(radio_id)
 
-    def _radio_frontend_locked(self):
+    def _radio_frontend_locked(self, radio_id=None):
         self._set_cors_headers()
         if cherrypy.request.method == "OPTIONS":
             return ""
 
         try:
             if cherrypy.request.method == "GET":
-                return self._success(self.config_manager.kiss_frontend_status())
+                if isinstance(radio_id, str) and radio_id:
+                    # A radio a staged radio change saved is configured, not unknown.
+                    pending = self.config_manager.pending_frontend_status(radio_id)
+                    if isinstance(pending, dict):
+                        return self._success(pending)
+                radio_id = self._frontend_radio_id(radio_id)
+                return self._success(self.config_manager.kiss_frontend_status(radio_id))
             self._require_post()
 
             data = cherrypy.request.json or {}
             if not isinstance(data, dict):
                 return self._error("Request body must be a JSON object")
+            radio_id = self._frontend_radio_id(data.get("radio_id", radio_id))
+            unavailable_reason = self.config_manager.frontend_unavailable_reason(radio_id)
+            if unavailable_reason:
+                raise cherrypy.HTTPError(409, unavailable_reason)
             updates = {}
             if "agc_reset_interval_seconds" in data:
                 agc = data["agc_reset_interval_seconds"]
@@ -2276,8 +2300,8 @@ class APIEndpoints:
             if not updates:
                 return self._error("No valid settings provided")
 
-            result = self.config_manager.apply_kiss_frontend(updates)
-            status = self.config_manager.kiss_frontend_status()
+            result = self.config_manager.apply_kiss_frontend(updates, radio_id)
+            status = self.config_manager.kiss_frontend_status(radio_id)
             if result["errors"]:
                 detail = ", ".join(f"{k}: {v}" for k, v in result["errors"].items())
                 return {
@@ -2287,7 +2311,12 @@ class APIEndpoints:
                 }
             return self._success({**status, **result}, restart_required=False)
 
-        except cherrypy.HTTPError:
+        except cherrypy.HTTPError as e:
+            # A bad, unknown, or not-running radio_id: answer in JSON like the
+            # other errors here, with the status kept, so clients can show why.
+            if e.status in (400, 404, 409):
+                cherrypy.response.status = e.status
+                return self._error(e._message)
             raise
         except Exception as e:
             logger.error(f"Radio front-end error: {e}", exc_info=True)
