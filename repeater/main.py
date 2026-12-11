@@ -155,6 +155,7 @@ class RepeaterDaemon:
         self.radio_status = "unknown"
         self.radio_error = None
         self._periodic_advert_last_sent: dict[str, float] = {}
+        self._periodic_advert_state_loaded = False
 
         log_level = normalize_log_level(config.get("logging", {}).get("level", "INFO"))
         logging.basicConfig(
@@ -1715,11 +1716,32 @@ class RepeaterDaemon:
             return 0
         return hours
 
+    async def _restore_periodic_advert_state(self, now: float) -> None:
+        if getattr(self, "_periodic_advert_state_loaded", False):
+            return
+        storage = self._get_sqlite_handler()
+        if storage is None:
+            return
+        state = await asyncio.to_thread(storage.get_daemon_state, "periodic_adverts") or {}
+        self._periodic_advert_state_loaded = True
+        for stream_key, timestamp in state.items():
+            if type(timestamp) in (int, float) and 0 < timestamp <= now:
+                self._periodic_advert_last_sent.setdefault(stream_key, float(timestamp))
+
+    async def _persist_periodic_advert_state(self) -> None:
+        storage = self._get_sqlite_handler()
+        if storage is not None:
+            await asyncio.to_thread(
+                storage.set_daemon_state,
+                "periodic_adverts",
+                dict(self._periodic_advert_last_sent),
+            )
+
     def _periodic_advert_due(self, stream_key: str, interval_hours: int, now: float) -> bool:
         """Return True when this stream should send now.
 
-        Streams start their cadence at daemon start, matching the historical
-        repeater timer behavior (first periodic advert after one full interval).
+        New streams wait one full interval. Existing stream timestamps are
+        restored from SQLite before the scheduler checks them.
         """
         if interval_hours <= 0:
             return False
@@ -1817,6 +1839,8 @@ class RepeaterDaemon:
             return
 
         now = time.time()
+        await self._restore_periodic_advert_state(now)
+        previous_schedule = dict(self._periodic_advert_last_sent)
         scheduled = []
 
         repeater_cfg = self.config.get("repeater", {}) if isinstance(self.config, dict) else {}
@@ -1899,6 +1923,9 @@ class RepeaterDaemon:
                         }
                     )
 
+        if self._periodic_advert_last_sent != previous_schedule:
+            await self._persist_periodic_advert_state()
+
         if not scheduled:
             return
 
@@ -1910,6 +1937,7 @@ class RepeaterDaemon:
 
             stream_key = item["key"]
             self._periodic_advert_last_sent[stream_key] = time.time()
+            await self._persist_periodic_advert_state()
             try:
                 ok = await item["sender"]()
                 if ok:
