@@ -32,6 +32,7 @@ from repeater.companion.utils import (
 )
 from repeater.config import resolve_storage_dir, validate_fabric_config
 from repeater.config_manager import _CONFIG_WRITE_LOCK
+from repeater.data_acquisition.gps_service import public_gps_source
 from repeater.handler_helpers.acl import role_name as acl_role_name
 from repeater.mcp.config import ConfigError as MCPConfigError, parse_settings as parse_mcp_settings
 from repeater.mcp.defaults import mcp_defaults
@@ -1989,7 +1990,8 @@ class APIEndpoints:
                 {
                     "enabled": False,
                     "running": False,
-                    "source": self.config.get("gps", {}),
+                    # Never the raw config section: it holds the modem credentials.
+                    "source": public_gps_source(self.config.get("gps")),
                     "status": {
                         "state": "disabled",
                         "fix_valid": False,
@@ -2033,6 +2035,7 @@ class APIEndpoints:
                     "satellites": {
                         "used_count": None,
                         "used_prns": [],
+                        "used_by_constellation": {},
                         "in_view_count": None,
                         "in_view": [],
                         "snr": {"min": None, "max": None, "avg": None},
