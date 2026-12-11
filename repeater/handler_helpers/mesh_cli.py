@@ -17,7 +17,7 @@ from repeater.passwords import password_matches
 from repeater.radio_pending import pending_radio_configuration
 from repeater.utils_packet import resolve_advert_location
 
-# _save_setting: saved, but the live repeater ACL still checks the old password.
+# _save_setting: saved, but the live ACL still checks the old password.
 _NOT_ACTIVE = object()
 
 logger = logging.getLogger(__name__)
@@ -670,9 +670,8 @@ class MeshCLI:
         return f"Error: {message}"
 
     def _cmd_password(self, command: str) -> str:
-        """Change admin password."""
+        """Change this identity's admin password."""
         new_password = command[9:].strip()
-
         if not new_password:
             return "Error: Password cannot be empty"
 
@@ -684,16 +683,8 @@ class MeshCLI:
                 return "Error, must differ from guest and ro passwords"
             return None
 
-        # LoginHelper authenticates from repeater.security.admin_password.
         try:
-            saved = self._save_setting(
-                self._repeater_security,
-                "admin_password",
-                new_password,
-                ["repeater"],
-                repeater_acl=True,
-                check=check,
-            )
+            saved = self._save_login_password("admin_password", new_password, check)
             if not saved:
                 logger.error("Failed to save password: config save failed")
             return self._password_reply(saved, f"password now: {new_password}")
@@ -701,13 +692,8 @@ class MeshCLI:
             logger.error(f"Failed to save password: {e}")
             return "Error: Failed to save password"
 
-    def _ro_password_home(self, create: bool = False):
-        """``(settings, sections)`` holding this identity's ``ro_password``.
-
-        A room keeps its own value in its settings, as firmware keeps it in
-        the room's own prefs; rooms have no read-only login (MeshCore 1.19),
-        so it has no effect there and never touches the repeater's password.
-        """
+    def _password_home(self, create: bool = False):
+        """Return this identity's password settings and live config sections."""
         if self.identity_type == "room_server":
             room = self._get_room_config()
             if room is None:
@@ -718,6 +704,30 @@ class MeshCLI:
         if create:
             return self.repeater_config.setdefault("security", {}), ["repeater"]
         return self._get_security_config(), ["repeater"]
+
+    def _save_login_password(self, key, value, check):
+        if self.identity_type == "room_server":
+
+            def refresh():
+                room = self._get_room_config()
+                return self.config_manager.refresh_room_security(room["name"])
+
+            return self._save_setting(
+                lambda: self._password_home(create=True)[0],
+                key,
+                value,
+                None,
+                refresh_acl=refresh,
+                check=check,
+            )
+        return self._save_setting(
+            self._repeater_security,
+            key,
+            value,
+            ["repeater"],
+            refresh_acl=getattr(self.config_manager, "refresh_repeater_security", None),
+            check=check,
+        )
 
     def _repeater_security(self) -> Dict[str, Any]:
         """``repeater.security``, looked up afresh: an import can replace it."""
@@ -730,16 +740,15 @@ class MeshCLI:
         value,
         sections,
         *,
-        repeater_acl: bool = False,
+        refresh_acl: Optional[Callable[[], Optional[bool]]] = None,
         check: Optional[Callable[[Dict[str, Any]], Optional[str]]] = None,
     ):
         """Set ``settings[key]`` and save; on a failed save put the old value back.
 
         The config is saved from the live dict, so a change left behind after
         an error would be written by the next unrelated save. Returns False
-        when not saved. With ``repeater_acl`` (a repeater login password) it
-        returns _NOT_ACTIVE when the live repeater ACL did not take the saved
-        value, else True. ``settings`` may be a callable that finds the dict,
+        when not saved. If ``refresh_acl`` fails it returns _NOT_ACTIVE, else
+        True. ``settings`` may be a callable that finds the dict,
         and ``check(settings)`` may return an error reply; both run under the
         lock, so they see the dict that is saved, not one an import replaced.
         """
@@ -757,7 +766,8 @@ class MeshCLI:
                 error = check(settings)
                 if error:
                     return error
-            if repeater_acl and isinstance(self.config_manager, ConfigManager):
+            repeater_security = (self.config.get("repeater") or {}).get("security")
+            if settings is repeater_security and isinstance(self.config_manager, ConfigManager):
                 # Login passwords commit from a private candidate: authentication
                 # never sees a value the file does not hold, and the manager
                 # stamps the credential epoch and keeps a pending radio save.
@@ -785,9 +795,8 @@ class MeshCLI:
                             settings[key] = previous
                         else:
                             settings.pop(key, None)
-            if saved and repeater_acl:
-                refresh = getattr(self.config_manager, "refresh_repeater_security", None)
-                active = not (callable(refresh) and refresh() is False)
+            if saved and callable(refresh_acl):
+                active = refresh_acl() is not False
         if not saved:
             return False
         # Outside the hold: a live update can wait on modem I/O, and other
@@ -812,7 +821,7 @@ class MeshCLI:
         Stored as firmware stores it, in 15 bytes, so the value shown is the
         one a companion can send.
         """
-        _, sections = self._ro_password_home()
+        _, sections = self._password_home()
         value = _pw15(value).decode("utf-8", errors="ignore")
 
         def check(settings):
@@ -826,11 +835,15 @@ class MeshCLI:
 
         # A room's own ro_password has no live login to refresh.
         saved = self._save_setting(
-            lambda: self._ro_password_home(create=True)[0],
+            lambda: self._password_home(create=True)[0],
             "ro_password",
             value,
             sections,
-            repeater_acl=self.identity_type != "room_server",
+            refresh_acl=(
+                getattr(self.config_manager, "refresh_repeater_security", None)
+                if sections
+                else None
+            ),
             check=check,
         )
         return self._password_reply(saved, "OK")
@@ -890,7 +903,7 @@ class MeshCLI:
             return f"> {policy}"
 
         elif param == "ro.password":
-            settings, _ = self._ro_password_home()
+            settings, _ = self._password_home()
             return f"> {(settings or {}).get('ro_password') or ''}"
 
         elif param == "name":
@@ -944,7 +957,8 @@ class MeshCLI:
             return f"> {role}"
 
         elif param == "guest.password":
-            guest_pw = self._get_security_config().get("guest_password") or ""
+            settings, _ = self._password_home()
+            guest_pw = (settings or {}).get("guest_password") or ""
             return f"> {guest_pw}"
 
         elif param == "owner.info":
@@ -1175,15 +1189,7 @@ class MeshCLI:
                         return "Error, must differ from admin and ro passwords"
                     return None
 
-                # LoginHelper authenticates from repeater.security.guest_password.
-                saved = self._save_setting(
-                    self._repeater_security,
-                    "guest_password",
-                    value,
-                    ["repeater"],
-                    repeater_acl=True,
-                    check=check,
-                )
+                saved = self._save_login_password("guest_password", value, check)
                 return self._password_reply(saved, "OK")
 
             elif key == "owner.info":

@@ -7403,6 +7403,15 @@ class APIEndpoints:
                 old_settings.get("admin_password") or old_settings.get("guest_password")
             )
             needs_reload = needs_reload or (can_log_in and not could_log_in)
+            passwords_changed = any(
+                old_settings.get(key) != room_settings.get(key)
+                for key in ("admin_password", "guest_password")
+            )
+            refresh_failed = (
+                not needs_reload
+                and passwords_changed
+                and self.config_manager.refresh_room_security(old_name) is False
+            )
 
             if needs_reload and can_log_in and self.daemon_instance:
                 try:
@@ -7492,7 +7501,7 @@ class APIEndpoints:
                         f"Failed to hot reload identity {name_s}: {reg_error}", exc_info=True
                     )
 
-            if needs_reload:
+            if needs_reload or refresh_failed:
                 message = (
                     f"Identity '{name_s}' updated successfully and changes applied immediately!"
                     if registration_success

@@ -314,6 +314,9 @@ class TextHelper:
                     config=self.config or {},
                     config_manager=self.config_manager,
                     gps_service=self.gps_service,
+                    previous_room=next(
+                        (room for room in stale_rooms if room.room_hash == hash_byte), None
+                    ),
                 )
 
                 self.room_servers[hash_byte] = room_server
@@ -885,13 +888,13 @@ class TextHelper:
         ]
 
     async def cleanup(self):
-        """Cleanup room servers and handlers."""
-        # Stop all room server sync loops
-        for room_server in self.room_servers.values():
-            try:
-                await room_server.stop()
-            except Exception as e:
-                logger.error(f"Error stopping room server: {e}")
+        """Stop room sync loops and drain their SQLite workers."""
+        rooms = list(self.room_servers.values())
+        self.room_servers.clear()  # A pending swap can no longer start a replacement.
+        results = await asyncio.gather(*(room.stop() for room in rooms), return_exceptions=True)
+        for room, result in zip(rooms, results):
+            if isinstance(result, Exception):
+                logger.error(f"Error stopping room server '{room.room_name}': {result}")
 
         logger.info("TextHelper cleanup complete")
 

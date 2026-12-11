@@ -9,6 +9,7 @@ import pytest
 from openhop_core import LocalIdentity
 from openhop_core.protocol import Identity
 
+from repeater.config_manager import ConfigManager
 from repeater.data_acquisition.sqlite_handler import SQLiteHandler
 from repeater.handler_helpers.login import LoginHelper
 from repeater.handler_helpers.mesh_cli import MeshCLI
@@ -360,6 +361,22 @@ def _room_update_setup(db):
     admin = LocalIdentity()
     daemon.login_helper.get_acl_by_name("room-a").apply_permissions(admin.get_public_key(), 3)
     return daemon, config, old_identity, admin
+
+
+def test_update_identity_refreshes_room_passwords_on_the_existing_acl(db, request_ctx, tmp_path):
+    daemon, config, _, _ = _room_update_setup(db)
+    api = _api(daemon, config)
+    api.config_manager = ConfigManager(tmp_path / "config.yaml", config, daemon)
+    acl = daemon.login_helper.get_acl_by_name("room-a")
+    request_ctx.method = "PUT"
+    request_ctx.json = {
+        "name": "room-a",
+        "settings": {"admin_password": "new-admin", "guest_password": "new-guest"},
+    }
+
+    assert api.update_identity()["success"]
+    assert daemon.login_helper.get_acl_by_name("room-a") is acl
+    assert (acl.admin_password, acl.guest_password) == ("new-admin", "new-guest")
 
 
 def test_update_identity_refuses_a_key_another_identity_uses(db, request_ctx):

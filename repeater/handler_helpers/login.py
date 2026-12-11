@@ -23,6 +23,7 @@ class LoginHelper:
         log_fn=None,
         sqlite_handler=None,
         config=None,
+        room_server_lookup=None,
     ):
 
         self.identity_manager = identity_manager
@@ -30,6 +31,7 @@ class LoginHelper:
         self.log_fn = log_fn or logger.info
         self.sqlite_handler = sqlite_handler
         self.config = config or {}
+        self.room_server_lookup = room_server_lookup
 
         self.handlers = {}
         self.acls = {}  # Per-identity ACLs keyed by hash_byte
@@ -197,27 +199,12 @@ class LoginHelper:
                 target_identity_name=name,
                 # The registered type is authoritative: a room config without a
                 # "type" key must not authenticate as a repeater.
-                target_identity_config={**config, "type": identity_type},
+                target_identity_config={"type": identity_type},
             )
-            if success and identity_type == "room_server" and self.sqlite_handler is not None:
-                try:
-                    sync_kwargs = {}
-                    if sync_since is not None:
-                        sync_kwargs["sync_since"] = sync_since
-                    self.sqlite_handler.upsert_client_sync(
-                        room_hash=f"0x{hash_byte:02X}",
-                        client_pubkey=client_identity.get_public_key().hex(),
-                        pending_ack_crc=0,
-                        push_post_timestamp=0,
-                        ack_timeout_time=0,
-                        push_failures=0,
-                        last_activity=time.time(),
-                        **sync_kwargs,
-                    )
-                except Exception as e:
-                    logger.warning(
-                        f"Failed to reset room sync guard state after login for hash=0x{hash_byte:02X}: {e}"
-                    )
+            if success and identity_type == "room_server" and self.room_server_lookup:
+                room = self.room_server_lookup(hash_byte)
+                if room is not None and room.acl is identity_acl:
+                    room.reset_login_sync(client_identity.get_public_key(), sync_since)
             return success, permissions
 
         # The client's route as this identity knows it, from its PATH packets.
@@ -298,6 +285,19 @@ class LoginHelper:
         )
 
         logger.info("Refreshed repeater ACL security settings from config")
+        return True
+
+    def refresh_room_security(self, name: str, settings: dict) -> bool:
+        """Apply one room's saved passwords without replacing its ACL."""
+        acl = self.acls_by_name.get(name)
+        if acl is None or acl is self._repeater_acl or acl.detached:
+            return False
+        acl.update_settings(
+            acl.max_clients,
+            settings.get("admin_password"),
+            settings.get("guest_password"),
+            acl.allow_read_only,
+        )
         return True
 
     def _format_region_names(self) -> str:

@@ -636,6 +636,7 @@ class RepeaterDaemon:
                     else None
                 ),  # For anon regions-discovery replies
                 config=self.config,  # For owner-info / feature-flags replies
+                room_server_lookup=self._room_server_for_hash,
             )
 
             # Register default repeater identity
@@ -2219,6 +2220,9 @@ class RepeaterDaemon:
             await self._shutdown_step(
                 "http server", asyncio.to_thread(self.http_server.stop), timeout=3
             )
+
+        if self.text_helper is not None:
+            await self._shutdown_step("room servers", self.text_helper.cleanup())
 
         # Stop the neighbours publication loop.
         if self.neighbors_publisher:

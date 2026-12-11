@@ -620,6 +620,7 @@ async def test_shutdown_stops_components_and_handles_errors():
     daemon.companion_bridges = {1: bridge}
     daemon.router = SimpleNamespace(stop=AsyncMock())
     daemon.http_server = SimpleNamespace(stop=MagicMock())
+    daemon.text_helper = SimpleNamespace(cleanup=AsyncMock())
     daemon.glass_handler = SimpleNamespace(stop=AsyncMock())
     daemon.sensor_manager = SimpleNamespace(stop=MagicMock())
     daemon.gps_service = SimpleNamespace(stop=MagicMock())
@@ -634,6 +635,7 @@ async def test_shutdown_stops_components_and_handles_errors():
     frame_server.stop.assert_awaited_once()
     bridge.stop.assert_awaited_once()
     daemon.router.stop.assert_awaited_once()
+    daemon.text_helper.cleanup.assert_awaited_once()
     daemon.radio.cleanup.assert_called_once()
     # The process is guaranteed to exit even if a thread lingers.
     watchdog.assert_called_once()

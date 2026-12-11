@@ -11,7 +11,6 @@ from openhop_core.protocol.constants import PAYLOAD_TYPE_ACK
 from openhop_core.protocol.packet_builder import PacketBuilder
 
 from repeater.handler_helpers.acl import ACL, PERM_ACL_READ_WRITE, ClientInfo
-from repeater.handler_helpers.room_server import RoomServer
 from repeater.handler_helpers.text import TextHelper
 
 from .test_handler_helpers_path_protocol_text import (
@@ -117,37 +116,38 @@ async def test_room_text_resets_push_failures():
 
 
 def _room_server():
-    room = RoomServer.__new__(RoomServer)
-    room.room_name = "room"
-    room.room_hash = 0x41
-    room.db = MagicMock()
-    room._activity_written = {}
-    return room
+    from .test_handler_helpers_room_server import _make_room_server
+
+    return _make_room_server()
 
 
-def test_push_failure_resets_are_coalesced_until_a_failure():
+@pytest.mark.asyncio
+async def test_push_failure_resets_are_coalesced_until_a_failure():
     room = _room_server()
     key = b"\x01" * 32
 
     room.reset_push_failures(key)
-    room.reset_push_failures(key)
+    await room.reset_push_failures(key)
     assert room.db.upsert_client_sync.call_count == 1
 
     room.db.get_client_sync.return_value = {"push_failures": 0}
-    asyncio.run(room._handle_ack_timeout(key))
+    await room._handle_ack_timeout(key)
     room.db.upsert_client_sync.reset_mock()
-    room.reset_push_failures(key)
+    await room.reset_push_failures(key)
     assert room.db.upsert_client_sync.call_count == 1
     assert room.db.upsert_client_sync.call_args.kwargs["push_failures"] == 0
+    await room.stop()
 
 
-def test_a_stale_activity_is_written_again():
+@pytest.mark.asyncio
+async def test_a_stale_activity_is_written_again():
     room = _room_server()
     key = b"\x02" * 32
-    room.reset_push_failures(key)
+    await room.reset_push_failures(key)
     room._activity_written[key.hex()] -= 61
-    room.reset_push_failures(key)
+    await room.reset_push_failures(key)
     assert room.db.upsert_client_sync.call_count == 2
+    await room.stop()
 
 
 def _cli_helper(out_path_len=-1):
@@ -278,18 +278,20 @@ def _keep_alive_room(applied=True):
 async def test_keep_alive_not_applied_is_not_acknowledged():
     """[fails pre-fix] An ACK tells the client its cursor was taken."""
     room, client = _keep_alive_room(applied=False)
-    room.handle_keep_alive(client, 42, (30).to_bytes(4, "little"))
+    await room.handle_keep_alive(client, 42, (30).to_bytes(4, "little"))
     await asyncio.sleep(0.6)
     room.packet_injector.assert_not_awaited()
     assert room._keep_alive_acks == {}
+    await room.stop()
 
 
 @pytest.mark.asyncio
 async def test_a_newer_keep_alive_replaces_the_waiting_ack():
     """[fails pre-fix] Waiting KEEP_ALIVE ACKs stay one per client."""
     room, client = _keep_alive_room()
-    for stamp in range(5):
-        room.handle_keep_alive(client, 40 + stamp, bytes(4))
+    await asyncio.gather(
+        *(room.handle_keep_alive(client, 40 + stamp, bytes(4)) for stamp in range(5))
+    )
     assert len(room._keep_alive_acks) == 1
     await asyncio.sleep(0.6)
     assert room.packet_injector.await_count == 1
