@@ -2,10 +2,10 @@
 
 import json
 import os
-from pathlib import Path
 import secrets
 import sqlite3
 import stat
+import psutil
 import pytest
 from repeater.mcp.tokens import MCPTokenStore
 from repeater.mcp.store import StoreError
@@ -277,15 +277,17 @@ def test_live_access_never_recreates_a_deleted_anchor(tmp_path, anchor):
 
 
 def test_initialization_permission_failure_does_not_leak_descriptors(tmp_path, monkeypatch):
-    before = len(list(Path("/proc/self/fd").iterdir()))
+    process = psutil.Process()
+    before = process.num_fds()
+    key_path = tmp_path / "oauth" / "agent-tokens.key"
     original = os.fchmod
 
     def fail_key_mode(fd, mode):
-        if os.readlink("/proc/self/fd/" + str(fd)).endswith("/agent-tokens.key"):
+        if key_path.exists() and os.path.samestat(os.fstat(fd), key_path.stat()):
             raise OSError("synthetic permission failure")
         return original(fd, mode)
 
     monkeypatch.setattr(os, "fchmod", fail_key_mode)
     with pytest.raises(StoreError, match="state_invalid"):
         MCPTokenStore(tmp_path / "oauth", credential)
-    assert len(list(Path("/proc/self/fd").iterdir())) == before
+    assert process.num_fds() == before

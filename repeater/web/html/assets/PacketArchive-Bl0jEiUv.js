@@ -1,0 +1,1 @@
+import{d as e,g as t,k as n,v as r}from"./runtime-core.esm-bundler-DSxLheef.js";import{t as i}from"./PacketTable-ZYNY7H1v.js";var a={class:`ui-page`},o=r({name:`PacketArchiveView`,__name:`PacketArchive`,setup(r){return(r,o)=>(n(),e(`div`,a,[t(i,{mode:`archive`,"default-hours":24})]))}});export{o as default};
