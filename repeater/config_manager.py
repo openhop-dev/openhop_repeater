@@ -827,10 +827,11 @@ class ConfigManager:
             # Re-apply login security when the repeater section changed; the
             # repeater ACL captures repeater.security at registration, so a
             # saved password change must be pushed to the live ACL explicitly.
+            # Through the locked refresh, from the manager's config: a refresh
+            # that ran late without the lock could put back a password a newer
+            # save has already replaced.
             if "repeater" in sections and self.daemon:
-                login_helper = getattr(self.daemon, "login_helper", None)
-                if login_helper is not None and hasattr(login_helper, "refresh_repeater_security"):
-                    login_helper.refresh_repeater_security(daemon_config)
+                self.refresh_repeater_security()
 
             # Also reload advert_helper config if repeater section changed
             if self.daemon and hasattr(self.daemon, "advert_helper") and self.daemon.advert_helper:
@@ -865,8 +866,14 @@ class ConfigManager:
                 # leaving it to the transport_keys hook: setting the default region
                 # over the web API writes the config *after* it creates the region,
                 # so that hook has already run against the previous value.
+                # mesh.unscoped_flood_allow sets the receive map's wildcard
+                # deny-flood flag; rebuilding the map also re-resolves the
+                # default scope.
+                refresh_region_map = getattr(self.daemon, "refresh_region_map", None)
                 refresh_default_scope = getattr(self.daemon, "refresh_default_flood_scope", None)
-                if callable(refresh_default_scope):
+                if callable(refresh_region_map):
+                    refresh_region_map()
+                elif callable(refresh_default_scope):
                     refresh_default_scope()
 
             if "radio_type" in sections:
@@ -898,6 +905,26 @@ class ConfigManager:
 
         except Exception as e:
             logger.error(f"Failed to live update daemon config: {e}", exc_info=True)
+            return False
+
+    def refresh_repeater_security(self) -> Optional[bool]:
+        """Push ``repeater.security`` to the live repeater ACL.
+
+        True once logins check the saved passwords, False when the ACL did not
+        take them, None with no running daemon (nothing live to fall behind).
+        """
+        daemon = self.daemon
+        login_helper = getattr(daemon, "login_helper", None) if daemon else None
+        refresh = getattr(login_helper, "refresh_repeater_security", None)
+        if not callable(refresh):
+            return None
+        try:
+            # The manager's config holds the value just saved; the daemon's
+            # copy is synced by the live update that follows.
+            with _CONFIG_WRITE_LOCK:
+                return refresh(self.config) is not False
+        except Exception as e:
+            logger.error(f"Failed to refresh repeater security: {e}")
             return False
 
     def update_and_save(

@@ -44,14 +44,23 @@ from repeater.handler_helpers import (
     TextHelper,
     TraceHelper,
 )
-from repeater.identity_manager import IdentityConfigurationError, IdentityManager, IdentitySpec
+from repeater.identity_manager import (
+    IdentityConfigurationError,
+    IdentityManager,
+    IdentitySpec,
+)
 from repeater.logging_utils import normalize_log_level
 from repeater.neighbors_publisher import NeighborsPublisher
 from repeater.packet_router import PacketRouter
-from repeater.region_map_builder import build_region_map, resolve_default_scope_key
+from repeater.region_map_builder import (
+    build_region_map,
+    resolve_default_region,
+    resolve_default_scope_key,
+)
+from repeater.telemetry_subscriptions import TelemetryPusher
 from repeater.sensors import SensorManager
 from repeater.sensors.voltage import battery_voltage_mv
-from repeater.utils_packet import create_scoped_advert_packet
+from repeater.utils_packet import create_scoped_advert_packet, resolve_advert_location
 from repeater.web.http_server import HTTPStatsServer, _log_buffer
 
 logger = logging.getLogger("RepeaterDaemon")
@@ -117,6 +126,7 @@ class RepeaterDaemon:
         self.discovery_helper = None
         self.neighbor_scope_helper = None
         self.neighbors_publisher = None
+        self.telemetry_pusher = None
         self.login_helper = None
         self.text_helper = None
         self.path_helper = None
@@ -313,7 +323,7 @@ class RepeaterDaemon:
         self.dispatcher.default_flood_transport_key = key
         logger.info(
             "Default flood scope %s",
-            "resolved from mesh.default_region" if key else "unset (replies flood un-scoped)",
+            ("resolved from mesh.default_region" if key else "unset (replies flood un-scoped)"),
         )
 
     def refresh_region_map(self) -> None:
@@ -587,7 +597,7 @@ class RepeaterDaemon:
             # Create advert helper for neighbor tracking
             self.advert_helper = AdvertHelper(
                 local_identity=self.local_identity,
-                storage=self.repeater_handler.storage if self.repeater_handler else None,
+                storage=(self.repeater_handler.storage if self.repeater_handler else None),
                 config=self.config,
                 log_fn=logger.info,
             )
@@ -688,6 +698,7 @@ class RepeaterDaemon:
                     else None
                 ),  # For room server database
                 send_advert_callback=self.send_advert,  # For CLI advert command
+                gps_service=self.gps_service,
             )
             self.text_helper._loop = asyncio.get_running_loop()
 
@@ -734,11 +745,33 @@ class RepeaterDaemon:
                 neighbor_tracker=self.advert_helper,
                 config=self.config,
                 sensor_manager=self.sensor_manager,
+                room_server_lookup=self._room_server_for_hash,
             )
             # Register repeater identity for protocol requests
             self.protocol_request_helper.register_identity(
                 name="repeater", identity=self.local_identity, identity_type="repeater"
             )
+            # Room servers answer requests too, with their own handlers.
+            for name, identity, _config in self.identity_manager.get_identities_by_type(
+                "room_server"
+            ):
+                self.protocol_request_helper.register_identity(
+                    name=name, identity=identity, identity_type="room_server"
+                )
+            self.text_helper.clear_stats_fn = self.protocol_request_helper.clear_stats
+            self.text_helper.error_event_fn = self.protocol_request_helper.note_error_event
+            self.protocol_request_helper.default_region_fn = lambda: resolve_default_region(
+                self.config, self._region_map
+            )
+            # MeshCore 1.19 telemetry subscriptions: one read a minute, pushed
+            # to every subscriber whose values moved.
+            self.telemetry_pusher = TelemetryPusher(
+                targets_fn=self.protocol_request_helper.subscription_targets,
+                telemetry_fn=self.protocol_request_helper.build_telemetry,
+                region_map_fn=lambda: self._region_map,
+                injector=self.router.inject_packet,
+            )
+            self.telemetry_pusher.start()
             logger.info("Protocol request handler initialized")
 
             # Load companion identities (CompanionBridge + frame server per companion)
@@ -776,7 +809,9 @@ class RepeaterDaemon:
                 discovery_helper=self.discovery_helper,
                 scope_helper=self.neighbor_scope_helper,
                 mqtt_handler_provider=lambda: getattr(
-                    getattr(self.repeater_handler, "storage", None), "mqtt_handler", None
+                    getattr(self.repeater_handler, "storage", None),
+                    "mqtt_handler",
+                    None,
                 ),
                 storage_provider=lambda: getattr(self.repeater_handler, "storage", None),
                 self_scopes_fn=(
@@ -1453,7 +1488,11 @@ class RepeaterDaemon:
         For a deleted room, or a room's old key after a key change: without
         this the old key keeps answering logins and requests until a restart.
         """
-        for helper in (self.login_helper, self.text_helper, self.protocol_request_helper):
+        for helper in (
+            self.login_helper,
+            self.text_helper,
+            self.protocol_request_helper,
+        ):
             if helper is not None and hasattr(helper, "unregister_identity"):
                 try:
                     helper.unregister_identity(identity)
@@ -1504,6 +1543,12 @@ class RepeaterDaemon:
 
         return True
 
+    def _room_server_for_hash(self, hash_byte: int):
+        text_helper = getattr(self, "text_helper", None)
+        if text_helper is None:
+            return None
+        return text_helper.room_servers.get(hash_byte)
+
     async def _router_callback(self, packet):
         """
         Single entry point for ALL packets.
@@ -1516,7 +1561,11 @@ class RepeaterDaemon:
                 logger.error(f"Error enqueuing packet in router: {e}", exc_info=True)
 
     def register_text_handler_for_identity(
-        self, name: str, identity, identity_type: str = "room_server", radio_config: dict = None
+        self,
+        name: str,
+        identity,
+        identity_type: str = "room_server",
+        radio_config: dict = None,
     ):
 
         if not self.text_helper:
@@ -1701,8 +1750,12 @@ class RepeaterDaemon:
                 identity_config.get("settings", {}) if isinstance(identity_config, dict) else {}
             )
             node_name = settings.get("node_name", settings.get("room_name", room_name))
-            latitude = settings.get("latitude", 0.0)
-            longitude = settings.get("longitude", 0.0)
+            latitude, longitude, _ = resolve_advert_location(
+                settings.get("advert_loc_policy"),
+                settings.get("latitude", 0.0),
+                settings.get("longitude", 0.0),
+                self.gps_service,
+            )
             flags = ADVERT_FLAG_IS_ROOM_SERVER | ADVERT_FLAG_HAS_NAME
 
             mesh_config = self.config.get("mesh", {})
@@ -1731,7 +1784,10 @@ class RepeaterDaemon:
 
             if not callable(injector) and self.repeater_handler:
                 self.repeater_handler.mark_seen(packet)
-                logger.debug("Marked room server advert '%s' as seen in duplicate cache", node_name)
+                logger.debug(
+                    "Marked room server advert '%s' as seen in duplicate cache",
+                    node_name,
+                )
 
             logger.info(
                 "Sent %s room advert (%s packet) '%s' at (%.6f, %.6f)",
@@ -1742,7 +1798,10 @@ class RepeaterDaemon:
                 longitude,
             )
             if scoped_region_name:
-                logger.info("Room server advert scoped to default region '%s'", scoped_region_name)
+                logger.info(
+                    "Room server advert scoped to default region '%s'",
+                    scoped_region_name,
+                )
             return True
         except Exception as e:
             logger.error("Failed to send room server advert: %s", e, exc_info=True)
@@ -1882,18 +1941,15 @@ class RepeaterDaemon:
                 ADVERT_FLAG_IS_REPEATER,
             )
 
-            # Get node name and location from config
             repeater_config = self.config.get("repeater", {})
             node_name = repeater_config.get("node_name", "Repeater")
-            latitude = repeater_config.get("latitude", 0.0)
-            longitude = repeater_config.get("longitude", 0.0)
-            location_source = "config"
-
-            if self.gps_service:
-                location = self.gps_service.get_repeater_location()
-                latitude = location.get("latitude", latitude)
-                longitude = location.get("longitude", longitude)
-                location_source = str(location.get("source", location_source))
+            latitude, longitude, location_source = resolve_advert_location(
+                repeater_config.get("advert_loc_policy"),
+                repeater_config.get("latitude", 0.0),
+                repeater_config.get("longitude", 0.0),
+                self.gps_service,
+                use_gps_when_unset=True,
+            )
 
             flags = ADVERT_FLAG_IS_REPEATER | ADVERT_FLAG_HAS_NAME
 
@@ -2083,7 +2139,8 @@ class RepeaterDaemon:
         """Await one shutdown step, bounded and logged; never raise."""
         try:
             await asyncio.wait_for(
-                awaitable, timeout=self.SHUTDOWN_STEP_TIMEOUT_S if timeout is None else timeout
+                awaitable,
+                timeout=self.SHUTDOWN_STEP_TIMEOUT_S if timeout is None else timeout,
             )
         except asyncio.TimeoutError:
             logger.warning("Shutdown step '%s' timed out; continuing", name)
@@ -2110,7 +2167,8 @@ class RepeaterDaemon:
         # Stop companion frame servers first to close client sockets and child workers.
         for frame_server in getattr(self, "companion_frame_servers", []):
             await self._shutdown_step(
-                f"frame server :{getattr(frame_server, 'port', '?')}", frame_server.stop()
+                f"frame server :{getattr(frame_server, 'port', '?')}",
+                frame_server.stop(),
             )
 
         # Stop companion bridges to flush/persist state.
@@ -2118,6 +2176,10 @@ class RepeaterDaemon:
             for companion_hash, bridge in self.companion_bridges.items():
                 if hasattr(bridge, "stop"):
                     await self._shutdown_step(f"bridge 0x{companion_hash:02X}", bridge.stop())
+
+        telemetry_pusher = getattr(self, "telemetry_pusher", None)
+        if telemetry_pusher is not None:
+            await self._shutdown_step("telemetry pusher", telemetry_pusher.stop())
 
         # Stop router
         if self.router:

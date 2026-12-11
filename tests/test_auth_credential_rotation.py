@@ -186,3 +186,28 @@ def test_jwt_issuance_serializes_with_a_real_concurrent_rotation(rotation, monke
     assert result["success"] is True and status == 200
     # The token was issued first, then invalidated, never rebound to the new state.
     assert rotation.handler.verify_jwt(result["token"]) is None
+
+
+def test_web_password_change_keeps_a_cli_credential_change_made_meanwhile(rotation, monkeypatch):
+    """The web handler must not copy a security section a CLI save replaced."""
+    import repeater.web.auth_endpoints as auth_endpoints
+
+    rotation.config["repeater"]["security"]["ro_password"] = "readonly"
+    cli = MeshCLI(str(rotation.path), rotation.config, rotation.manager)
+    token = rotation.handler.create_jwt("admin", "synthetic-client")
+    matches = auth_endpoints.password_matches
+
+    def cli_clears_ro_password(*args):
+        # Runs after the web handler read the section, before it takes the lock.
+        assert cli.handle_command(b"\0" * 32, "set ro.password", is_admin=True, local=True) == "OK"
+        return matches(*args)
+
+    monkeypatch.setattr(auth_endpoints, "password_matches", cli_clears_ro_password)
+    result, status = rotation.call(
+        "change_password", {"current_password": OLD, "new_password": NEW}, token
+    )
+    assert result["success"] is True and status == 200
+    saved = yaml.safe_load(rotation.path.read_text(encoding="utf-8"))["repeater"]["security"]
+    for security in (saved, rotation.config["repeater"]["security"]):
+        assert security["admin_password"] == NEW
+        assert not security.get("ro_password")

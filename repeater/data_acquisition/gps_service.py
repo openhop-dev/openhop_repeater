@@ -926,6 +926,23 @@ class GPSService:
             "source": "config_fallback_no_valid_gps_fix",
         }
 
+    def get_gps_fix(self):
+        """``(latitude, longitude)`` of a valid fix, precision applied, else None.
+
+        For ``advert.loc share``, which asks for the fix itself whatever
+        ``advertise_gps_location`` says.
+        """
+        snapshot = self.parser.snapshot()
+        self._apply_effective_position(snapshot)
+        if not bool((snapshot.get("status") or {}).get("fix_valid")):
+            return None
+        position = snapshot.get("gps_position") or {}
+        lat = _to_float(position.get("latitude"))
+        lon = _to_float(position.get("longitude"))
+        if not (_is_valid_latitude(lat) and _is_valid_longitude(lon)):
+            return None
+        return self._apply_precision(lat), self._apply_precision(lon)
+
     def get_repeater_location(self) -> Dict[str, Any]:
         """Return coordinates used for repeater-originated location fields.
 

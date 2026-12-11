@@ -4966,6 +4966,25 @@ class SQLiteHandler:
     # Room Server Methods
     # ------------------------------------------------------------------
 
+    def get_latest_room_post_timestamp(self, room_hash: str) -> Optional[float]:
+        with self._connect() as conn:
+            return conn.execute(
+                "SELECT MAX(post_timestamp) FROM room_messages WHERE room_hash = ?",
+                (room_hash,),
+            ).fetchone()[0]
+
+    def get_first_room_post_timestamp_in_second(
+        self, room_hash: str, second: int
+    ) -> Optional[float]:
+        with self._connect() as conn:
+            return conn.execute(
+                """
+                SELECT MIN(post_timestamp) FROM room_messages
+                WHERE room_hash = ? AND post_timestamp >= ? AND post_timestamp < ?
+                """,
+                (room_hash, second, second + 1),
+            ).fetchone()[0]
+
     def insert_room_message(
         self,
         room_hash: str,

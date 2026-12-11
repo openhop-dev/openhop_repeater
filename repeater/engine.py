@@ -158,6 +158,10 @@ class FanoutTxResult:
 
 
 class RepeaterHandler(BaseHandler):
+    # Packets scheduled but not yet sent (firmware getOutboundTotal()); a class
+    # default so a handler built without __init__ still counts from zero.
+    pending_tx_count = 0
+
     @staticmethod
     def payload_type() -> int:
 
@@ -252,6 +256,7 @@ class RepeaterHandler(BaseHandler):
         self.sent_direct_count = 0
         self.flood_dup_count = 0
         self.direct_dup_count = 0
+        self.pending_tx_count = 0
 
         # Storage collector for persistent packet logging
         try:
@@ -308,7 +313,10 @@ class RepeaterHandler(BaseHandler):
         self._start_background_tasks()
 
     async def __call__(
-        self, packet: Packet, metadata: Optional[dict] = None, local_transmission: bool = False
+        self,
+        packet: Packet,
+        metadata: Optional[dict] = None,
+        local_transmission: bool = False,
     ) -> bool:
 
         if metadata is None:
@@ -343,16 +351,16 @@ class RepeaterHandler(BaseHandler):
 
         policy_context = {
             "route_type": route_type,
-            "payload_type": packet.get_payload_type()
-            if hasattr(packet, "get_payload_type")
-            else None,
+            "payload_type": (
+                packet.get_payload_type() if hasattr(packet, "get_payload_type") else None
+            ),
             "payload_length": len(packet.payload or b""),
-            "path_hash_size": packet.get_path_hash_size()
-            if hasattr(packet, "get_path_hash_size")
-            else None,
-            "hop_count": packet.get_path_hash_count()
-            if hasattr(packet, "get_path_hash_count")
-            else None,
+            "path_hash_size": (
+                packet.get_path_hash_size() if hasattr(packet, "get_path_hash_size") else None
+            ),
+            "hop_count": (
+                packet.get_path_hash_count() if hasattr(packet, "get_path_hash_count") else None
+            ),
             "rssi": metadata.get("rssi", 0),
             "snr": metadata.get("snr", 0.0),
             "rx_radio_id": metadata.get("rx_radio_id")
@@ -1096,7 +1104,7 @@ class RepeaterHandler(BaseHandler):
             "path_hash_size": path_hash_size,
             "upstream_hash": upstream_hash,
             "upstream_hash_size": upstream_hash_size,
-            "raw_packet": packet.write_to().hex() if hasattr(packet, "write_to") else None,
+            "raw_packet": (packet.write_to().hex() if hasattr(packet, "write_to") else None),
             "lbt_attempts": lbt_attempts,
             "lbt_backoff_delays_ms": lbt_backoff_delays_ms,
             "lbt_channel_busy": lbt_channel_busy,
@@ -1128,13 +1136,8 @@ class RepeaterHandler(BaseHandler):
 
         route_type = packet.header & PH_ROUTE_MASK
 
-        if route_type == ROUTE_TYPE_FLOOD:
-            # Check if unscoped flood policy blocked it
-            unscoped_flood_allow = self.config.get("mesh", {}).get(
-                "unscoped_flood_allow", self.config.get("mesh", {}).get("global_flood_allow", True)
-            )
-            if not unscoped_flood_allow:
-                return DropReason.UNSCOPED_FLOOD_DISABLED
+        if self._is_unscoped_flood(packet) and not self._unscoped_flood_allowed():
+            return DropReason.UNSCOPED_FLOOD_DISABLED
 
         if route_type == ROUTE_TYPE_DIRECT:
             hash_size = packet.get_path_hash_size()
@@ -1235,6 +1238,21 @@ class RepeaterHandler(BaseHandler):
         )
         return local_count >= max_counter
 
+    def _unscoped_flood_allowed(self) -> bool:
+        mesh = self.config.get("mesh", {})
+        return bool(mesh.get("unscoped_flood_allow", mesh.get("global_flood_allow", True)))
+
+    @staticmethod
+    def _is_unscoped_flood(packet: Packet) -> bool:
+        """A plain FLOOD, or a TRANSPORT_FLOOD scoped to the wildcard (code 0)."""
+        route_type = packet.header & PH_ROUTE_MASK
+        if route_type == ROUTE_TYPE_FLOOD:
+            return True
+        if route_type == ROUTE_TYPE_TRANSPORT_FLOOD:
+            codes = getattr(packet, "transport_codes", None) or (None,)
+            return codes[0] == 0
+        return False
+
     def _check_transport_codes(self, packet: Packet) -> Tuple[bool, str]:
 
         if not self.storage:
@@ -1305,7 +1323,10 @@ class RepeaterHandler(BaseHandler):
                         if flood_policy == "allow":
                             return True, ""
                         else:
-                            return False, f"Transport key '{key_name}' flood policy denied"
+                            return (
+                                False,
+                                f"Transport key '{key_name}' flood policy denied",
+                            )
 
                 except Exception as e:
                     logger.warning(f"Error checking transport key '{key_name}': {e}")
@@ -1342,18 +1363,18 @@ class RepeaterHandler(BaseHandler):
                 packet.drop_reason = DropReason.MARKED_DO_NOT_RETRANSMIT
             return None
 
-        # Check unscoped flood policy
-        unscoped_flood_allow = self.config.get("mesh", {}).get(
-            "unscoped_flood_allow", self.config.get("mesh", {}).get("global_flood_allow", True)
-        )
+        # Check unscoped flood policy. MeshCore 1.19 treats a TRANSPORT_FLOOD
+        # whose first code is zero as the wildcard scope: unscoped, governed by
+        # the same policy as a plain flood, and relayed with its transport
+        # header intact.
         route_type = packet.header & PH_ROUTE_MASK
-        if route_type == ROUTE_TYPE_FLOOD:
-            if not unscoped_flood_allow:
-                packet.drop_reason = DropReason.UNSCOPED_FLOOD_DISABLED
-                return None
+        unscoped = self._is_unscoped_flood(packet)
+        if unscoped and not self._unscoped_flood_allowed():
+            packet.drop_reason = DropReason.UNSCOPED_FLOOD_DISABLED
+            return None
 
         # Check transport scopes flood policy
-        if route_type == ROUTE_TYPE_TRANSPORT_FLOOD:
+        if route_type == ROUTE_TYPE_TRANSPORT_FLOOD and not unscoped:
             allowed, check_reason = self._check_transport_codes(packet)
             if not allowed:
                 packet.drop_reason = DropReason.TRANSPORT_CODE_NOT_ALLOWED
@@ -1965,7 +1986,14 @@ class RepeaterHandler(BaseHandler):
                             raise
             return False
 
-        return asyncio.create_task(delayed_send())
+        task = asyncio.create_task(delayed_send())
+        # A done callback runs even for a task cancelled before it started.
+        self.pending_tx_count += 1
+        task.add_done_callback(self._tx_task_done)
+        return task
+
+    def _tx_task_done(self, _task) -> None:
+        self.pending_tx_count = max(0, self.pending_tx_count - 1)
 
     async def schedule_retransmit_fanout(
         self,
@@ -2743,7 +2771,10 @@ class RepeaterHandler(BaseHandler):
                                 days=retention_days,
                                 companion_events_days=companion_events_days,
                             )
-                            logger.info("Cleaned up SQLite data older than %d days", retention_days)
+                            logger.info(
+                                "Cleaned up SQLite data older than %d days",
+                                retention_days,
+                            )
                         except Exception as e:
                             logger.warning(f"SQLite cleanup failed: {e}")
                     self.last_db_cleanup = current_time
@@ -2801,7 +2832,10 @@ class RepeaterHandler(BaseHandler):
                     None, self._sample_noise_floor, radio_id, radio
                 )
                 if observation is None:
-                    logger.debug("Unable to read noise floor from radio %s", radio_id or "default")
+                    logger.debug(
+                        "Unable to read noise floor from radio %s",
+                        radio_id or "default",
+                    )
                     continue
                 noise_floor = observation["dbm"]
                 if is_default:

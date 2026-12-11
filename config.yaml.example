@@ -135,6 +135,10 @@ repeater:
     # in as a guest, as in firmware.
     guest_password: "guest123"
 
+    # Read-only password (MeshCore 1.19): logs in with the read-only role.
+    # Like a guest login it is never saved. Leave empty to disable.
+    ro_password: ""
+
     # Allow a blank-password guest login even when guest_password is set
     allow_read_only: false
 

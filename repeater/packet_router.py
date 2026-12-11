@@ -12,6 +12,7 @@ from openhop_core.node.handlers.path import PathHandler
 from openhop_core.node.handlers.protocol_request import ProtocolRequestHandler
 from openhop_core.node.handlers.protocol_response import ProtocolResponseHandler
 from openhop_core.node.handlers.text import TextMessageHandler
+from openhop_core.protocol.region_map import RegionMap, capture_recv_region
 from openhop_core.node.handlers.trace import TraceHandler
 from openhop_core.protocol import Packet
 from openhop_core.protocol.constants import (
@@ -487,6 +488,17 @@ class PacketRouter:
 
             # Mark so when this packet is dequeued we don't pass to engine again (avoid double-send / double-count)
             packet._injected_for_tx = True
+
+            # A local identity that receives this packet (a SUBSCRIBE from a
+            # co-hosted companion) reads the region it arrived under. RF packets
+            # get that from the dispatcher's RX capture, which an injected packet
+            # never crosses, so capture it here, after TX has chosen its scope.
+            region_map = getattr(dispatcher, "region_map", None)
+            if isinstance(region_map, RegionMap):
+                try:
+                    capture_recv_region(region_map, packet)
+                except Exception as e:
+                    logger.debug("Region capture for injected packet failed: %s", e)
 
             # Echo this local TX to companion frame server clients as raw RX
             # (PUSH_CODE_LOG_RX_DATA 0x88, snr=0/rssi=0 = local origin) so apps that

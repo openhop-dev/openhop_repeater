@@ -40,6 +40,7 @@ from repeater.modem_config import (
     normalize_modem_config,
     redact_modem_tokens_in_place,
 )
+from repeater.passwords import password_matches
 from repeater.policy_engine import PolicyEngine
 from repeater.radio_pending import (
     RADIO_CONFIG_KEYS,
@@ -47,7 +48,7 @@ from repeater.radio_pending import (
     pending_radio_configuration,
 )
 from repeater.service_utils import get_buildroot_image_info
-from repeater.utils_packet import create_scoped_advert_packet
+from repeater.utils_packet import create_scoped_advert_packet, resolve_advert_location
 
 from .auth.middleware import is_owner_session, require_auth
 from .auth_endpoints import AuthAPIEndpoints
@@ -169,7 +170,7 @@ POLICY_GROUP_KINDS = {
 # POST   /api/create_identity {"name": "...", "identity_key": "...", "type": "room_server", "settings": {...}} - Create identity
 # PUT    /api/update_identity {"name": "...", "new_name": "...", "identity_key": "...", "settings": {...}} - Update identity
 # DELETE /api/delete_identity?name=<name> - Delete identity
-# POST   /api/send_room_server_advert {"name": "...", "node_name": "...", "latitude": 0.0, "longitude": 0.0} - Send room server advert
+# POST   /api/send_room_server_advert {"name": "..."} - Send room server advert using its location policy
 
 # ACL (Access Control List)
 # GET    /api/acl_info - Get ACL configuration and stats for all identities
@@ -5860,10 +5861,21 @@ class APIEndpoints:
                 if not isinstance(unscoped_flood_allow, bool):
                     return self._error("unscoped_flood_allow must be a boolean value")
 
-                # Update the running configuration first (like CAD settings)
+                # Update the running configuration first (like CAD settings);
+                # a failed save restores it, so forwarding and the receive
+                # map never disagree.
                 if "mesh" not in self.config:
                     self.config["mesh"] = {}
-                self.config["mesh"]["unscoped_flood_allow"] = unscoped_flood_allow
+                mesh_cfg = self.config["mesh"]
+                had_previous = "unscoped_flood_allow" in mesh_cfg
+                previous = mesh_cfg.get("unscoped_flood_allow")
+                mesh_cfg["unscoped_flood_allow"] = unscoped_flood_allow
+
+                def _restore():
+                    if had_previous:
+                        mesh_cfg["unscoped_flood_allow"] = previous
+                    else:
+                        mesh_cfg.pop("unscoped_flood_allow", None)
 
                 # Get the actual config path from daemon instance (same as CAD settings)
                 config_path = getattr(self, "_config_path", "/etc/openhop_repeater/config.yaml")
@@ -5880,11 +5892,21 @@ class APIEndpoints:
                             f"Updated running config and saved unscoped flood policy to file: {'allow' if unscoped_flood_allow else 'deny'}"
                         )
                     else:
+                        _restore()
                         logger.error("Failed to save unscoped flood policy to file")
                         return self._error("Failed to save configuration to file")
                 except Exception as e:
+                    _restore()
                     logger.error(f"Failed to save unscoped flood policy to file: {e}")
                     return self._error(f"Failed to save configuration to file: {e}")
+
+                # The receive map's wildcard flag follows this policy.
+                refresh_region_map = getattr(self.daemon_instance, "refresh_region_map", None)
+                if callable(refresh_region_map):
+                    try:
+                        refresh_region_map()
+                    except Exception as e:
+                        logger.warning(f"Failed to refresh the region map: {e}")
 
                 return self._success(
                     {"unscoped_flood_allow": unscoped_flood_allow},
@@ -6841,7 +6863,7 @@ class APIEndpoints:
             if identity_type == "room_server":
                 admin_pw = settings.get("admin_password")
                 guest_pw = settings.get("guest_password")
-                if admin_pw and guest_pw and admin_pw == guest_pw:
+                if admin_pw and password_matches(admin_pw, guest_pw):
                     return self._error("admin_password and guest_password must be different")
                 interval_error = _validate_room_server_advert_intervals(settings)
                 if interval_error:
@@ -7312,7 +7334,7 @@ class APIEndpoints:
                 # Validate passwords are different if both are now set
                 admin_pw = identity["settings"].get("admin_password")
                 guest_pw = identity["settings"].get("guest_password")
-                if admin_pw and guest_pw and admin_pw == guest_pw:
+                if admin_pw and password_matches(admin_pw, guest_pw):
                     return refuse("admin_password and guest_password must be different")
 
             # Save to config
@@ -7683,10 +7705,7 @@ class APIEndpoints:
 
             # Get settings from config
             settings = config.get("settings", {})
-            node_name = settings.get("node_name", name)
-            latitude = settings.get("latitude", 0.0)
-            longitude = settings.get("longitude", 0.0)
-            disable_fwd = settings.get("disable_fwd", False)
+            node_name = settings.get("node_name", settings.get("room_name", name))
 
             # Send the advert asynchronously
             if self.event_loop is None:
@@ -7696,11 +7715,10 @@ class APIEndpoints:
 
             future = asyncio.run_coroutine_threadsafe(
                 self._send_room_server_advert_async(
+                    room_name=name,
                     identity=identity,
                     node_name=node_name,
-                    latitude=latitude,
-                    longitude=longitude,
-                    disable_fwd=disable_fwd,
+                    identity_config=config,
                 ),
                 self.event_loop,
             )
@@ -7708,6 +7726,7 @@ class APIEndpoints:
             result = future.result(timeout=10)
 
             if result:
+                latitude, longitude = result
                 return self._success(
                     {
                         "name": name,
@@ -7726,35 +7745,24 @@ class APIEndpoints:
             logger.error(f"Error sending room server advert: {e}", exc_info=True)
             return self._error(e)
 
-    async def _send_room_server_advert_async(
-        self, identity, node_name, latitude, longitude, disable_fwd
-    ):
-        """Send advert for a room server identity"""
+    async def _send_room_server_advert_async(self, room_name, identity, node_name, identity_config):
         try:
-            if self.daemon_instance and hasattr(self.daemon_instance, "_send_room_server_advert"):
-                identity_manager = getattr(self.daemon_instance, "identity_manager", None)
-                room_name = node_name
-                room_cfg = {
-                    "settings": {
-                        "node_name": node_name,
-                        "latitude": latitude,
-                        "longitude": longitude,
-                    }
-                }
-                if identity_manager is not None:
-                    for n, room_identity, cfg in identity_manager.get_identities_by_type(
-                        "room_server"
-                    ):
-                        if room_identity is identity:
-                            room_name = n
-                            room_cfg = cfg
-                            break
-                return await self.daemon_instance._send_room_server_advert(
+            settings = identity_config.get("settings", {})
+            latitude, longitude, _ = resolve_advert_location(
+                settings.get("advert_loc_policy"),
+                settings.get("latitude", 0.0),
+                settings.get("longitude", 0.0),
+                getattr(self.daemon_instance, "gps_service", None),
+            )
+            send_advert = getattr(self.daemon_instance, "_send_room_server_advert", None)
+            if callable(send_advert):
+                sent = await send_advert(
                     room_name=room_name,
                     identity=identity,
-                    identity_config=room_cfg,
+                    identity_config=identity_config,
                     advert_kind="manual",
                 )
+                return (latitude, longitude) if sent else None
 
             from openhop_core.protocol.constants import (
                 ADVERT_FLAG_HAS_NAME,
@@ -7763,9 +7771,8 @@ class APIEndpoints:
 
             if not self.daemon_instance or not self.daemon_instance.dispatcher:
                 logger.error("Cannot send advert: dispatcher not initialized")
-                return False
+                return None
 
-            # Build flags - just use HAS_NAME for room servers
             flags = ADVERT_FLAG_IS_ROOM_SERVER | ADVERT_FLAG_HAS_NAME
 
             mesh_config = self.config.get("mesh", {}) if isinstance(self.config, dict) else {}
@@ -7788,7 +7795,7 @@ class APIEndpoints:
 
             if not sent:
                 logger.error("Failed to send room server advert: packet transmission was rejected")
-                return False
+                return None
 
             # Mark as seen only when bypassing the engine and sending directly.
             if not callable(injector) and self.daemon_instance.repeater_handler:
@@ -7800,11 +7807,11 @@ class APIEndpoints:
             )
             if scoped_region_name:
                 logger.info("Room server advert scoped to default region '%s'", scoped_region_name)
-            return True
+            return latitude, longitude
 
         except Exception as e:
             logger.error(f"Failed to send room server advert: {e}", exc_info=True)
-            return False
+            return None
 
     # ========== ACL (Access Control List) Endpoints ==========
 
@@ -7946,6 +7953,7 @@ class APIEndpoints:
                         **self._acl_counts(acl),
                         "has_admin_password": bool(acl.admin_password),
                         "has_guest_password": bool(acl.guest_password),
+                        "has_ro_password": bool(getattr(acl, "ro_password", "")),
                         "allow_read_only": acl.allow_read_only,
                     }
                 )
@@ -8080,6 +8088,9 @@ class APIEndpoints:
                                 "permissions": acl_role_name(permissions),
                                 "permissions_value": permissions & 0xFF,
                                 "persisted": acl.is_persisted(pub_key),
+                                # Logged in with a shared guest or read-only
+                                # password: a session, never saved.
+                                "shared_login": bool(getattr(client, "shared_login", False)),
                                 "last_activity": client.last_activity,
                                 "last_login_success": client.last_login_success,
                                 "last_timestamp": client.last_timestamp,
@@ -9073,7 +9084,7 @@ class APIEndpoints:
             else:
                 # Redact sensitive fields
                 sec = exported.get("repeater", {}).get("security", {})
-                for field in ("admin_password", "guest_password", "jwt_secret"):
+                for field in ("admin_password", "guest_password", "ro_password", "jwt_secret"):
                     if field in sec:
                         sec[field] = "*** REDACTED ***"
 
@@ -9361,157 +9372,176 @@ class APIEndpoints:
                 except ValueError as exc:
                     return self._error(str(exc))
 
-            # Only the new MCP import path is staged transactionally. Legacy
-            # imports retain their existing callbacks/merge semantics.
-            import_target = copy.deepcopy(self.config) if "mcp" in imported_config else self.config
-            updated_sections = []
-            restart_required = False
+            # Merge and save in one hold of the config write lock: another
+            # writer (the CLI) saving or refreshing the login ACL in between
+            # would act on a half-imported config.
+            with _CONFIG_WRITE_LOCK:
+                # Only the new MCP import path is staged transactionally. Legacy
+                # imports retain their existing callbacks/merge semantics.
+                import_target = (
+                    copy.deepcopy(self.config) if "mcp" in imported_config else self.config
+                )
+                updated_sections = []
+                restart_required = False
 
-            for section, value in imported_config.items():
-                if section not in ALLOWED_SECTIONS:
-                    logger.info(f"Config import: skipping unknown section '{section}'")
-                    continue
+                for section, value in imported_config.items():
+                    if section not in ALLOWED_SECTIONS:
+                        logger.info(f"Config import: skipping unknown section '{section}'")
+                        continue
 
-                if section == "repeater" and isinstance(value, dict):
-                    # Preserve security secrets that are redacted
-                    sec = value.get("security", {})
-                    if isinstance(sec, dict):
-                        cur_sec = self.config.get("repeater", {}).get("security", {})
-                        for field in ("admin_password", "guest_password", "jwt_secret"):
-                            if sec.get(field) == "*** REDACTED ***":
-                                sec[field] = cur_sec.get(field, "")
-                        # The rotation epoch is device-local and never importable;
-                        # ConfigManager decides it when the import is committed.
-                        sec.pop(CREDENTIAL_EPOCH_KEY, None)
-                        if CREDENTIAL_EPOCH_KEY in cur_sec:
-                            sec[CREDENTIAL_EPOCH_KEY] = cur_sec[CREDENTIAL_EPOCH_KEY]
-                    # Restore identity_key only if a real (non-redacted) hex value is provided
-                    ik = value.get("identity_key")
-                    if ik and isinstance(ik, str) and ik != "*** REDACTED ***":
-                        try:
-                            value["identity_key"] = bytes.fromhex(ik)
-                            if value["identity_key"] != self.config.get("repeater", {}).get(
-                                "identity_key"
+                    if section == "repeater" and isinstance(value, dict):
+                        # Preserve security secrets that are redacted
+                        sec = value.get("security", {})
+                        if isinstance(sec, dict):
+                            cur_sec = self.config.get("repeater", {}).get("security", {})
+                            for field in (
+                                "admin_password",
+                                "guest_password",
+                                "ro_password",
+                                "jwt_secret",
                             ):
-                                restart_required = True
-                        except ValueError:
-                            logger.warning("Config import: invalid identity_key hex, skipping")
+                                if sec.get(field) == "*** REDACTED ***":
+                                    sec[field] = cur_sec.get(field, "")
+                            # The rotation epoch is device-local and never importable;
+                            # ConfigManager decides it when the import is committed.
+                            sec.pop(CREDENTIAL_EPOCH_KEY, None)
+                            if CREDENTIAL_EPOCH_KEY in cur_sec:
+                                sec[CREDENTIAL_EPOCH_KEY] = cur_sec[CREDENTIAL_EPOCH_KEY]
+                        # Restore identity_key only if a real (non-redacted) hex value is provided
+                        ik = value.get("identity_key")
+                        if ik and isinstance(ik, str) and ik != "*** REDACTED ***":
+                            try:
+                                value["identity_key"] = bytes.fromhex(ik)
+                                if value["identity_key"] != self.config.get("repeater", {}).get(
+                                    "identity_key"
+                                ):
+                                    restart_required = True
+                            except ValueError:
+                                logger.warning("Config import: invalid identity_key hex, skipping")
+                                value.pop("identity_key", None)
+                        else:
                             value.pop("identity_key", None)
-                    else:
-                        value.pop("identity_key", None)
-                    value.pop("identity_file", None)
+                        value.pop("identity_file", None)
 
-                if section == "identities" and isinstance(value, dict):
-                    # Preserve identity keys that are redacted
-                    for id_section in ("room_servers", "companions"):
-                        entries = value.get(id_section, []) or []
-                        cur_entries = self.config.get("identities", {}).get(id_section, []) or []
-                        cur_by_name = {e.get("name"): e for e in cur_entries}
-                        for entry in entries:
-                            if entry.get("identity_key") == "*** REDACTED ***":
-                                existing = cur_by_name.get(entry.get("name"), {})
-                                entry["identity_key"] = existing.get("identity_key", "")
+                    if section == "identities" and isinstance(value, dict):
+                        # Preserve identity keys that are redacted
+                        for id_section in ("room_servers", "companions"):
+                            entries = value.get(id_section, []) or []
+                            cur_entries = (
+                                self.config.get("identities", {}).get(id_section, []) or []
+                            )
+                            cur_by_name = {e.get("name"): e for e in cur_entries}
+                            for entry in entries:
+                                if entry.get("identity_key") == "*** REDACTED ***":
+                                    existing = cur_by_name.get(entry.get("name"), {})
+                                    entry["identity_key"] = existing.get("identity_key", "")
 
-                if section == "mqtt_brokers" and isinstance(value, dict):
-                    # Preserve broker passwords that are redacted
-                    cur_brokers = (self.config.get("mqtt_brokers") or {}).get("brokers") or []
-                    cur_by_name = {}
-                    for b in cur_brokers:
-                        if isinstance(b, dict):
-                            # A name two brokers share restores neither password.
-                            cur_by_name[b.get("name")] = {} if b.get("name") in cur_by_name else b
-                    for broker in value.get("brokers") or []:
-                        if (
-                            isinstance(broker, dict)
-                            and broker.get("password") == REDACTED_CONFIG_VALUE
-                        ):
-                            existing = cur_by_name.get(broker.get("name"), {})
-                            broker["password"] = existing.get("password", "")
+                    if section == "mqtt_brokers" and isinstance(value, dict):
+                        # Preserve broker passwords that are redacted
+                        cur_brokers = (self.config.get("mqtt_brokers") or {}).get("brokers") or []
+                        cur_by_name = {}
+                        for b in cur_brokers:
+                            if isinstance(b, dict):
+                                # A name two brokers share restores neither password.
+                                cur_by_name[b.get("name")] = (
+                                    {} if b.get("name") in cur_by_name else b
+                                )
+                        for broker in value.get("brokers") or []:
+                            if (
+                                isinstance(broker, dict)
+                                and broker.get("password") == REDACTED_CONFIG_VALUE
+                            ):
+                                existing = cur_by_name.get(broker.get("name"), {})
+                                broker["password"] = existing.get("password", "")
 
-                if section == "mqtt" and isinstance(value, dict):
-                    # Backward compatibility: treat legacy "mqtt" section as
-                    # current "mqtt_brokers" during restore.
-                    section = "mqtt_brokers"
+                    if section == "mqtt" and isinstance(value, dict):
+                        # Backward compatibility: treat legacy "mqtt" section as
+                        # current "mqtt_brokers" during restore.
+                        section = "mqtt_brokers"
 
-                if section in {
-                    "radio",
-                    "radios",
-                    "fabric",
-                    "sx1262",
-                    "ch341",
-                    "kiss",
-                    "modem_usb",
-                    "modem_tcp",
-                    "sensors",
-                    "gps",
-                    "radio_type",
-                    "mqtt_brokers",
-                    "letsmesh",
-                    "mcp",
-                    "identities",
-                }:
-                    restart_required = True
+                    if section in {
+                        "radio",
+                        "radios",
+                        "fabric",
+                        "sx1262",
+                        "ch341",
+                        "kiss",
+                        "modem_usb",
+                        "modem_tcp",
+                        "sensors",
+                        "gps",
+                        "radio_type",
+                        "mqtt_brokers",
+                        "letsmesh",
+                        "mcp",
+                        "identities",
+                    }:
+                        restart_required = True
 
-                if section == "radio_type":
-                    # radio_type is a top-level scalar, not a dict
-                    import_target[section] = value
-                elif section == "radios":
-                    # Multi-radio list must replace wholesale (never dict-merge).
-                    # Allow null/[] to clear multi-radio mode and fall back to
-                    # legacy top-level radio_type/radio/sx1262/....
-                    if value is None:
-                        import_target.pop("radios", None)
-                    elif isinstance(value, list):
+                    if section == "radio_type":
+                        # radio_type is a top-level scalar, not a dict
                         import_target[section] = value
+                    elif section == "radios":
+                        # Multi-radio list must replace wholesale (never dict-merge).
+                        # Allow null/[] to clear multi-radio mode and fall back to
+                        # legacy top-level radio_type/radio/sx1262/....
+                        if value is None:
+                            import_target.pop("radios", None)
+                        elif isinstance(value, list):
+                            import_target[section] = value
+                        else:
+                            return self._error("radios must be a list or null")
                     else:
-                        return self._error("radios must be a list or null")
+                        if section not in import_target:
+                            import_target[section] = {}
+                        if isinstance(value, dict) and isinstance(import_target[section], dict):
+                            import_target[section].update(value)
+                        else:
+                            import_target[section] = value
+
+                    updated_sections.append(section)
+
+                if not updated_sections:
+                    return self._error("No valid configuration sections found in import")
+
+                # Keep authenticated restores closed even when restoring defaults.
+                # Partial first-run restores must still allow the existing wizard;
+                # finish provisioning once credentials have actually been supplied.
+                # setup_completed is deliberately not an importable section.
+                if request_user or not self._setup_status_from_config(import_target)[0]:
+                    import_target["setup_completed"] = True
+
+                if "mcp" in imported_config:
+                    # One real ConfigManager transaction: failures leave both disk
+                    # and shared credentials/settings untouched, and never live apply.
+                    updates = {section: import_target.get(section) for section in updated_sections}
+                    if "setup_completed" in import_target:
+                        updates["setup_completed"] = import_target["setup_completed"]
+                    result = self.config_manager.update_and_save(
+                        updates=updates,
+                        live_update=True,
+                        live_update_sections=updated_sections,
+                    )
+                    if not result.get("saved"):
+                        cherrypy.response.status = 500
+                        return {
+                            "success": False,
+                            "saved": False,
+                            "error": result.get(
+                                "error", "Failed to save imported MCP configuration"
+                            ),
+                        }
+                    saved = True
                 else:
-                    if section not in import_target:
-                        import_target[section] = {}
-                    if isinstance(value, dict) and isinstance(import_target[section], dict):
-                        import_target[section].update(value)
-                    else:
-                        import_target[section] = value
-
-                updated_sections.append(section)
-
-            if not updated_sections:
-                return self._error("No valid configuration sections found in import")
-
-            # Keep authenticated restores closed even when restoring defaults.
-            # Partial first-run restores must still allow the existing wizard;
-            # finish provisioning once credentials have actually been supplied.
-            # setup_completed is deliberately not an importable section.
-            if request_user or not self._setup_status_from_config(import_target)[0]:
-                import_target["setup_completed"] = True
-
-            if "mcp" in imported_config:
-                # One real ConfigManager transaction: failures leave both disk
-                # and shared credentials/settings untouched, and never live apply.
-                updates = {section: import_target.get(section) for section in updated_sections}
-                if "setup_completed" in import_target:
-                    updates["setup_completed"] = import_target["setup_completed"]
-                result = self.config_manager.update_and_save(
-                    updates=updates,
-                    live_update=True,
-                    live_update_sections=updated_sections,
-                )
-                if not result.get("saved"):
-                    cherrypy.response.status = 500
-                    return {
-                        "success": False,
-                        "saved": False,
-                        "error": result.get("error", "Failed to save imported MCP configuration"),
-                    }
-                saved = True
-            else:
-                # Preserve pre-existing legacy import persistence behavior.
-                self.config_manager.update_and_save(
-                    updates={},  # Already applied above
-                    live_update=True,
-                    live_update_sections=updated_sections,
-                )
-                saved = self.config_manager.save_to_file()
+                    # Preserve pre-existing legacy import persistence behavior,
+                    # live-reloading under the lock so the reload applies this
+                    # import in order with other writers.
+                    self.config_manager.update_and_save(
+                        updates={},  # Already applied above
+                        live_update=True,
+                        live_update_sections=updated_sections,
+                    )
+                    saved = self.config_manager.save_to_file()
 
             return {
                 "success": True,

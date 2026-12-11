@@ -93,6 +93,8 @@ class LoginHelper:
                 "admin_password": admin_password,
                 "guest_password": guest_password,
                 "allow_read_only": settings.get("allow_read_only", True),
+                # Firmware rooms have no read-only password.
+                "ro_password": None,
             }
         else:
             # Repeater uses security from repeater.security in config
@@ -106,6 +108,7 @@ class LoginHelper:
                 "admin_password": admin_password,
                 "guest_password": guest_password,
                 "allow_read_only": security.get("allow_read_only", False),
+                "ro_password": security.get("ro_password") or None,
             }
             if not admin_password and not guest_password:
                 logger.warning(
@@ -134,6 +137,7 @@ class LoginHelper:
                 final_security["guest_password"],
                 final_security["allow_read_only"],
                 identity_label=label,
+                ro_password=final_security["ro_password"],
             )
             self._drop_acl(identity_acl, keep_name=name)
         else:
@@ -145,6 +149,7 @@ class LoginHelper:
                 admin_password=final_security["admin_password"],
                 guest_password=final_security["guest_password"],
                 allow_read_only=final_security["allow_read_only"],
+                ro_password=final_security["ro_password"],
                 store=self.sqlite_handler,
                 local_identity=identity,
                 identity_label=label,
@@ -289,6 +294,7 @@ class LoginHelper:
             security.get("admin_password"),
             security.get("guest_password"),
             bool(security.get("allow_read_only", False)),
+            ro_password=security.get("ro_password"),
         )
 
         logger.info("Refreshed repeater ACL security settings from config")

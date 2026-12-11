@@ -3664,6 +3664,10 @@ paths:
                             has_guest_password:
                               type: boolean
                               example: true
+                            has_ro_password:
+                              type: boolean
+                              description: Repeater read-only password set (always false for room servers)
+                              example: false
                             allow_read_only:
                               type: boolean
                               example: true
