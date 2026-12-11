@@ -13,6 +13,7 @@ assert _SPEC and _SPEC.loader
 _SPEC.loader.exec_module(_MODULE)
 GPSService = _MODULE.GPSService
 NMEAParser = _MODULE.NMEAParser
+public_gps_source = _MODULE.public_gps_source
 
 
 def _sentence(payload: str) -> str:
@@ -664,3 +665,201 @@ def test_gps_service_fuzzes_persisted_repeater_location():
     snapshot = service.get_snapshot()
     assert snapshot["location_update"]["last_latitude"] == 42.835
     assert snapshot["location_update"]["last_longitude"] == -71.108
+
+
+def _in_view(parser):
+    return [
+        (sat["constellation"], sat["prn"], sat["used"])
+        for sat in parser.snapshot()["satellites"]["in_view"]
+    ]
+
+
+def test_gsv_signal_id_is_not_read_as_a_satellite():
+    parser = NMEAParser()
+    # NMEA 4.10+: three satellites, then signal ID 1.
+    assert parser.ingest_sentence(
+        _sentence("GPGSV,1,1,03,04,77,045,42,05,13,180,35,09,07,095,29,1")
+    )
+    # Four satellites, then signal ID 7.
+    assert parser.ingest_sentence(
+        _sentence("GAGSV,1,1,04,02,50,150,38,11,25,220,30,12,10,300,,19,05,010,22,7")
+    )
+
+    satellites = parser.snapshot()["satellites"]
+    assert [(sat["constellation"], sat["prn"]) for sat in satellites["in_view"]] == [
+        ("gps", "04"),
+        ("gps", "05"),
+        ("gps", "09"),
+        ("galileo", "02"),
+        ("galileo", "11"),
+        ("galileo", "12"),
+        ("galileo", "19"),
+    ]
+    assert satellites["in_view_count"] == 7
+    assert all(sat["elevation_degrees"] is not None for sat in satellites["in_view"])
+
+
+def test_gsv_from_one_system_does_not_erase_the_others():
+    parser = NMEAParser()
+    parser.ingest_many(
+        [
+            _sentence("GPGSV,2,1,05,02,64,201,41,05,38,062,36,07,12,311,22,09,71,144,44"),
+            _sentence("GPGSV,2,2,05,13,09,040,"),
+            _sentence("GLGSV,1,1,02,65,40,100,33,88,20,250,27"),
+            _sentence("GAGSV,1,1,02,02,50,150,38,11,25,220,30"),
+        ]
+    )
+    expected = [
+        ("gps", "02"),
+        ("gps", "05"),
+        ("gps", "07"),
+        ("gps", "09"),
+        ("gps", "13"),
+        ("glonass", "65"),
+        ("glonass", "88"),
+        ("galileo", "02"),
+        ("galileo", "11"),
+    ]
+    assert [(system, prn) for system, prn, _used in _in_view(parser)] == expected
+    assert parser.snapshot()["satellites"]["in_view_count"] == 9
+
+    # The next GPS cycle starts: every other system must stay listed, and the
+    # GPS satellites not yet repeated keep their place until the cycle ends.
+    parser.ingest_sentence(
+        _sentence("GPGSV,2,1,05,02,65,202,43,05,38,062,36,07,12,311,22,09,71,144,44")
+    )
+    assert [(system, prn) for system, prn, _used in _in_view(parser)] == expected
+    gps_02 = parser.snapshot()["satellites"]["in_view"][0]
+    assert (gps_02["elevation_degrees"], gps_02["snr_db"]) == (65, 43.0)
+
+
+def test_gsv_drops_a_satellite_that_the_next_complete_cycle_omits():
+    parser = NMEAParser()
+    parser.ingest_sentence(_sentence("GPGSV,1,1,03,04,77,045,42,05,13,180,35,09,07,095,29"))
+    parser.ingest_sentence(_sentence("GPGSV,1,1,02,04,77,045,42,09,07,095,29"))
+    assert [prn for _system, prn, _used in _in_view(parser)] == ["04", "09"]
+
+
+def test_gsa_per_system_marks_only_that_systems_satellites_as_used():
+    parser = NMEAParser()
+    parser.ingest_many(
+        [
+            _sentence("GPGSV,1,1,02,02,64,201,41,05,38,062,36,1"),
+            _sentence("GLGSV,1,1,02,65,40,100,33,88,20,250,27,1"),
+            _sentence("GAGSV,1,1,02,02,50,150,38,11,25,220,30,7"),
+            # One GSA per system, told apart by the trailing system ID.
+            _sentence("GNGSA,A,3,05,,,,,,,,,,,,1.4,0.8,1.1,1"),
+            _sentence("GNGSA,A,3,65,88,,,,,,,,,,,1.4,0.8,1.1,2"),
+            _sentence("GNGSA,A,3,11,,,,,,,,,,,,1.4,0.8,1.1,3"),
+        ]
+    )
+    assert _in_view(parser) == [
+        ("gps", "02", False),
+        ("gps", "05", True),
+        ("glonass", "65", True),
+        ("glonass", "88", True),
+        # Galileo 02 is not in use even though a GPS or Galileo "02" exists.
+        ("galileo", "02", False),
+        ("galileo", "11", True),
+    ]
+    satellites = parser.snapshot()["satellites"]
+    assert satellites["used_count"] == 4
+    assert satellites["used_prns"] == ["05", "65", "88", "11"]
+    assert satellites["used_by_constellation"] == {
+        "gps": ["05"],
+        "glonass": ["65", "88"],
+        "galileo": ["11"],
+    }
+    assert satellites["snr"]["max"] == 41.0
+
+
+def test_gsa_without_system_id_is_assigned_by_talker_or_number_range():
+    parser = NMEAParser()
+    parser.ingest_many(
+        [
+            _sentence("GPGSV,1,1,02,02,64,201,41,05,38,062,36"),
+            _sentence("GLGSV,1,1,02,65,40,100,33,88,20,250,27"),
+            # Older receivers: two GNGSA sentences and no system ID.
+            _sentence("GNGSA,A,3,02,05,,,,,,,,,,,1.4,0.8,1.1"),
+            _sentence("GNGSA,A,3,88,,,,,,,,,,,,1.4,0.8,1.1"),
+        ]
+    )
+    assert _in_view(parser) == [
+        ("gps", "02", True),
+        ("gps", "05", True),
+        ("glonass", "65", False),
+        ("glonass", "88", True),
+    ]
+    assert parser.snapshot()["satellites"]["used_count"] == 3
+
+
+def test_fix_membership_is_unknown_until_a_gsa_arrives():
+    parser = NMEAParser()
+    parser.ingest_sentence(_sentence("GPGSV,1,1,01,04,77,045,42"))
+    assert _in_view(parser) == [("gps", "04", None)]
+
+
+def test_gp_only_receiver_reports_other_systems_in_extended_ranges():
+    parser = NMEAParser()
+    parser.ingest_many(
+        [
+            _sentence("GPGSV,1,1,04,05,38,062,36,46,30,200,33,70,40,100,31,133,25,210,30"),
+            _sentence("GPGSA,A,3,05,70,,,,,,,,,,,1.4,0.8,1.1"),
+        ]
+    )
+    assert _in_view(parser) == [
+        ("gps", "05", True),
+        ("glonass", "70", True),
+        ("sbas", "46", False),
+        ("sbas", "133", False),
+    ]
+
+
+def test_a_system_that_stops_reporting_expires(monkeypatch):
+    clock = [1000.0]
+    monkeypatch.setattr(_MODULE.time, "monotonic", lambda: clock[0])
+    parser = NMEAParser()
+    parser.ingest_sentence(_sentence("GPGSV,1,1,01,04,77,045,42"))
+    parser.ingest_sentence(_sentence("GLGSV,1,1,01,65,40,100,33"))
+    parser.ingest_sentence(_sentence("GNGSA,A,3,65,,,,,,,,,,,,1.4,0.8,1.1,2"))
+
+    clock[0] += 6.0
+    parser.ingest_sentence(_sentence("GPGSV,1,1,01,04,77,045,42"))
+    assert [system for system, _prn, _used in _in_view(parser)] == ["gps", "glonass"]
+
+    clock[0] += 6.0
+    # Any sentence moves the clock on; GLONASS has now been silent for 12 seconds.
+    parser.ingest_sentence(_sentence("GPGSV,1,1,01,04,77,045,42"))
+    satellites = parser.snapshot()["satellites"]
+    assert [sat["constellation"] for sat in satellites["in_view"]] == ["gps"]
+    assert satellites["used_prns"] == []
+    assert satellites["in_view"][0]["used"] is None
+
+
+def test_gga_count_is_used_when_gsa_names_no_satellites():
+    parser = NMEAParser()
+    parser.ingest_sentence(
+        _sentence("GPGGA,123519,4807.038,N,01131.000,E,1,08,0.9,545.4,M,46.9,M,,")
+    )
+    parser.ingest_sentence(_sentence("GPGSA,A,1,,,,,,,,,,,,,99.9,99.9,99.9"))
+    assert parser.snapshot()["satellites"]["used_count"] == 8
+
+
+def test_public_gps_source_never_includes_credentials():
+    source = public_gps_source(
+        {
+            "enabled": True,
+            "source": "modem_http",
+            "host": "192.168.8.1",
+            "port": 80,
+            "endpoint": "/api/stats",
+            "username": "admin",
+            "password": "hunter2",
+            "token": "abc",
+        }
+    )
+    assert source["type"] == "modem_http"
+    assert source["host"] == "192.168.8.1"
+    assert "password" not in source and "username" not in source and "token" not in source
+    assert "hunter2" not in json.dumps(source)
+    assert public_gps_source(None)["type"] is None

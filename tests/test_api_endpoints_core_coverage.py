@@ -2110,6 +2110,28 @@ def test_gps_snapshot_when_service_present_and_default_when_absent(cherrypy_ctx)
     assert out2["data"]["status"]["state"] == "disabled"
 
 
+def test_gps_default_snapshot_does_not_expose_modem_credentials(cherrypy_ctx):
+    api = _make_api(
+        {
+            "gps": {
+                "enabled": False,
+                "source": "modem_http",
+                "host": "m.local",
+                "username": "admin",
+                "password": "hunter2",
+            }
+        }
+    )
+    api.daemon_instance = SimpleNamespace(gps_service=None)
+    out = api.gps()
+    source = out["data"]["source"]
+    assert source["type"] == "modem_http"
+    assert source["host"] == "m.local"
+    assert "password" not in source
+    assert "username" not in source
+    assert "hunter2" not in repr(out)
+
+
 def test_check_pymc_console_and_mqtt_status_and_broker_presets(cherrypy_ctx):
     request, _ = cherrypy_ctx
     api = _make_api()

@@ -44,6 +44,57 @@ GSA_FIX_TYPE_LABELS = {
     3: "3D fix",
 }
 
+# Navigation system by NMEA talker ID, and by the system ID that NMEA 4.10 and
+# later append to GSA. "GN" is absent on purpose: it means "more than one".
+TALKER_CONSTELLATIONS = {
+    "GP": "gps",
+    "GL": "glonass",
+    "GA": "galileo",
+    "GB": "beidou",
+    "BD": "beidou",
+    "GQ": "qzss",
+    "QZ": "qzss",
+    "GI": "navic",
+}
+SYSTEM_ID_CONSTELLATIONS = {
+    1: "gps",
+    2: "glonass",
+    3: "galileo",
+    4: "beidou",
+    5: "qzss",
+    6: "navic",
+}
+CONSTELLATION_ORDER = ("gps", "glonass", "galileo", "beidou", "qzss", "navic", "sbas", "unknown")
+
+# A system whose satellite reports stop arriving has dropped out of the
+# receiver's output. Receivers repeat GSV and GSA every one to five seconds.
+SATELLITE_REPORT_TTL_SECONDS = 8.0
+
+# Fields of the gps config section that are safe to show on the diagnostics
+# page. The section also holds the modem's HTTP credentials.
+GPS_SOURCE_PUBLIC_FIELDS = (
+    "device",
+    "baud_rate",
+    "source_path",
+    "host",
+    "port",
+    "endpoint",
+    "read_timeout_seconds",
+    "poll_interval_seconds",
+    "stale_after_seconds",
+    "advertise_gps_location",
+    "location_precision_digits",
+)
+
+
+def public_gps_source(gps_config: Any) -> Dict[str, Any]:
+    """Describe the configured GPS source without its credentials."""
+    config = gps_config if isinstance(gps_config, dict) else {}
+    source: Dict[str, Any] = {"type": config.get("source")}
+    for field in GPS_SOURCE_PUBLIC_FIELDS:
+        source[field] = config.get(field)
+    return source
+
 
 def _to_float(value: Any) -> Optional[float]:
     if value in (None, ""):
@@ -53,6 +104,44 @@ def _to_float(value: Any) -> Optional[float]:
     except (TypeError, ValueError):
         return None
     return result if math.isfinite(result) else None
+
+
+def _prn_key(value: Any) -> str:
+    """Satellite number for comparison: "05", "5" and 5 are the same satellite."""
+    text = str(value).strip()
+    return str(int(text)) if text.isdigit() else text.upper()
+
+
+def _constellation_from_prn(number: Optional[int]) -> str:
+    """Navigation system from the extended NMEA satellite-number ranges."""
+    if number is None:
+        return "unknown"
+    if 1 <= number <= 32:
+        return "gps"
+    if 33 <= number <= 64 or 120 <= number <= 158:
+        return "sbas"
+    if 65 <= number <= 96:
+        return "glonass"
+    if 193 <= number <= 200:
+        return "qzss"
+    if 201 <= number <= 237 or 401 <= number <= 437:
+        return "beidou"
+    if 301 <= number <= 336:
+        return "galileo"
+    return "unknown"
+
+
+def _satellite_constellation(talker: Optional[str], prn: Any) -> str:
+    """Navigation system of a satellite named in a GSV sentence."""
+    number = _to_int(prn)
+    system = TALKER_CONSTELLATIONS.get((talker or "").upper())
+    if system is None:
+        return _constellation_from_prn(number)
+    if system == "gps" and number is not None and number > 32:
+        # A receiver that only speaks as GP reports augmentation and other
+        # systems' satellites in the extended number ranges.
+        return _constellation_from_prn(number)
+    return system
 
 
 def _to_int(value: Any) -> Optional[int]:
@@ -248,6 +337,7 @@ class NMEAParser:
         self.satellites: Dict[str, Any] = {
             "used_count": None,
             "used_prns": [],
+            "used_by_constellation": {},
             "in_view_count": None,
             "in_view": [],
             "snr": {
@@ -273,6 +363,11 @@ class NMEAParser:
         self._sentence_counters: Counter = Counter()
         self._recent_sentences = deque(maxlen=self.retain_sentences)
         self._unhandled_sentence_types = set()
+        # Satellites in view, kept per talker and signal so one system's GSV
+        # cycle never replaces another's. Satellites in use, kept per system.
+        self._gsv_groups: Dict[Tuple[str, str], Dict[str, Any]] = {}
+        self._gsa_groups: Dict[str, Dict[str, Any]] = {}
+        self._gga_used_count: Optional[int] = None
 
     def reset(self):
         with self._lock:
@@ -544,6 +639,7 @@ class NMEAParser:
             self.position["longitude"] = longitude
 
         if satellites_used is not None:
+            self._gga_used_count = satellites_used
             self.satellites["used_count"] = satellites_used
 
         hdop = _to_float(self._field(fields, 8))
@@ -566,20 +662,32 @@ class NMEAParser:
             )
 
     def _parse_gsa(self, fields: List[str]):
-        # $GPGSA,mode,fix_type,sv1..sv12,pdop,hdop,vdop
+        # $GPGSA,mode,fix_type,sv1..sv12,pdop,hdop,vdop[,system_id]
+        # A multi-system receiver sends one GSA per system each second.
+        talker = fields[0][:-3].upper()
         fix_type = _to_int(self._field(fields, 2))
-        used_prns = [value for value in fields[3:15] if value]
+        used_prns = [value.strip() for value in fields[3:15] if value.strip()]
+        system_id = _to_int(self._field(fields, 18))
         self.raw_attributes["GSA"] = {
             "mode": self._field(fields, 1),
+            "system_id": system_id,
         }
         if fix_type is not None:
             self.fix["gsa_fix_type"] = fix_type
             self.fix["gsa_fix_type_label"] = GSA_FIX_TYPE_LABELS.get(fix_type, f"type {fix_type}")
             self.fix["valid"] = fix_type > 1 or self.fix.get("valid", False)
 
-        self.satellites["used_prns"] = used_prns
-        if used_prns:
-            self.satellites["used_count"] = len(used_prns)
+        system = SYSTEM_ID_CONSTELLATIONS.get(system_id) if system_id is not None else None
+        if system is None:
+            system = TALKER_CONSTELLATIONS.get(talker)
+        if system is None and used_prns:
+            inferred = _constellation_from_prn(_to_int(used_prns[0]))
+            system = "gps" if inferred == "sbas" else inferred
+        # An empty list from a system that cannot be identified says nothing
+        # about which satellites are in use, so it changes nothing.
+        if system is not None:
+            self._gsa_groups[system] = {"prns": used_prns, "updated": time.monotonic()}
+        self._rebuild_satellites_unlocked()
 
         pdop = _to_float(self._field(fields, 15))
         hdop = _to_float(self._field(fields, 16))
@@ -592,33 +700,132 @@ class NMEAParser:
             self.accuracy["vdop"] = vdop
 
     def _parse_gsv(self, fields: List[str]):
-        # $GPGSV,total_msgs,msg_num,sats_in_view,prn,elev,az,snr,...
+        # $GPGSV,total_msgs,msg_num,sats_in_view,(prn,elev,az,snr)...[,signal_id]
+        talker = fields[0][:-3].upper()
         total_messages = _to_int(self._field(fields, 1))
         message_number = _to_int(self._field(fields, 2))
         satellites_in_view = _to_int(self._field(fields, 3))
-        current = [] if message_number == 1 else list(self.satellites.get("in_view") or [])
+        body = fields[4:]
+        signal_id = ""
+        if len(body) % 4 == 1:
+            # NMEA 4.10 and later end the sentence with a signal ID. It is not
+            # the start of another satellite.
+            signal_id = body[-1].strip()
+            body = body[:-1]
 
-        for idx in range(4, len(fields), 4):
-            prn = self._field(fields, idx)
+        now = time.monotonic()
+        group = self._gsv_groups.setdefault(
+            (talker, signal_id), {"satellites": {}, "pending": {}, "in_view_count": None}
+        )
+        if message_number is None or message_number <= 1:
+            group["pending"] = {}
+        for idx in range(0, len(body), 4):
+            prn = body[idx].strip()
             if not prn:
                 continue
-            satellite = {
+            group["pending"][_prn_key(prn)] = {
                 "prn": prn,
-                "elevation_degrees": _to_int(self._field(fields, idx + 1)),
-                "azimuth_degrees": _to_int(self._field(fields, idx + 2)),
-                "snr_db": _to_float(self._field(fields, idx + 3)),
+                "elevation_degrees": _to_int(self._field(body, idx + 1)),
+                "azimuth_degrees": _to_int(self._field(body, idx + 2)),
+                "snr_db": _to_float(self._field(body, idx + 3)),
+                "constellation": _satellite_constellation(talker, prn),
+                "talker": talker,
             }
-            current.append(satellite)
+        group["in_view_count"] = satellites_in_view
+        group["updated"] = now
+        if total_messages is None or message_number is None or message_number >= total_messages:
+            # End of this talker's list: satellites it no longer names are gone.
+            group["satellites"] = group["pending"]
+            group["pending"] = {}
 
-        # Deduplicate by PRN while preserving last value for each satellite.
-        by_prn = {sat["prn"]: sat for sat in current}
-        in_view = sorted(by_prn.values(), key=lambda item: item["prn"])
-        self.satellites["in_view"] = in_view
-        self.satellites["in_view_count"] = satellites_in_view
         self.raw_attributes["GSV"] = {
             "total_messages": total_messages,
             "last_message_number": message_number,
+            "talker": talker,
+            "signal_id": signal_id or None,
         }
+        self._rebuild_satellites_unlocked()
+
+    def _rebuild_satellites_unlocked(self):
+        """Combine every system's reports into the satellite lists of the snapshot."""
+        now = time.monotonic()
+        for groups in (self._gsv_groups, self._gsa_groups):
+            for key in [
+                key
+                for key, group in groups.items()
+                if now - group["updated"] > SATELLITE_REPORT_TTL_SECONDS
+            ]:
+                del groups[key]
+
+        merged: Dict[Tuple[str, str], Dict[str, Any]] = {}
+        counts: Dict[str, int] = {}
+        for (talker, _signal), group in self._gsv_groups.items():
+            if group["in_view_count"] is not None:
+                counts[talker] = max(counts.get(talker, 0), group["in_view_count"])
+            # While a list is being re-sent, satellites already repeated take
+            # their new values and the rest keep the previous ones.
+            for prn_key, satellite in {**group["satellites"], **group["pending"]}.items():
+                key = (satellite["constellation"], prn_key)
+                existing = merged.get(key)
+                if existing is None:
+                    merged[key] = dict(satellite)
+                    continue
+                # The same satellite on a second signal: keep the stronger reading.
+                for field in ("elevation_degrees", "azimuth_degrees"):
+                    if existing[field] is None:
+                        existing[field] = satellite[field]
+                if satellite["snr_db"] is not None and (
+                    existing["snr_db"] is None or satellite["snr_db"] > existing["snr_db"]
+                ):
+                    existing["snr_db"] = satellite["snr_db"]
+
+        used_by_system = {
+            system: {_prn_key(prn) for prn in group["prns"]}
+            for system, group in self._gsa_groups.items()
+        }
+        for (constellation, prn_key), satellite in merged.items():
+            if not used_by_system:
+                satellite["used"] = None
+                continue
+            # Augmentation satellites are listed with GPS. Numbers from 65 up
+            # belong to one system only, whichever sentence names them.
+            system = "gps" if constellation == "sbas" else constellation
+            number = _to_int(satellite["prn"])
+            satellite["used"] = prn_key in used_by_system.get(system, ()) or (
+                number is not None
+                and number >= 65
+                and any(prn_key in prns for prns in used_by_system.values())
+            )
+
+        def order(satellite: Dict[str, Any]):
+            number = _to_int(satellite["prn"])
+            return (
+                CONSTELLATION_ORDER.index(satellite["constellation"]),
+                number if number is not None else 10**6,
+                satellite["prn"],
+            )
+
+        in_view = sorted(merged.values(), key=order)
+        self.satellites["in_view"] = in_view
+        self.satellites["in_view_count"] = (
+            max(sum(counts.values()), len(in_view)) if counts else (len(in_view) or None)
+        )
+
+        used_prns: List[str] = []
+        used_by_constellation: Dict[str, List[str]] = {}
+        for system in CONSTELLATION_ORDER:
+            group = self._gsa_groups.get(system)
+            if group is None:
+                continue
+            used_by_constellation[system] = list(group["prns"])
+            used_prns.extend(prn for prn in group["prns"] if prn not in used_prns)
+        self.satellites["used_prns"] = used_prns
+        self.satellites["used_by_constellation"] = used_by_constellation
+        used_total = sum(len(prns) for prns in used_by_constellation.values())
+        if used_total:
+            self.satellites["used_count"] = used_total
+        elif self._gga_used_count is not None:
+            self.satellites["used_count"] = self._gga_used_count
 
     def _parse_vtg(self, fields: List[str]):
         # $GPVTG,cog,T,cog_magnetic,M,sog_knots,N,sog_kmh,K,...
@@ -653,6 +860,10 @@ class NMEAParser:
             self.raw_attributes["unhandled_sentence_types"] = sorted(self._unhandled_sentence_types)
 
     def _refresh_derived_unlocked(self):
+        if self._gsv_groups or self._gsa_groups:
+            # Also runs as other sentences arrive, so a system that stops
+            # reporting is dropped without waiting for the next GSV or GSA.
+            self._rebuild_satellites_unlocked()
         snrs = [
             sat.get("snr_db")
             for sat in self.satellites.get("in_view", [])
