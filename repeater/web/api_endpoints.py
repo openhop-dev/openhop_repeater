@@ -6059,6 +6059,10 @@ class APIEndpoints:
             path_hash_mode = self.config.get("mesh", {}).get("path_hash_mode", 0)
             byte_count = {0: 1, 1: 2, 2: 3}.get(path_hash_mode, 1)
 
+            # TRACE hashes are 1, 2, 4 or 8 bytes, never three bytes.
+            if byte_count == 3:
+                return self._error("Neighbor ping requires 1- or 2-byte hashes")
+
             trace_flags = {1: 0x00, 2: 0x01}.get(byte_count, 0x00)
             hex_chars = byte_count * 2
             max_hash = (1 << (byte_count * 8)) - 1
@@ -6090,9 +6094,15 @@ class APIEndpoints:
             # Create trace packet
             from openhop_core.protocol import PacketBuilder
 
-            path_bytes = list(target_hash.to_bytes(byte_count, "big"))
+            identity = getattr(self.daemon_instance, "local_identity", None)
+            if identity is None:
+                return self._error("Local repeater identity not available")
+            local_hash = bytes(identity.get_public_key())[:byte_count]
+            # Close the route locally so a returned hop, not our own request,
+            # is what completes the ping through the strict trace matcher.
+            path_bytes = target_hash.to_bytes(byte_count, "big") + local_hash
             packet = PacketBuilder.create_trace(
-                tag=trace_tag, auth_code=0x12345678, flags=trace_flags, path=path_bytes
+                tag=trace_tag, auth_code=0x12345678, flags=trace_flags, path=list(path_bytes)
             )
 
             # Wait for response with timeout
@@ -6101,7 +6111,7 @@ class APIEndpoints:
             async def send_and_wait():
                 """Async helper to send ping and wait for response"""
                 # Register ping with TraceHelper (must be done in async context)
-                event = trace_helper.register_ping(trace_tag, target_hash)
+                event = trace_helper.register_trace(trace_tag, path_bytes, trace_flags, timeout)
 
                 # Send packet via router
                 await router.inject_packet(packet)
