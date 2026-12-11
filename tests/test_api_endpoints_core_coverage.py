@@ -1,5 +1,6 @@
 import asyncio
 import copy
+import json
 from concurrent.futures import TimeoutError as FutureTimeoutError
 from pathlib import Path
 from types import SimpleNamespace
@@ -12,6 +13,7 @@ from openhop_core.hardware.tcp_radio import TCPLoRaRadio
 
 from repeater.airtime import AirtimeManager
 from repeater.config_manager import ConfigManager
+from repeater.data_acquisition.sqlite_handler import SQLiteHandler
 from repeater.handler_helpers.acl import (
     PERM_ACL_ADMIN,
     PERM_ACL_GUEST,
@@ -1304,6 +1306,37 @@ def test_recent_packets_and_bulk_packets(cherrypy_ctx):
         limit=10000,
         offset=0,
     )
+
+
+@pytest.mark.parametrize("endpoint", ["bulk_packets", "filtered_packets"])
+def test_packet_history_returns_stored_lbt_backoff_delays(tmp_path, cherrypy_ctx, endpoint):
+    storage = SQLiteHandler(tmp_path)
+    for timestamp, packet_hash, delays in (
+        (100.0, "with-retries", [120, 240, 80]),
+        (101.0, "without-retries", None),
+    ):
+        assert storage.store_packet(
+            {
+                "timestamp": timestamp,
+                "type": 2,
+                "route": 1,
+                "length": 15,
+                "packet_hash": packet_hash,
+                "lbt_attempts": len(delays or []),
+                "lbt_backoff_delays_ms": delays,
+            }
+        )
+    api = _make_api()
+    _attach_storage(api, storage)
+
+    result = getattr(api, endpoint)(start_timestamp="100", end_timestamp="101", limit="10")
+
+    assert result["success"] is True
+    assert result["count"] == 2
+    packets = {packet["packet_hash"]: packet for packet in result["data"]}
+    assert json.loads(packets["with-retries"]["lbt_backoff_delays_ms"]) == [120, 240, 80]
+    assert packets["with-retries"]["lbt_attempts"] == 3
+    assert packets["without-retries"]["lbt_backoff_delays_ms"] is None
 
 
 def test_filtered_packets_options_and_success(cherrypy_ctx):

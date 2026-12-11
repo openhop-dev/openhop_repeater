@@ -3437,7 +3437,7 @@ class SQLiteHandler:
                         transport_codes, payload, payload_length,
                         tx_delay_ms, rx_radio_id, tx_radio_id, tx_radio_ids,
                         packet_hash, original_path, forwarded_path,
-                        lbt_attempts, lbt_channel_busy
+                        lbt_attempts, lbt_backoff_delays_ms, lbt_channel_busy
                     FROM packets
                 """
 
