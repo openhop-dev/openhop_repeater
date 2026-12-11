@@ -277,6 +277,9 @@ async def test_slow_final_activity_write_cannot_hide_known_result_behind_http_de
     monkeypatch.setattr(ActivityStore, "finish", blocked_finish)
     try:
         async with controls.client() as session:
+            # Cache schemas before blocking writes: call_tool otherwise sends
+            # tools/list to validate its result, adding a second activity worker.
+            await session.list_tools()
             result = public_result(
                 await session.call_tool("set_repeater_mode", {"mode": "monitor"})
             )
