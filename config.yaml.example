@@ -135,6 +135,10 @@ repeater:
     # in as a guest, as in firmware.
     guest_password: "guest123"
 
+    # Read-only password (MeshCore 1.19): logs in with the read-only role.
+    # Like a guest login it is never saved. Leave empty to disable.
+    ro_password: ""
+
     # Allow a blank-password guest login even when guest_password is set
     allow_read_only: false
 
@@ -951,7 +955,72 @@ logging:
   # Log format
   format: "%(asctime)s - %(name)s - %(levelname)s - %(message)s"
 
+# Host service bootstrap policy (manual YAML, applied at daemon startup).
+# Set false for embedded/isolated instances or externally managed plugin services.
+# This prevents the daemon from provisioning/starting the host plugin-manager unit;
+# it does not grant MCP clients plugin-manager administration.
+services:
+  plugin_manager:
+    enabled: true
+
+# Optional scoped MCP listener, separate from the web UI/API listener.
+# All MCP listener-setting changes require restart; saves never live-rebind it.
+# Token creation explicitly selects read_only (UI default) or read_write.
+# Read-write also permits allowlisted settings, duty cycle, RF saves, adverts and
+# repeater restart. No global writes-enable knob; no credentials or full-config tool.
+# For normal LAN setup, only set enabled: true here, then restart.
+# The MCP tab is hidden when disabled or absent, like GPS. Once enabled, use
+# WebUI -> Configuration / Access / MCP for tokens and the agent setup prompt.
+# The WebUI does not toggle this YAML opt-in. See docs/mcp-agent-setup.md.
+# Manual YAML and authenticated config imports use this same schema. Legacy
+# imports omitting mcp preserve it; anonymous first-run imports cannot change it.
+# No SDK import, MCP state/key creation or listener occurs while disabled.
+mcp:
+  enabled: false
+  # Token mode defaults to all IPv4 interfaces, with actual socket-peer LAN
+  # admission. Prefer a specific private interface on multi-network hosts and
+  # restrict reachability with your firewall. Never forward this port from WAN.
+  # Do not overlap the enabled http listener. Integer port: 1-65535.
+  host: "0.0.0.0"
+  port: 8001
+  # Canonical absolute path: no trailing slash, dot segments, encoding, query,
+  # fragment or reserved /authorize, /consent, /token, /register, /revoke,
+  # /.well-known route trees.
+  path: "/mcp"
+  # Optional connection URL override; empty selects the local LAN IP at startup.
+  # No public-IP service is queried and no installation-specific IP is shipped.
+  # Use WebUI -> MCP -> Edit for bind/URL overrides on multi-network hosts.
+  # An override needs the exact path; no userinfo, query or fragment.
+  # HTTP headers (including the bearer token) and results are unencrypted.
+  # Direct trusted LAN only: no proxy/TLS/domain/external IdP/SSH prerequisite.
+  public_url: ""
+  # Exact canonical browser origins, at most 64; no wildcard, path or slash.
+  # Leave empty for normal headerless native clients.
+  # This setting does not enable web UI CORS or replace authentication.
+  allowed_origins: []
+  # Optional extra private-network prefixes (e.g. a routed LAN IPv6 prefix).
+  # Built in: loopback, RFC1918, IPv6 ULA and CGNAT overlay ranges.
+  # At most 64 specific IPv4 /8-/32 or IPv6 /16-/128 CIDRs; never public-wide
+  # ranges, unspecified or multicast networks. This is not permission for WAN
+  # forwarding: admission checks the actual socket peer, not forwarded headers.
+  additional_lan_cidrs: []
+  permissions:
+    monitoring: true               # required for all MCP tools, including controls
+  limits:
+    # Strict integers; booleans, strings, fractions and nonfinite values reject.
+    max_concurrent_calls: 4          # 1-32 active tool calls
+    max_pending_calls: 4             # 0-128 waiting tool calls
+    request_timeout_seconds: 15      # 1-120 total request seconds
+    auth_request_timeout_seconds: 8 # 1-60 authentication worker seconds
+    max_concurrent_auth_requests: 4 # 1-32 authentication workers
+    max_agent_tokens: 128           # 1-4096 independently revocable tokens
+    max_rows: 200                    # 1-200 rows; hard read ceiling
+    max_history_hours: 168          # 1-168 hours; hard query-duration ceiling
+    max_request_bytes: 65536        # 1024-1048576 inbound body bytes
+    max_response_bytes: 65536       # 1024-1048576 response bytes
+
 # HTTP server configuration (web UI + API)
+
 http:
   # Enable/disable the embedded HTTP server at runtime.
   # Changes are applied live via ConfigManager (no daemon restart required).

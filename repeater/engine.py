@@ -8,6 +8,7 @@ from collections import OrderedDict, deque
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from enum import Enum
+from itertools import islice
 from typing import Dict, Optional, Tuple
 
 from openhop_core.node.handlers.base import BaseHandler
@@ -44,6 +45,7 @@ from repeater.policy_engine import PolicyDecision, PolicyEngine
 logger = logging.getLogger("RepeaterHandler")
 
 NOISE_FLOOR_INTERVAL = 30.0  # seconds
+NOISE_OBSERVATION_LIMIT = 64
 
 LOOP_DETECT_OFF = "off"
 LOOP_DETECT_MINIMAL = "minimal"
@@ -156,6 +158,10 @@ class FanoutTxResult:
 
 
 class RepeaterHandler(BaseHandler):
+    # Packets scheduled but not yet sent (firmware getOutboundTotal()); a class
+    # default so a handler built without __init__ still counts from zero.
+    pending_tx_count = 0
+
     @staticmethod
     def payload_type() -> int:
 
@@ -250,6 +256,7 @@ class RepeaterHandler(BaseHandler):
         self.sent_direct_count = 0
         self.flood_dup_count = 0
         self.direct_dup_count = 0
+        self.pending_tx_count = 0
 
         # Storage collector for persistent packet logging
         try:
@@ -271,6 +278,11 @@ class RepeaterHandler(BaseHandler):
         # radio's figure as it always has; this carries the others so a bridge's
         # sidebar curves all advance on the same beat.
         self._cached_noise_floor_by_radio: Dict[str, float] = {}
+        # Replace complete observations and the outer map, never their fields:
+        # cache-only readers must not pair one sample's value with another time.
+        # None identifies the legacy single-radio sampling path; Fabric keys
+        # remain loaded IDs even when the legacy sampler omits their labels.
+        self._cached_noise_floor_observations: Dict[Optional[str], dict] = {}
         # Radio hardware CRC counter per radio id (None on a single-radio node),
         # so each radio's delta is measured against its own last reading.
         self._crc_error_baselines: Dict[Optional[str], int] = {}
@@ -301,7 +313,10 @@ class RepeaterHandler(BaseHandler):
         self._start_background_tasks()
 
     async def __call__(
-        self, packet: Packet, metadata: Optional[dict] = None, local_transmission: bool = False
+        self,
+        packet: Packet,
+        metadata: Optional[dict] = None,
+        local_transmission: bool = False,
     ) -> bool:
 
         if metadata is None:
@@ -336,16 +351,16 @@ class RepeaterHandler(BaseHandler):
 
         policy_context = {
             "route_type": route_type,
-            "payload_type": packet.get_payload_type()
-            if hasattr(packet, "get_payload_type")
-            else None,
+            "payload_type": (
+                packet.get_payload_type() if hasattr(packet, "get_payload_type") else None
+            ),
             "payload_length": len(packet.payload or b""),
-            "path_hash_size": packet.get_path_hash_size()
-            if hasattr(packet, "get_path_hash_size")
-            else None,
-            "hop_count": packet.get_path_hash_count()
-            if hasattr(packet, "get_path_hash_count")
-            else None,
+            "path_hash_size": (
+                packet.get_path_hash_size() if hasattr(packet, "get_path_hash_size") else None
+            ),
+            "hop_count": (
+                packet.get_path_hash_count() if hasattr(packet, "get_path_hash_count") else None
+            ),
             "rssi": metadata.get("rssi", 0),
             "snr": metadata.get("snr", 0.0),
             "rx_radio_id": metadata.get("rx_radio_id")
@@ -1089,7 +1104,7 @@ class RepeaterHandler(BaseHandler):
             "path_hash_size": path_hash_size,
             "upstream_hash": upstream_hash,
             "upstream_hash_size": upstream_hash_size,
-            "raw_packet": packet.write_to().hex() if hasattr(packet, "write_to") else None,
+            "raw_packet": (packet.write_to().hex() if hasattr(packet, "write_to") else None),
             "lbt_attempts": lbt_attempts,
             "lbt_backoff_delays_ms": lbt_backoff_delays_ms,
             "lbt_channel_busy": lbt_channel_busy,
@@ -1121,13 +1136,8 @@ class RepeaterHandler(BaseHandler):
 
         route_type = packet.header & PH_ROUTE_MASK
 
-        if route_type == ROUTE_TYPE_FLOOD:
-            # Check if unscoped flood policy blocked it
-            unscoped_flood_allow = self.config.get("mesh", {}).get(
-                "unscoped_flood_allow", self.config.get("mesh", {}).get("global_flood_allow", True)
-            )
-            if not unscoped_flood_allow:
-                return DropReason.UNSCOPED_FLOOD_DISABLED
+        if self._is_unscoped_flood(packet) and not self._unscoped_flood_allowed():
+            return DropReason.UNSCOPED_FLOOD_DISABLED
 
         if route_type == ROUTE_TYPE_DIRECT:
             hash_size = packet.get_path_hash_size()
@@ -1228,6 +1238,21 @@ class RepeaterHandler(BaseHandler):
         )
         return local_count >= max_counter
 
+    def _unscoped_flood_allowed(self) -> bool:
+        mesh = self.config.get("mesh", {})
+        return bool(mesh.get("unscoped_flood_allow", mesh.get("global_flood_allow", True)))
+
+    @staticmethod
+    def _is_unscoped_flood(packet: Packet) -> bool:
+        """A plain FLOOD, or a TRANSPORT_FLOOD scoped to the wildcard (code 0)."""
+        route_type = packet.header & PH_ROUTE_MASK
+        if route_type == ROUTE_TYPE_FLOOD:
+            return True
+        if route_type == ROUTE_TYPE_TRANSPORT_FLOOD:
+            codes = getattr(packet, "transport_codes", None) or (None,)
+            return codes[0] == 0
+        return False
+
     def _check_transport_codes(self, packet: Packet) -> Tuple[bool, str]:
 
         if not self.storage:
@@ -1298,7 +1323,10 @@ class RepeaterHandler(BaseHandler):
                         if flood_policy == "allow":
                             return True, ""
                         else:
-                            return False, f"Transport key '{key_name}' flood policy denied"
+                            return (
+                                False,
+                                f"Transport key '{key_name}' flood policy denied",
+                            )
 
                 except Exception as e:
                     logger.warning(f"Error checking transport key '{key_name}': {e}")
@@ -1335,18 +1363,18 @@ class RepeaterHandler(BaseHandler):
                 packet.drop_reason = DropReason.MARKED_DO_NOT_RETRANSMIT
             return None
 
-        # Check unscoped flood policy
-        unscoped_flood_allow = self.config.get("mesh", {}).get(
-            "unscoped_flood_allow", self.config.get("mesh", {}).get("global_flood_allow", True)
-        )
+        # Check unscoped flood policy. MeshCore 1.19 treats a TRANSPORT_FLOOD
+        # whose first code is zero as the wildcard scope: unscoped, governed by
+        # the same policy as a plain flood, and relayed with its transport
+        # header intact.
         route_type = packet.header & PH_ROUTE_MASK
-        if route_type == ROUTE_TYPE_FLOOD:
-            if not unscoped_flood_allow:
-                packet.drop_reason = DropReason.UNSCOPED_FLOOD_DISABLED
-                return None
+        unscoped = self._is_unscoped_flood(packet)
+        if unscoped and not self._unscoped_flood_allowed():
+            packet.drop_reason = DropReason.UNSCOPED_FLOOD_DISABLED
+            return None
 
         # Check transport scopes flood policy
-        if route_type == ROUTE_TYPE_TRANSPORT_FLOOD:
+        if route_type == ROUTE_TYPE_TRANSPORT_FLOOD and not unscoped:
             allowed, check_reason = self._check_transport_codes(packet)
             if not allowed:
                 packet.drop_reason = DropReason.TRANSPORT_CODE_NOT_ALLOWED
@@ -1958,7 +1986,14 @@ class RepeaterHandler(BaseHandler):
                             raise
             return False
 
-        return asyncio.create_task(delayed_send())
+        task = asyncio.create_task(delayed_send())
+        # A done callback runs even for a task cancelled before it started.
+        self.pending_tx_count += 1
+        task.add_done_callback(self._tx_task_done)
+        return task
+
+    def _tx_task_done(self, _task) -> None:
+        self.pending_tx_count = max(0, self.pending_tx_count - 1)
 
     async def schedule_retransmit_fanout(
         self,
@@ -2512,6 +2547,46 @@ class RepeaterHandler(BaseHandler):
             counts[radio_id] = int(getattr(radio, "crc_error_count", 0) or 0)
         return counts
 
+    def get_monitoring_status(self) -> dict:
+        """Fixed cached scalar projection; no hardware, database, histories or config export."""
+        section = self.config.get("repeater", {})
+        mode = section.get("mode", "forward")
+        if mode not in ("forward", "monitor", "no_tx"):
+            mode = "forward"
+        result = {"mode": mode, "uptime_seconds": max(0.0, self.uptime_seconds)}
+        for key in (
+            "rx_count",
+            "forwarded_count",
+            "dropped_count",
+            "recv_flood_count",
+            "recv_direct_count",
+            "sent_flood_count",
+            "sent_direct_count",
+            "flood_dup_count",
+            "direct_dup_count",
+        ):
+            value = getattr(self, key, None)
+            if type(value) is int and 0 <= value <= 2**63 - 1:
+                result[key] = value
+        budgets = getattr(self, "airtime_budgets", None)
+        if budgets is not None:
+            if not budgets._lock.acquire(timeout=0.05):
+                raise TimeoutError("airtime cache busy")
+            try:
+                # Lifetime scalar counters only: no rolling TX-history copy/scan,
+                # no get_stats() (which prunes ledgers), and a fixed channel bound.
+                tx, rx = budgets._retired_tx, budgets._retired_rx
+                for index, ledger in enumerate(budgets._ledgers.values()):
+                    if index >= 16:
+                        result["truncated"] = True
+                        break
+                    tx += ledger.total_airtime_ms
+                    rx += ledger.total_rx_airtime_ms
+                result["airtime"] = {"total_airtime_ms": tx, "total_rx_airtime_ms": rx}
+            finally:
+                budgets._lock.release()
+        return result
+
     @property
     def uptime_seconds(self) -> float:
         """Elapsed runtime unaffected by wall-clock corrections."""
@@ -2696,7 +2771,10 @@ class RepeaterHandler(BaseHandler):
                                 days=retention_days,
                                 companion_events_days=companion_events_days,
                             )
-                            logger.info("Cleaned up SQLite data older than %d days", retention_days)
+                            logger.info(
+                                "Cleaned up SQLite data older than %d days",
+                                retention_days,
+                            )
                         except Exception as e:
                             logger.warning(f"SQLite cleanup failed: {e}")
                     self.last_db_cleanup = current_time
@@ -2725,6 +2803,22 @@ class RepeaterHandler(BaseHandler):
 
         loop = asyncio.get_running_loop()
         sampled = self._sampling_radios()
+        fabric, ids = self._fabric_endpoints()
+        observation_ids = {radio_id: radio_id for radio_id, _ in sampled}
+        if fabric is not None and ids is not None and len(ids) < 2:
+            # The legacy sampler omits labels for a one-radio fabric. Its
+            # observation still belongs to that loaded ID, not to stale defaults.
+            observation_ids = {None: ids[0]} if ids else {}
+        elif fabric is None and (not self.dispatcher or self.dispatcher.radio is None):
+            observation_ids = {}
+        # Limit retained observation state only, not existing polling/storage.
+        observation_ids = dict(islice(observation_ids.items(), NOISE_OBSERVATION_LIMIT))
+        observed_ids = set(observation_ids.values())
+        self._cached_noise_floor_observations = {
+            identifier: observation
+            for identifier, observation in self._cached_noise_floor_observations.items()
+            if identifier in observed_ids
+        }
         # A radio that has left the fabric keeps no stale figure in /stats.
         live_ids = {radio_id for radio_id, _ in sampled if radio_id is not None}
         for retired in set(self._cached_noise_floor_by_radio) - live_ids:
@@ -2734,20 +2828,44 @@ class RepeaterHandler(BaseHandler):
             try:
                 # Run in executor so KISS modem's blocking _send_command (up to 5s timeout)
                 # does not block the event loop and hang the process / delay Ctrl+C.
-                noise_floor = await loop.run_in_executor(
-                    None, self._read_noise_floor_for, radio_id, radio
+                observation = await loop.run_in_executor(
+                    None, self._sample_noise_floor, radio_id, radio
                 )
-                if noise_floor is None:
-                    logger.debug("Unable to read noise floor from radio %s", radio_id or "default")
+                if observation is None:
+                    logger.debug(
+                        "Unable to read noise floor from radio %s",
+                        radio_id or "default",
+                    )
                     continue
+                noise_floor = observation["dbm"]
                 if is_default:
                     self._cached_noise_floor = noise_floor
                 if radio_id is not None:
                     self._cached_noise_floor_by_radio[radio_id] = noise_floor
+                if radio_id in observation_ids:
+                    self._cached_noise_floor_observations = {
+                        **self._cached_noise_floor_observations,
+                        observation_ids[radio_id]: observation,
+                    }
                 self.storage.record_noise_floor(noise_floor, radio_id, publish=is_default)
                 logger.debug(f"Recorded noise floor: {noise_floor} dBm ({radio_id or 'default'})")
             except Exception as e:
                 logger.error(f"Error recording noise floor: {e}")
+
+    def _sample_noise_floor(self, radio_id: Optional[str], radio) -> Optional[dict]:
+        """Capture an accepted sample's clocks at the existing sampler I/O boundary."""
+        noise_floor = self._read_noise_floor_for(radio_id, radio)
+        try:
+            valid = type(noise_floor) in (int, float) and math.isfinite(noise_floor)
+        except OverflowError:
+            valid = False
+        if not valid:
+            return None
+        return {
+            "dbm": noise_floor,
+            "observed_at": time.time(),
+            "observed_monotonic": time.monotonic(),
+        }
 
     def _read_noise_floor_for(self, radio_id: Optional[str], radio) -> Optional[float]:
         """Read the noise floor of one sampled radio.

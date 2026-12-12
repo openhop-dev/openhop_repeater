@@ -7,6 +7,28 @@ from openhop_core.protocol.constants import ROUTE_TYPE_TRANSPORT_FLOOD
 logger = logging.getLogger("RepeaterPacketUtils")
 
 
+def resolve_advert_location(
+    policy, latitude, longitude, gps_service, *, use_gps_when_unset: bool = False
+) -> Tuple[float, float, str]:
+    policy = str(policy or "").lower()
+    if policy == "none":
+        return 0.0, 0.0, "none"
+    if policy == "share":
+        fix = gps_service.get_gps_fix() if gps_service else None
+        if fix is not None:
+            return fix[0], fix[1], "gps"
+        return 0.0, 0.0, "none"
+    if policy != "prefs" and use_gps_when_unset and gps_service:
+        # Preserve the repeater's GPS opt-in and configured fallback.
+        location = gps_service.get_repeater_location()
+        return (
+            location.get("latitude", latitude),
+            location.get("longitude", longitude),
+            str(location.get("source", "config")),
+        )
+    return latitude, longitude, "config"
+
+
 def create_scoped_advert_packet(
     *,
     local_identity,

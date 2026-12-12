@@ -43,9 +43,18 @@ dependencies = [
 
 
 [project.optional-dependencies]
-# SX1262/SPI support (Linux only; required for Raspberry Pi HATs)
+# Optional scoped MCP listener; deliberately no uvloop/standard/Rust extras.
+mcp = [
+    "mcp==2.3.0",
+    "uvicorn==0.54.0",
+]
+# Standard native installs historically request only [hardware], including an
+# already-running older WebUI/helper performing its first upgrade. Deliver MCP
+# prerequisites there too; the base package and Docker INSTALL_MCP=0 stay SDK-free.
 hardware = [
     "openhop_core[hardware] @ git+https://github.com/openhop-dev/openhop_core.git@dev",
+    "mcp==2.3.0",
+    "uvicorn==0.54.0",
 ]
 # RRD metrics (Performance Metrics chart); system librrd required (e.g. apt install rrdtool)
 rrd = [
@@ -81,6 +90,7 @@ repeater = [
     "web/*.html",
     "presets/*.yaml",
     "plugins/*.service",
+
 ]
 
 [tool.ruff]

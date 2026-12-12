@@ -202,9 +202,11 @@ def test_role_change_replaces_the_role_without_touching_reserved_bits():
         timestamp=101,
     )
     assert ok is True
-    assert role_of(perms) == PERM_ACL_GUEST
+    # MeshCore 1.19: a shared (guest) password never changes a saved entry,
+    # so the admin keeps its whole permissions byte.
+    assert role_of(perms) == PERM_ACL_ADMIN
     assert perms & 0x40  # reserved flag preserved
-    assert client.is_admin() is False
+    assert client.is_admin() is True
 
 
 def test_every_role_name_is_allowed_by_the_openapi_schema():

@@ -6,12 +6,29 @@ import secrets
 import sqlite3
 import threading
 import time
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 from openhop_core.protocol.packet_utils import calculate_lora_airtime_ms
 
 logger = logging.getLogger("SQLiteHandler")
+
+# Only this fixed expression is interpolated in MCP queries. Values are bound separately.
+_MONITORING_DROP_REASON = """CASE
+    WHEN drop_reason IS NULL OR drop_reason = '' THEN NULL
+    WHEN drop_reason IN ('Duplicate', 'No TX mode', 'Repeat disabled', 'Duty cycle limit',
+        'Empty payload', 'Path too long', 'Invalid advert packet', 'Direct: no path',
+        'Direct: not for us', 'Max flood hops limit reached', 'Path hop count at maximum',
+        'Marked do not retransmit', 'Unscoped flood policy disabled',
+        'Transport code not allowed to flood', 'Multipart', 'Path would exceed MAX_PATH_SIZE',
+        'FLOOD loop detected (minimal)', 'FLOOD loop detected (moderate)',
+        'FLOOD loop detected (strict)', 'advert rate limit exceeded', 'trace_received')
+        THEN drop_reason
+    WHEN drop_reason GLOB 'Max flood hops limit reached (*)' THEN 'Max flood hops limit reached'
+    WHEN drop_reason GLOB 'advert penalty box active (*)' THEN 'advert penalty box active'
+    WHEN drop_reason GLOB 'advert min-interval hit (*)' THEN 'advert min-interval hit'
+    ELSE 'Other recorded reason' END"""
 
 # Every column the airtime charts read. idx_packets_airtime must hold all of
 # them: on slow storage the difference between an index-only range scan and a
@@ -692,6 +709,14 @@ def _packet_stats_by_radio(groups, resolver: RadioResolver) -> Tuple[dict, dict]
     }
 
 
+class MonitoringStorageError(Exception):
+    """Strict read failures, separate from legacy storage's empty-on-error APIs."""
+
+    def __init__(self, code="unavailable"):
+        self.code = code if code in ("unavailable", "timeout", "cancelled") else "unavailable"
+        super().__init__(self.code)
+
+
 class SQLiteHandler:
     def __init__(self, storage_dir: Path):
         self.storage_dir = storage_dir
@@ -755,6 +780,281 @@ class SQLiteHandler:
             conn.execute("PRAGMA busy_timeout=5000")
             self._local.conn = conn
         return conn
+
+    @contextmanager
+    def monitoring_read_connection(self, *, cancel_event, deadline):
+        """Own one existing-file-only connection in this worker, and always close it.
+
+        No persistent/thread-local connection, schema creation, WAL-mode change or
+        migration is permitted on this path. Busy waits and VM execution are bounded.
+        """
+        conn = None
+        try:
+            remaining = deadline - time.monotonic()
+            if cancel_event.is_set():
+                raise MonitoringStorageError("cancelled")
+            if remaining <= 0:
+                raise MonitoringStorageError("timeout")
+            uri = Path(self.sqlite_path).resolve().as_uri() + "?mode=ro"
+            conn = sqlite3.connect(uri, uri=True, timeout=min(0.05, remaining))
+            conn.row_factory = sqlite3.Row
+            conn.set_progress_handler(
+                lambda: int(cancel_event.is_set() or time.monotonic() >= deadline), 1000
+            )
+            conn.execute("PRAGMA query_only=ON")
+            yield conn
+            if cancel_event.is_set():
+                raise MonitoringStorageError("cancelled")
+            if time.monotonic() >= deadline:
+                raise MonitoringStorageError("timeout")
+        except (sqlite3.Error, OSError, ValueError):
+            code = (
+                "cancelled"
+                if cancel_event.is_set()
+                else "timeout"
+                if time.monotonic() >= deadline
+                else "unavailable"
+            )
+            raise MonitoringStorageError(code) from None
+        finally:
+            if conn is not None:
+                # close rolls back any still-open read transaction, including on
+                # progress-handler interrupts. It must run on the owning thread.
+                conn.close()
+
+    def query_packet_metadata(
+        self,
+        *,
+        start_timestamp,
+        end_timestamp,
+        packet_type=None,
+        route=None,
+        packet_hash=None,
+        before=None,
+        limit=50,
+        cancel_event,
+        deadline,
+    ) -> dict:
+        """Strict half-open metadata-only SQL read; never deserialize packet bodies."""
+        if type(limit) is not int or not 1 <= limit <= 1000:
+            raise ValueError("invalid row limit")
+        filters = " AND timestamp < ?"
+        params = [start_timestamp, end_timestamp]
+        if before is not None and before["timestamp"] < end_timestamp:
+            # Make the cursor the index seek bound instead of rescanning earlier pages.
+            filters = " AND (timestamp, id) < (?, ?)"
+            params = [start_timestamp, before["timestamp"], before["id"]]
+        if packet_hash is not None:
+            filters += " AND packet_hash = ?"
+            params.append(packet_hash)
+        with self.monitoring_read_connection(cancel_event=cancel_event, deadline=deadline) as conn:
+            # The query fragments are fixed; every caller-supplied value is bound.
+            rows = conn.execute(
+                f"""SELECT id, timestamp, type, route, length, rssi, snr, score,
+                    transmitted, is_duplicate, payload_length,
+                    substr(packet_hash,1,64) AS packet_hash,
+                    substr(rx_radio_id,1,128) AS rx_radio_id,
+                    substr(tx_radio_id,1,128) AS tx_radio_id,
+                    {_MONITORING_DROP_REASON} AS drop_reason
+                    FROM packets WHERE timestamp >= ?{filters}
+                        AND (? IS NULL OR type = ?) AND (? IS NULL OR route = ?)
+                    ORDER BY timestamp DESC, id DESC LIMIT ?""",  # nosec B608
+                (*params, packet_type, packet_type, route, route, limit + 1),
+            ).fetchall()
+            return {"packets": [dict(row) for row in rows[:limit]], "truncated": len(rows) > limit}
+
+    def get_monitoring_radio_egress(
+        self,
+        *,
+        radio_ids,
+        start_timestamp: float,
+        end_timestamp: float,
+        row_limit=10000,
+        cancel_event,
+        deadline,
+    ) -> dict:
+        """Bounded physical-send observations, never inferred from packet rows.
+
+        Old writers persist zero both for an observed clear channel and for
+        missing driver LBT metadata. Only positive stored contention is evidence;
+        LBT sums are explicitly lower bounds, and zero remains unknown.
+        """
+
+        def finite(value):
+            try:
+                return type(value) in (int, float) and math.isfinite(value)
+            except OverflowError:
+                return False
+
+        if (
+            type(radio_ids) not in (list, tuple)
+            or not 1 <= len(radio_ids) <= 64
+            or any(type(rid) is not str or not 0 < len(rid) <= 128 for rid in radio_ids)
+            or len(set(radio_ids)) != len(radio_ids)
+            or type(row_limit) is not int
+            or not 1 <= row_limit <= 10000
+            or not finite(start_timestamp)
+            or not finite(end_timestamp)
+            or not finite(deadline)
+            or not 0 < end_timestamp - start_timestamp <= 604800
+        ):
+            raise ValueError("invalid monitoring query")
+        try:
+            for identifier in radio_ids:
+                identifier.encode("utf-8")
+        except UnicodeEncodeError:
+            raise ValueError("invalid monitoring query") from None
+        placeholders = ",".join("?" for _ in radio_ids)
+        with self.monitoring_read_connection(cancel_event=cancel_event, deadline=deadline) as conn:
+            conn.execute("BEGIN")
+            rows = conn.execute(
+                # Only '?' placeholder count varies; every data value stays bound.
+                "SELECT timestamp, radio_id, success, lbt_attempts, lbt_backoff_ms_total, "  # nosec B608
+                "lbt_channel_busy FROM packet_egress INDEXED BY idx_packet_egress_time_radio "
+                "WHERE timestamp >= ? AND timestamp < ? "
+                f"AND radio_id IN ({placeholders}) "
+                "ORDER BY timestamp DESC, id DESC LIMIT ?",
+                (start_timestamp, end_timestamp, *radio_ids, row_limit + 1),
+            ).fetchall()
+            conn.commit()
+        summaries = {
+            rid: {
+                "local_send_count": 0,
+                "local_success_count": 0,
+                "local_failure_count": 0,
+                "unknown_outcome_count": 0,
+                "last_outcome": None,
+                "last_timestamp": None,
+                "lbt": {
+                    "basis": "stored-nonzero-lower-bounds",
+                    "extra_attempts_total": None,
+                    "backoff_ms_total": None,
+                    "busy_count": None,
+                    "zero_or_unknown_count": 0,
+                },
+            }
+            for rid in radio_ids
+        }
+        for row in rows[:row_limit]:
+            if cancel_event.is_set():
+                raise MonitoringStorageError("cancelled")
+            if time.monotonic() >= deadline:
+                raise MonitoringStorageError("timeout")
+            summary = summaries[row["radio_id"]]
+            summary["local_send_count"] += 1
+            success = row["success"]
+            if success == 1:
+                summary["local_success_count"] += 1
+                outcome = "local_send_succeeded"
+            elif success == 0:
+                summary["local_failure_count"] += 1
+                outcome = "local_send_failed"
+            else:
+                summary["unknown_outcome_count"] += 1
+                outcome = "unknown"
+            if summary["last_timestamp"] is None:
+                summary["last_timestamp"] = row["timestamp"]
+                summary["last_outcome"] = outcome
+            lbt = summary["lbt"]
+            observed = False
+            for field, raw in (
+                ("extra_attempts_total", row["lbt_attempts"]),
+                ("backoff_ms_total", row["lbt_backoff_ms_total"]),
+                ("busy_count", 1 if row["lbt_channel_busy"] == 1 else 0),
+            ):
+                valid_type = type(raw) is int or (
+                    field == "backoff_ms_total" and type(raw) is float
+                )
+                if valid_type and math.isfinite(raw) and 0 < raw <= 2**63 - 1:
+                    lbt[field] = (lbt[field] or 0) + raw
+                    observed = True
+            if not observed:
+                lbt["zero_or_unknown_count"] += 1
+        return {
+            "radios": summaries,
+            "rows_considered": min(len(rows), row_limit),
+            "row_limit": row_limit,
+            "truncated": len(rows) > row_limit,
+        }
+
+    def get_monitoring_traffic(
+        self,
+        *,
+        start_timestamp,
+        end_timestamp,
+        limit=50,
+        bucket_seconds=None,
+        cancel_event,
+        deadline,
+    ) -> dict:
+        """Coherent uncached record counts; local TX is not end-to-end receipt."""
+        if type(limit) is not int or not 1 <= limit <= 1000:
+            raise ValueError("invalid row limit")
+        params = (start_timestamp, end_timestamp)
+        counts = """COUNT(*) AS record_count,
+                    COALESCE(SUM(transmitted=1),0) AS local_tx_recorded_count,
+                    COALESCE(SUM(transmitted=0),0) AS not_transmitted_count,
+                    COALESCE(SUM(is_duplicate=1),0) AS duplicate_count"""
+        window = "FROM packets WHERE timestamp >= ? AND timestamp < ?"
+        with self.monitoring_read_connection(cancel_event=cancel_event, deadline=deadline) as conn:
+            conn.execute("BEGIN")
+            totals = dict(
+                conn.execute(
+                    f"SELECT {counts}, MAX(timestamp) AS last_observed_timestamp {window}", params
+                ).fetchone()
+            )
+            series = {}
+            if bucket_seconds is not None:
+                # Compare against actual bucket edges; subtracting two REAL
+                # timestamps can round an exact boundary into the previous bin.
+                rows = conn.execute(
+                    f"""WITH RECURSIVE bins(i) AS (
+                            SELECT 0 UNION ALL SELECT i+1 FROM bins
+                            WHERE i+1 < :limit AND :start + (i+1)*:step < :end
+                        ) SELECT :start + i*:step AS start_timestamp, {counts}
+                        FROM bins JOIN packets ON timestamp >= :start + i*:step
+                            AND timestamp < MIN(:end, :start + (i+1)*:step)
+                        GROUP BY i ORDER BY i""",  # nosec B608
+                    {
+                        "start": start_timestamp,
+                        "end": end_timestamp,
+                        "step": bucket_seconds,
+                        "limit": limit,
+                    },
+                )
+                series = {"bucket_seconds": bucket_seconds, "buckets": [dict(row) for row in rows]}
+            types = conn.execute(
+                """SELECT type AS packet_type, COUNT(*) AS record_count FROM packets
+                    WHERE timestamp >= ? AND timestamp < ? GROUP BY type
+                    ORDER BY record_count DESC, type LIMIT ?""",
+                (*params, limit + 1),
+            ).fetchall()
+            drops = conn.execute(
+                f"""SELECT COALESCE({_MONITORING_DROP_REASON}, 'No recorded reason') AS reason,
+                    COUNT(*) AS record_count FROM packets
+                    WHERE timestamp >= ? AND timestamp < ? AND transmitted=0
+                    GROUP BY reason ORDER BY record_count DESC, reason LIMIT ?""",  # nosec B608
+                (*params, limit + 1),
+            ).fetchall()
+            radios = conn.execute(
+                """SELECT substr(rx_radio_id,1,128) AS rx_radio_id,
+                    substr(tx_radio_id,1,128) AS tx_radio_id,
+                    CASE WHEN transmitted=1 THEN 1 ELSE 0 END AS local_tx_recorded,
+                    COUNT(*) AS record_count FROM packets
+                    WHERE timestamp >= ? AND timestamp < ?
+                    GROUP BY substr(rx_radio_id,1,128), substr(tx_radio_id,1,128), transmitted
+                    ORDER BY record_count DESC, rx_radio_id, tx_radio_id, transmitted LIMIT ?""",
+                (*params, limit + 1),
+            ).fetchall()
+            conn.commit()
+            return {
+                "totals": totals,
+                **series,
+                "packet_types": [dict(row) for row in types[:limit]],
+                "not_transmitted_reasons": [dict(row) for row in drops[:limit]],
+                "radios": [dict(row) for row in radios[:limit]],
+                "truncated": any(len(rows) > limit for rows in (types, drops, radios)),
+            }
 
     def store_usage_buckets(self, buckets: list) -> None:
         """Add a batch of minute deltas atomically; callers must not replay batches."""
@@ -3137,7 +3437,7 @@ class SQLiteHandler:
                         transport_codes, payload, payload_length,
                         tx_delay_ms, rx_radio_id, tx_radio_id, tx_radio_ids,
                         packet_hash, original_path, forwarded_path,
-                        lbt_attempts, lbt_channel_busy
+                        lbt_attempts, lbt_backoff_delays_ms, lbt_channel_busy
                     FROM packets
                 """
 
@@ -4665,6 +4965,25 @@ class SQLiteHandler:
     # ------------------------------------------------------------------
     # Room Server Methods
     # ------------------------------------------------------------------
+
+    def get_latest_room_post_timestamp(self, room_hash: str) -> Optional[float]:
+        with self._connect() as conn:
+            return conn.execute(
+                "SELECT MAX(post_timestamp) FROM room_messages WHERE room_hash = ?",
+                (room_hash,),
+            ).fetchone()[0]
+
+    def get_first_room_post_timestamp_in_second(
+        self, room_hash: str, second: int
+    ) -> Optional[float]:
+        with self._connect() as conn:
+            return conn.execute(
+                """
+                SELECT MIN(post_timestamp) FROM room_messages
+                WHERE room_hash = ? AND post_timestamp >= ? AND post_timestamp < ?
+                """,
+                (room_hash, second, second + 1),
+            ).fetchone()[0]
 
     def insert_room_message(
         self,

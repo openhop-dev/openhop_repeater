@@ -622,3 +622,81 @@ def test_live_kiss_update_rx_boosted_gain_unsupported():
     config = {"kiss": {"port": "/dev/ttyACM0", "rx_boosted_gain": True}}
     manager, _ = _kiss_manager(config, _DummyKissHwRadio(caps=("agc",)))
     assert manager.live_update_daemon(["kiss"]) is False
+
+
+def test_security_refresh_reports_whether_the_live_acl_took_the_passwords():
+    from types import SimpleNamespace
+
+    config = {"repeater": {"security": {"ro_password": "readonly"}}}
+    daemon = SimpleNamespace(
+        config={"repeater": {}},
+        login_helper=SimpleNamespace(refresh_repeater_security=lambda cfg: False),
+    )
+    manager = ConfigManager("/tmp/config.yaml", config, daemon)
+    assert manager.refresh_repeater_security() is False
+    daemon.login_helper.refresh_repeater_security = lambda cfg: True
+    assert manager.refresh_repeater_security() is True
+    assert ConfigManager("/tmp/config.yaml", config).refresh_repeater_security() is None
+
+
+def test_live_update_refreshes_the_acl_from_the_saved_config_under_the_lock():
+    """A late, unlocked refresh could restore a password a newer save replaced."""
+    from types import SimpleNamespace
+
+    from repeater.config_manager import _CONFIG_WRITE_LOCK
+
+    config = {"repeater": {"security": {"guest_password": "newest"}}}
+    seen = []
+    daemon = SimpleNamespace(
+        config={"repeater": {}},
+        login_helper=SimpleNamespace(
+            refresh_repeater_security=lambda cfg: seen.append(
+                (_CONFIG_WRITE_LOCK._is_owned(), cfg["repeater"]["security"]["guest_password"])
+            )
+        ),
+    )
+    ConfigManager("/tmp/config.yaml", config, daemon).live_update_daemon(["repeater"])
+    assert seen == [(True, "newest")]
+
+
+def test_live_http_update_lazily_initializes_server_only_when_enabled(monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+
+    import repeater.service_utils as su
+
+    monkeypatch.setattr(su, "_is_cherrypy_engine_running", lambda: False)
+    started = []
+    ensure_calls = []
+
+    class _HttpDaemon:
+        def __init__(self, cfg):
+            self.config = cfg
+            self.http_server = None
+
+        def ensure_http_server(self):
+            ensure_calls.append(True)
+            self.http_server = SimpleNamespace(
+                host="0.0.0.0",
+                port=8000,
+                start=MagicMock(
+                    side_effect=lambda: started.append(
+                        (self.http_server.host, self.http_server.port)
+                    )
+                ),
+                stop=MagicMock(),
+            )
+            return self.http_server
+
+    config = {"http": {"enabled": False, "host": "0.0.0.0", "port": 8000}}
+    daemon = _HttpDaemon(config)
+    manager = ConfigManager("/tmp/config.yaml", config, daemon)
+
+    assert manager.live_update_daemon(["http"]) is True
+    assert ensure_calls == []
+    assert daemon.http_server is None
+
+    config["http"].update({"enabled": True, "host": "127.0.0.1", "port": 8181})
+    assert manager.live_update_daemon(["http"]) is True
+    assert ensure_calls == [True]
+    assert started == [("127.0.0.1", 8181)]

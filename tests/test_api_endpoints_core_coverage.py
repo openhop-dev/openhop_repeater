@@ -1,5 +1,6 @@
 import asyncio
 import copy
+import json
 from concurrent.futures import TimeoutError as FutureTimeoutError
 from pathlib import Path
 from types import SimpleNamespace
@@ -12,6 +13,7 @@ from openhop_core.hardware.tcp_radio import TCPLoRaRadio
 
 from repeater.airtime import AirtimeManager
 from repeater.config_manager import ConfigManager
+from repeater.data_acquisition.sqlite_handler import SQLiteHandler
 from repeater.handler_helpers.acl import (
     PERM_ACL_ADMIN,
     PERM_ACL_GUEST,
@@ -126,6 +128,12 @@ def cherrypy_ctx(monkeypatch):
     monkeypatch.setattr(cherrypy, "request", request, raising=False)
     monkeypatch.setattr(cherrypy, "response", response, raising=False)
     return request, response
+
+
+def _owner_session(request):
+    """A password-derived Web JWT presented in the Authorization header."""
+    request.user = {"username": "admin", "client_id": "c1", "auth_type": "jwt"}
+    request.headers = {"Authorization": "Bearer synthetic-owner-session"}
 
 
 def test_set_cors_headers_enabled(cherrypy_ctx):
@@ -707,6 +715,7 @@ def test_config_export_redacts_secrets_and_identity_keys(cherrypy_ctx):
 def test_config_export_full_backup_includes_hex_keys(cherrypy_ctx):
     request, _ = cherrypy_ctx
     request.method = "GET"
+    _owner_session(request)
 
     api = _make_api(
         {
@@ -766,6 +775,7 @@ def test_stats_replaces_mqtt_broker_passwords_with_the_sentinel(cherrypy_ctx):
 def test_config_export_canonicalizes_modem_keys_and_redacts_token(cherrypy_ctx):
     request, _ = cherrypy_ctx
     request.method = "GET"
+    _owner_session(request)
     api = _make_api(
         {
             "radio_type": "pymc_tcp",
@@ -1296,6 +1306,37 @@ def test_recent_packets_and_bulk_packets(cherrypy_ctx):
         limit=10000,
         offset=0,
     )
+
+
+@pytest.mark.parametrize("endpoint", ["bulk_packets", "filtered_packets"])
+def test_packet_history_returns_stored_lbt_backoff_delays(tmp_path, cherrypy_ctx, endpoint):
+    storage = SQLiteHandler(tmp_path)
+    for timestamp, packet_hash, delays in (
+        (100.0, "with-retries", [120, 240, 80]),
+        (101.0, "without-retries", None),
+    ):
+        assert storage.store_packet(
+            {
+                "timestamp": timestamp,
+                "type": 2,
+                "route": 1,
+                "length": 15,
+                "packet_hash": packet_hash,
+                "lbt_attempts": len(delays or []),
+                "lbt_backoff_delays_ms": delays,
+            }
+        )
+    api = _make_api()
+    _attach_storage(api, storage)
+
+    result = getattr(api, endpoint)(start_timestamp="100", end_timestamp="101", limit="10")
+
+    assert result["success"] is True
+    assert result["count"] == 2
+    packets = {packet["packet_hash"]: packet for packet in result["data"]}
+    assert json.loads(packets["with-retries"]["lbt_backoff_delays_ms"]) == [120, 240, 80]
+    assert packets["with-retries"]["lbt_attempts"] == 3
+    assert packets["without-retries"]["lbt_backoff_delays_ms"] is None
 
 
 def test_filtered_packets_options_and_success(cherrypy_ctx):
@@ -2102,6 +2143,28 @@ def test_gps_snapshot_when_service_present_and_default_when_absent(cherrypy_ctx)
     assert out2["data"]["status"]["state"] == "disabled"
 
 
+def test_gps_default_snapshot_does_not_expose_modem_credentials(cherrypy_ctx):
+    api = _make_api(
+        {
+            "gps": {
+                "enabled": False,
+                "source": "modem_http",
+                "host": "m.local",
+                "username": "admin",
+                "password": "hunter2",
+            }
+        }
+    )
+    api.daemon_instance = SimpleNamespace(gps_service=None)
+    out = api.gps()
+    source = out["data"]["source"]
+    assert source["type"] == "modem_http"
+    assert source["host"] == "m.local"
+    assert "password" not in source
+    assert "username" not in source
+    assert "hunter2" not in repr(out)
+
+
 def test_check_pymc_console_and_mqtt_status_and_broker_presets(cherrypy_ctx):
     request, _ = cherrypy_ctx
     api = _make_api()
@@ -2227,21 +2290,20 @@ def test_room_server_advert_applies_default_region_scope():
     ):
         result = asyncio.run(
             api._send_room_server_advert_async(
+                room_name="alpha",
                 identity=SimpleNamespace(),
                 node_name="RoomAlpha",
-                latitude=1.0,
-                longitude=2.0,
-                disable_fwd=False,
+                identity_config={"settings": {"latitude": 1.0, "longitude": 2.0}},
             )
         )
 
-    assert result is True
+    assert result == (1.0, 2.0)
     assert packet.transport_codes == [0xCAFE, 0]
     assert (packet.header & 0x03) == ROUTE_TYPE_TRANSPORT_FLOOD
     dispatcher.send_packet.assert_awaited_once_with(packet, wait_for_ack=False)
 
 
-def test_room_server_advert_returns_false_when_send_rejected():
+def test_room_server_advert_returns_no_coordinates_when_send_rejected():
     from openhop_core.protocol.constants import ROUTE_TYPE_FLOOD
 
     api = _make_api({"mesh": {"default_region": "alpha"}, "repeater": {}})
@@ -2262,15 +2324,14 @@ def test_room_server_advert_returns_false_when_send_rejected():
     ):
         result = asyncio.run(
             api._send_room_server_advert_async(
+                room_name="alpha",
                 identity=SimpleNamespace(),
                 node_name="RoomAlpha",
-                latitude=1.0,
-                longitude=2.0,
-                disable_fwd=False,
+                identity_config={"settings": {"latitude": 1.0, "longitude": 2.0}},
             )
         )
 
-    assert result is False
+    assert result is None
     dispatcher.send_packet.assert_awaited_once_with(packet, wait_for_ack=False)
 
 
@@ -2856,6 +2917,15 @@ def test_transport_keys_and_transport_key_and_unscoped_policy(cherrypy_ctx):
     request.json = {"unscoped_flood_allow": True}
     ok = api.unscoped_flood_policy()
     assert ok["success"] is True
+    assert api.config["mesh"]["unscoped_flood_allow"] is True
+
+    # A failed save leaves the running policy as it was.
+    request.json = {"unscoped_flood_allow": False}
+    api.config_manager.save_to_file.return_value = False
+    assert api.unscoped_flood_policy()["success"] is False
+    assert api.config["mesh"]["unscoped_flood_allow"] is True
+    api.config_manager.save_to_file.side_effect = OSError("read-only")
+    assert api.unscoped_flood_policy()["success"] is False
     assert api.config["mesh"]["unscoped_flood_allow"] is True
 
 
