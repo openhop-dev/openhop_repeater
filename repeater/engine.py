@@ -10,6 +10,7 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from enum import Enum
 from itertools import islice
+from time import monotonic
 from typing import Dict, Optional, Tuple
 
 from openhop_core.node.handlers.base import BaseHandler
@@ -2501,7 +2502,7 @@ class RepeaterHandler(BaseHandler):
         """Count 0 dBm readings and warn at most every 10 minutes per radio."""
         count, warned_at = self._zero_noise_floor_by_radio.get(radio_id, (0, None))
         count += 1
-        now = time.monotonic()
+        now = monotonic()
         should_warn = warned_at is None or now - warned_at >= 600
         self._zero_noise_floor_by_radio[radio_id] = (count, now if should_warn else warned_at)
         if should_warn:
@@ -2521,6 +2522,9 @@ class RepeaterHandler(BaseHandler):
                     # Older cores can pass through a KISS modem's invalid 0 dBm reading.
                     self._warn_zero_noise_floor(radio_id)
                     return None
+                if value is not None and radio_id in self._zero_noise_floor_by_radio:
+                    _, warned_at = self._zero_noise_floor_by_radio[radio_id]
+                    self._zero_noise_floor_by_radio[radio_id] = (0, warned_at)
                 return value
             return None
         except Exception as e:

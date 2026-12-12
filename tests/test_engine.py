@@ -3206,7 +3206,7 @@ def test_zero_noise_floor_warning_is_rate_limited(handler, caplog):
     handler.dispatcher.radio.get_noise_floor.return_value = 0
     caplog.clear()
 
-    with patch("repeater.engine.time.monotonic", return_value=0.0) as monotonic:
+    with patch("repeater.engine.monotonic", return_value=0.0) as monotonic:
         assert handler.get_noise_floor() is None
         monotonic.return_value = 599.0
         assert handler.get_noise_floor() is None
@@ -3218,6 +3218,22 @@ def test_zero_noise_floor_warning_is_rate_limited(handler, caplog):
     assert len(caplog.messages) == 2
     assert "(3 reading(s) so far)" in caplog.messages[-1]
     assert "A modem reset usually clears this." in caplog.messages[-1]
+
+
+def test_good_noise_floor_resets_warning_count(handler, caplog):
+    handler.dispatcher.radio.get_noise_floor.side_effect = [0, 0, -117.5, 0, 0]
+    caplog.clear()
+
+    with patch("repeater.engine.monotonic", side_effect=[0.0, 30.0, 90.0, 600.0]):
+        assert handler.get_noise_floor() is None
+        assert handler.get_noise_floor() is None
+        assert handler.get_noise_floor() == -117.5
+        assert handler.get_noise_floor() is None
+        assert len(caplog.messages) == 1
+        assert handler.get_noise_floor() is None
+
+    assert len(caplog.messages) == 2
+    assert "(2 reading(s) so far)" in caplog.messages[-1]
 
 
 @pytest.mark.asyncio

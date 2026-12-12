@@ -389,6 +389,18 @@ async def test_a_radio_that_cannot_be_read_keeps_its_last_figure():
 
 
 @pytest.mark.asyncio
+async def test_zero_noise_floor_on_non_default_radio_keeps_its_last_figure():
+    handler, _, link = _bridge_handler()
+    await handler._record_noise_floor_async()
+    assert handler.get_cached_noise_floor_by_radio()["link"] == -101.0
+
+    link.get_noise_floor = MagicMock(return_value=0)
+    await handler._record_noise_floor_async()
+
+    assert handler.get_cached_noise_floor_by_radio()["link"] == -101.0
+
+
+@pytest.mark.asyncio
 async def test_crc_deltas_are_measured_against_each_radio_own_baseline():
     handler, local, link = _bridge_handler()
 
