@@ -140,8 +140,6 @@ _FIRST_COPY_ONLY_TYPES = frozenset(
         PathHandler.payload_type(),  # PATH, which ProtocolResponseHandler names too
     }
 )
-# How long a repeat waits for the first copy of its packet to be dealt with before it goes on.
-_FIRST_COPY_WAIT_S = 10.0
 
 
 def _engine_has_seen(daemon, packet, key=None) -> bool:
@@ -165,58 +163,6 @@ def _mark_heard(daemon, packet) -> None:
         mark(packet)
     except Exception as e:  # noqa: BLE001 - the packet was handled; only the memory of it is lost
         logger.debug("Seen mark failed: %s", e)
-
-
-def _first_copies_in_hand(router) -> dict:
-    """Packets whose first copy is being handled right now: packet hash -> future."""
-    in_hand = getattr(router, "_first_copies", None)
-    if not isinstance(in_hand, dict):
-        in_hand = router._first_copies = {}
-    return in_hand
-
-
-async def _claim_first_copy(router, packet):
-    """Tell a first copy from a repeat: (heard_before, claim to release when done).
-
-    A repeat is a packet the engine has seen, or one whose first copy is still being handled
-    here. The router handles several packets at once, and a handler that answers on the air
-    holds the first copy for longer than a neighbour takes to relay the packet back: that
-    repeat waits for the first copy, so the engine then knows what became of it.
-
-    Nothing is awaited between the check and the claim.
-    """
-    if getattr(packet, "_injected_for_tx", False):
-        return False, None  # our own transmission on its way out, not a copy coming back
-    key = _companion_dedup_key(packet)
-    if _engine_has_seen(getattr(router, "daemon", None), packet, key):
-        return True, None
-    if not isinstance(key, str):
-        return False, None
-    in_hand = _first_copies_in_hand(router)
-    first = in_hand.get(key)
-    if first is None:
-        claim = asyncio.get_running_loop().create_future()
-        in_hand[key] = claim
-        return False, (key, claim)
-    try:
-        await asyncio.wait_for(asyncio.shield(first), timeout=_FIRST_COPY_WAIT_S)
-    except asyncio.TimeoutError:
-        logger.debug(
-            "First copy still in hand after %.0f s: its repeat goes on", _FIRST_COPY_WAIT_S
-        )
-    return True, None
-
-
-def _release_first_copy(router, claim) -> None:
-    """The first copy has been dealt with: the repeats that waited for it go on."""
-    if claim is None:
-        return
-    key, done = claim
-    in_hand = _first_copies_in_hand(router)
-    if in_hand.get(key) is done:
-        del in_hand[key]
-    if not done.done():
-        done.set_result(None)
 
 
 class PacketRouter:
@@ -245,9 +191,9 @@ class PacketRouter:
         # Total packets dropped because the cap was reached.  Exposed in logs
         # at shutdown so operators know whether the cap is actually firing.
         self._cap_drop_count: int = 0
-        # Packets whose first copy is being handled right now (see _claim_first_copy):
-        # packet hash -> future resolved when that copy is dealt with.
-        self._first_copies: dict = {}
+        # Temporary claims are separate from the engine's seen cache so an
+        # unowned first copy can still be forwarded once.
+        self._first_copies: set[str] = set()
 
     async def start(self):
         self.running = True
@@ -733,14 +679,34 @@ class PacketRouter:
 
     async def _route_packet(self, packet):
         """Route one packet. Of the copies of one packet, identities hosted here handle the first."""
-        heard_before, claim = False, None
-        if packet.get_payload_type() in _FIRST_COPY_ONLY_TYPES:
-            heard_before, claim = await _claim_first_copy(self, packet)
+        if (
+            packet.get_payload_type() not in _FIRST_COPY_ONLY_TYPES
+            or getattr(packet, "_injected_for_tx", False)
+            or self.daemon.repeater_handler is None
+        ):
+            return await PacketRouter._route_one(self, packet)
+
+        key = _companion_dedup_key(packet)
+        if _engine_has_seen(self.daemon, packet, key):
+            return await PacketRouter._route_one(self, packet, heard_before=True)
+        if key is None:
+            return await PacketRouter._route_one(self, packet)
+
+        # Check and claim without yielding. A slow local handler must never
+        # give a repeat a chance to transmit or mark the original seen.
+        if key in self._first_copies:
+            self.daemon.repeater_handler.record_duplicate(
+                packet,
+                rssi=getattr(packet, "rssi", 0) or getattr(packet, "_rssi", 0),
+                snr=getattr(packet, "snr", 0) or getattr(packet, "_snr", 0),
+            )
+            return
+
+        self._first_copies.add(key)
         try:
-            # Through the class: a test double that borrows this method need not carry the other.
-            await PacketRouter._route_one(self, packet, heard_before)
+            await PacketRouter._route_one(self, packet)
         finally:
-            _release_first_copy(self, claim)
+            self._first_copies.discard(key)
 
     async def _route_one(self, packet, heard_before=False):
 

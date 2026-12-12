@@ -203,66 +203,6 @@ def test_a_channel_message_is_left_as_it_was():
 # the first copy for longer than a neighbour takes to relay the packet back.
 
 
-async def _spin(turns=20):
-    for _ in range(turns):
-        await asyncio.sleep(0)
-
-
-@pytest.mark.asyncio
-async def test_a_copy_that_arrives_while_the_first_is_in_hand_waits_and_is_not_handled():
-    handling, let_go = asyncio.Event(), asyncio.Event()
-    companion = a_bridge()
-
-    async def slow(packet):
-        handling.set()
-        await let_go.wait()
-        return HandlerResult.consumed()
-
-    companion.process_received_packet = AsyncMock(side_effect=slow)
-    daemon = a_node({COMPANION: companion})
-    router = PacketRouter(daemon)
-    relayed = a_packet(path=b"\xaa")
-
-    first = asyncio.create_task(router._route_packet(a_packet()))
-    await handling.wait()
-    second = asyncio.create_task(router._route_packet(relayed))
-    await _spin()
-    assert not second.done() and daemon.repeater_handler.given == []  # it waits its turn
-
-    let_go.set()
-    await asyncio.gather(first, second)
-    companion.process_received_packet.assert_awaited_once()
-    assert daemon.repeater_handler.given == [relayed]  # as a repeat, once the engine knows
-    assert router._first_copies == {}
-
-
-@pytest.mark.asyncio
-async def test_the_wait_for_a_first_copy_is_bounded(monkeypatch):
-    monkeypatch.setattr(packet_router, "_FIRST_COPY_WAIT_S", 0.05)
-    handling, let_go = asyncio.Event(), asyncio.Event()
-    companion = a_bridge()
-
-    async def stuck(packet):
-        handling.set()
-        await let_go.wait()
-        return HandlerResult.consumed()
-
-    companion.process_received_packet = AsyncMock(side_effect=stuck)
-    daemon = a_node({COMPANION: companion})
-    router = PacketRouter(daemon)
-    relayed = a_packet(path=b"\xaa")
-
-    first = asyncio.create_task(router._route_packet(a_packet()))
-    await handling.wait()
-    await asyncio.wait_for(router._route_packet(relayed), timeout=2.0)
-    companion.process_received_packet.assert_awaited_once()  # the repeat was not handled
-    assert daemon.repeater_handler.given == [relayed]
-
-    let_go.set()
-    await first
-    assert router._first_copies == {}
-
-
 @pytest.mark.asyncio
 async def test_a_handler_that_fails_does_not_keep_the_packet_in_hand():
     text_helper = MagicMock()
@@ -272,13 +212,13 @@ async def test_a_handler_that_fails_does_not_keep_the_packet_in_hand():
     router = PacketRouter(daemon)
     with pytest.raises(RuntimeError):
         await router._route_packet(a_packet(dest=ROOM, src=COMPANION))
-    assert router._first_copies == {}
+    assert not router._first_copies
     # Nothing was handled, so nothing is remembered: the next copy gets its chance, at once.
     await asyncio.wait_for(
         router._route_packet(a_packet(dest=ROOM, src=COMPANION, path=b"\xaa")), timeout=2.0
     )
     assert text_helper.process_text_packet.await_count == 2
-    assert router._first_copies == {}
+    assert not router._first_copies
 
 
 # --- With the real engine and the real dispatcher -------------------------------------------
@@ -390,3 +330,70 @@ async def test_real_engine_a_packet_for_someone_else_is_still_relayed_once():
     await node.router._route_packet(heard(a_packet(path=b"\xaa\xbb")))
     await node.settle(frames=1)  # the copy is not relayed
     stranger.process_received_packet.assert_awaited_once()  # nor offered a second time
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("owned", [True, False], ids=["local", "forward"])
+@pytest.mark.parametrize("kind", sorted(packet_router._FIRST_COPY_ONLY_TYPES))
+async def test_pending_copy_alone_decides_forwarding(owned, kind):
+    """A repeat must never reach the radio while the original awaits authentication."""
+    bridge = a_bridge()
+    node = RealNode({COMPANION: bridge})
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    def copy_with_path(path):
+        return heard(a_packet(kind=kind, path=path, body=b"x" * 50))
+
+    async def slow_consumer(packet):
+        entered.set()
+        await release.wait()
+        return HandlerResult.consumed() if owned else HandlerResult.not_for_us()
+
+    bridge.process_received_packet.side_effect = slow_consumer
+    first = asyncio.create_task(node.router._route_packet(copy_with_path(b"")))
+    try:
+        await asyncio.wait_for(entered.wait(), 1)
+        for path in (b"\xaa", b"\xbb"):
+            repeat = copy_with_path(path)
+            await asyncio.wait_for(node.router._route_packet(repeat), 1)
+            assert not node.engine.is_duplicate(repeat)
+        await node.settle(frames=0)
+        assert node.engine.flood_dup_count == 2
+        assert node.engine.rx_count == 2
+        assert node.engine.airtime_stats()["total_rx_airtime_ms"] > 0
+        assert len(node.stored()) == 2
+        for record in node.stored():
+            assert record["is_duplicate"] and not record["transmitted"]
+            assert record["drop_reason"] == DropReason.DUPLICATE
+            assert record["rssi"] == -80 and record["snr"] == 5.0
+    finally:
+        release.set()
+        await first
+
+    await node.router._route_packet(copy_with_path(b"\xcc"))
+    await node.settle(frames=0 if owned else 1)
+    bridge.process_received_packet.assert_awaited_once()
+    assert not node.router._first_copies
+
+
+@pytest.mark.asyncio
+async def test_cancelling_first_copy_allows_a_later_retry():
+    bridge = a_bridge()
+    node = RealNode({COMPANION: bridge})
+    entered = asyncio.Event()
+
+    async def cancelled(packet):
+        entered.set()
+        await asyncio.Event().wait()
+
+    bridge.process_received_packet.side_effect = cancelled
+    first = asyncio.create_task(node.router._route_packet(heard(a_packet())))
+    await asyncio.wait_for(entered.wait(), 1)
+    first.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await first
+    assert not node.router._first_copies
+    bridge.process_received_packet.side_effect = None
+    await node.router._route_packet(heard(a_packet(path=b"\xaa")))
+    assert bridge.process_received_packet.await_count == 2
+    assert node.engine.is_duplicate(a_packet())

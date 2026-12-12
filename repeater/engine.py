@@ -312,6 +312,21 @@ class RepeaterHandler(BaseHandler):
 
         self._start_background_tasks()
 
+    def _record_reception(self, packet: Packet, metadata: Optional[dict] = None) -> None:
+        """Count each RF reception, including repeats logged without forwarding."""
+        self.rx_count += 1
+        route_type = packet.header & PH_ROUTE_MASK
+        if route_type in (ROUTE_TYPE_FLOOD, ROUTE_TYPE_TRANSPORT_FLOOD):
+            self.recv_flood_count += 1
+        elif route_type in (ROUTE_TYPE_DIRECT, ROUTE_TYPE_TRANSPORT_DIRECT):
+            self.recv_direct_count += 1
+        try:
+            rx_mgr = self.airtime_budgets.for_radio(self._rx_radio_id_of(packet, metadata))
+            rx_airtime_ms = rx_mgr.calculate_airtime(packet.get_raw_length())
+            rx_mgr.record_rx(rx_airtime_ms)
+        except Exception as exc:
+            logger.debug(f"Failed to record RX airtime: {exc}")
+
     async def __call__(
         self,
         packet: Packet,
@@ -324,18 +339,7 @@ class RepeaterHandler(BaseHandler):
 
         # Only count as receive when packet came from the radio (not locally injected)
         if not local_transmission:
-            self.rx_count += 1
-            route_type = packet.header & PH_ROUTE_MASK
-            if route_type in (ROUTE_TYPE_FLOOD, ROUTE_TYPE_TRANSPORT_FLOOD):
-                self.recv_flood_count += 1
-            elif route_type in (ROUTE_TYPE_DIRECT, ROUTE_TYPE_TRANSPORT_DIRECT):
-                self.recv_direct_count += 1
-            try:
-                rx_mgr = self.airtime_budgets.for_radio(self._rx_radio_id_of(packet, metadata))
-                rx_airtime_ms = rx_mgr.calculate_airtime(packet.get_raw_length())
-                rx_mgr.record_rx(rx_airtime_ms)
-            except Exception as exc:
-                logger.debug(f"Failed to record RX airtime: {exc}")
+            self._record_reception(packet, metadata)
 
         route_type = packet.header & PH_ROUTE_MASK
         pkt_hash_full = packet.calculate_packet_hash().hex().upper()
@@ -882,16 +886,14 @@ class RepeaterHandler(BaseHandler):
     def record_duplicate(self, packet: Packet, rssi: int = 0, snr: float = 0.0) -> None:
         """Record a known-duplicate packet for UI/storage visibility without forwarding.
 
-        Called by the raw_packet_subscriber path so that path variants blocked
-        by the Dispatcher's payload-based dedup still appear in the UI.
+        Used for both dispatcher-filtered copies and repeats received while
+        a local handler still owns the first copy.
         """
-        self.rx_count += 1
+        self._record_reception(packet)
         route_type = packet.header & PH_ROUTE_MASK
         if route_type in (ROUTE_TYPE_FLOOD, ROUTE_TYPE_TRANSPORT_FLOOD):
-            self.recv_flood_count += 1
             self.flood_dup_count += 1
         elif route_type in (ROUTE_TYPE_DIRECT, ROUTE_TYPE_TRANSPORT_DIRECT):
-            self.recv_direct_count += 1
             self.direct_dup_count += 1
 
         header_info = PacketHeaderUtils.parse_header(packet.header)
