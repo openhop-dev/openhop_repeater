@@ -1708,7 +1708,8 @@ class RepeaterDaemon:
                 "direct_tx": 0,
                 "flood_rx": getattr(engine, "rx_count", 0),
                 "direct_rx": 0,
-                "recv_errors": getattr(engine, "dropped_count", 0),
+                # MeshCore reports radio read errors, including CRC failures.
+                "recv_errors": engine.get_crc_error_count(),
             }
         return {}
 

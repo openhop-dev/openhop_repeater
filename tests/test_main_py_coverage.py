@@ -159,6 +159,7 @@ async def test_get_companion_stats_core_radio_packets_and_unknown():
         rx_count=7,
         forwarded_count=4,
         dropped_count=2,
+        get_crc_error_count=lambda: 11,
     )
     daemon.repeater_handler = engine
     daemon.companion_bridges = {
@@ -181,7 +182,7 @@ async def test_get_companion_stats_core_radio_packets_and_unknown():
     packets = await daemon._get_companion_stats(STATS_TYPE_PACKETS)
     assert packets["recv"] == 7
     assert packets["sent"] == 4
-    assert packets["recv_errors"] == 2
+    assert packets["recv_errors"] == 11
 
     assert await daemon._get_companion_stats(999) == {}
 
@@ -807,3 +808,30 @@ async def test_companion_packet_frame_is_shared_across_identities():
             "<cHBB7I", b">", 30, 24, 2, 9, 7, 3, 4, 5, 2, 1
         )
         bridge.get_stats.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_legacy_dispatcher_packet_frame_reports_radio_errors_only():
+    import struct
+
+    from repeater.companion.frame_server import CompanionFrameServer
+
+    daemon = RepeaterDaemon(_base_config(), radio=object())
+    daemon.dispatcher = SimpleNamespace()
+    engine = SimpleNamespace(
+        uptime_seconds=100,
+        airtime_stats=dict,
+        rx_count=8,
+        forwarded_count=4,
+        dropped_count=2,
+        get_crc_error_count=lambda: 7,
+    )
+    daemon.repeater_handler = engine
+    server = CompanionFrameServer(MagicMock(), "01", stats_getter=daemon._get_companion_stats)
+    server._write_queue = asyncio.Queue()
+    for drops in (2, 45):
+        engine.dropped_count = drops
+        await server._handle_cmd(bytes([56, STATS_TYPE_PACKETS]))
+        assert server._write_queue.get_nowait() == struct.pack(
+            "<cHBB7I", b">", 30, 24, 2, 8, 4, 4, 0, 8, 0, 7
+        )
