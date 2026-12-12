@@ -5152,6 +5152,17 @@ class SQLiteHandler:
             logger.error(f"Failed to upsert client sync: {e}")
             return False
 
+    def clear_room_pending_acks(self, room_hash: str) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                """
+                UPDATE room_client_sync
+                SET pending_ack_crc = 0, push_post_timestamp = 0, ack_timeout_time = 0
+                WHERE room_hash = ? AND pending_ack_crc != 0
+                """,
+                (room_hash,),
+            )
+
     def get_client_sync(self, room_hash: str, client_pubkey: str) -> Optional[Dict]:
         """Get client sync state."""
         try:

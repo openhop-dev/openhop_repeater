@@ -1089,6 +1089,7 @@ async def test_room_sync_loop_does_not_push_to_an_entry_that_has_not_logged_in(m
     acl.apply_permissions(LocalIdentity().get_public_key(), PERM_ACL_ADMIN)
 
     db = SimpleNamespace(
+        clear_room_pending_acks=MagicMock(),
         get_client_sync=MagicMock(return_value=None),
         upsert_client_sync=MagicMock(),
         get_unsynced_messages=MagicMock(return_value=[]),

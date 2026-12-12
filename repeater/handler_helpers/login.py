@@ -215,6 +215,7 @@ class LoginHelper:
             if success and identity_type == "room_server" and self.room_server_lookup:
                 room = self.room_server_lookup(hash_byte)
                 if room is not None and room.acl is identity_acl:
+                    room.defer_push_after_login()
                     if already_active:
                         room.refresh_login_activity(pubkey)
                     else:

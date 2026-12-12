@@ -223,7 +223,7 @@ class RoomServer:
 
         # Round-robin state
         self.next_client_idx = 0
-        self.next_push_time = 0
+        self.next_push_time = previous_room.next_push_time if previous_room is not None else 0
 
         # Status counters (firmware _num_posted / _num_post_pushes): uint16 on
         # the wire, kept across `clear stats` as firmware keeps them.
@@ -548,8 +548,9 @@ class RoomServer:
             # not, and the send path always does, free it exactly once.
             await self.global_limiter.acquire()
             try:
-                if selected_since is not None and not self._is_current_client(
-                    client_info, client_pubkey, login_timestamp
+                if selected_since is not None and (
+                    time.time() < self.next_push_time
+                    or not self._is_current_client(client_info, client_pubkey, login_timestamp)
                 ):
                     return False
                 written = await self._submit_sync(
@@ -562,8 +563,9 @@ class RoomServer:
                 )
                 if not written:
                     return False
-                if selected_since is not None and not self._is_current_client(
-                    client_info, client_pubkey, login_timestamp
+                if selected_since is not None and (
+                    time.time() < self.next_push_time
+                    or not self._is_current_client(client_info, client_pubkey, login_timestamp)
                 ):
                     await self._submit_sync(
                         self._discard_pending_push, client_pubkey, expected_ack_crc
@@ -692,6 +694,10 @@ class RoomServer:
             # Not stored: the next accepted message must try again.
             return
         self._activity_written[key] = now
+
+    def defer_push_after_login(self) -> None:
+        # Give the login response time to arrive before any push from this room.
+        self.next_push_time = time.time() + (PUSH_NOTIFY_DELAY_MS / 1000.0)
 
     def refresh_login_activity(self, client_pubkey: bytes):
         """A known, active member's blank-password login only refreshes activity."""
@@ -995,6 +1001,7 @@ class RoomServer:
 
         logger.info(f"Room '{self.room_name}' sync loop starting (delayed {startup_delay:.1f}s)")
 
+        clear_pending_acks = True
         while self._running:
             try:
                 await asyncio.sleep(SYNC_PUSH_INTERVAL_MS / 1000.0)
@@ -1009,13 +1016,21 @@ class RoomServer:
                     self.consecutive_sync_errors = 0  # Reset after pause
                     continue
 
+                if clear_pending_acks:
+                    # Firmware loses pending ACKs when the room restarts.
+                    await self._submit_sync(
+                        self.db.clear_room_pending_acks, f"0x{self.room_hash:02X}"
+                    )
+                    clear_pending_acks = False
+
                 # Periodic cleanup check (every 10 minutes)
                 if time.time() - self.last_cleanup_time > self.cleanup_interval:
                     await self._cleanup_old_messages()
                     self.last_cleanup_time = time.time()
 
                 # Check if it's time to push
-                if time.time() < self.next_push_time:
+                next_push_time = self.next_push_time
+                if time.time() < next_push_time:
                     continue
 
                 # Get all clients for this room
@@ -1039,6 +1054,7 @@ class RoomServer:
                 # Track how many clients we've checked in this iteration
                 clients_checked = 0
                 max_checks = len(all_clients)
+                push_delay = 5.0
 
                 # Round-robin: find next active client
                 while clients_checked < max_checks:
@@ -1065,6 +1081,8 @@ class RoomServer:
                         client.id.get_public_key(),
                         getattr(client, "sync_since", 0),
                     )
+                    if time.time() < self.next_push_time:
+                        break
 
                     if unsynced:
                         post = unsynced[0]
@@ -1078,20 +1096,21 @@ class RoomServer:
                         if now >= created_at + POST_SYNC_DELAY_SECS:
                             # Push this post
                             await self.push_post_to_client(client, post, selected_since=sync_since)
-                            self.next_push_time = time.time() + (SYNC_PUSH_INTERVAL_MS / 1000.0)
+                            push_delay = SYNC_PUSH_INTERVAL_MS / 1000.0
                             break  # Exit the while loop
                         else:
                             # Not ready yet, check sooner
-                            self.next_push_time = time.time() + (SYNC_PUSH_INTERVAL_MS / 8000.0)
+                            push_delay = SYNC_PUSH_INTERVAL_MS / 8000.0
                             break  # Exit the while loop
                     else:
                         # No unsynced posts for this client, try next client
                         continue
 
-                # If we checked all clients and none were active/ready
-                if clients_checked >= max_checks:
-                    # All clients skipped or no messages - wait longer before next check
-                    self.next_push_time = time.time() + 5.0  # Wait 5 seconds
+                # A login or post may have rescheduled the room during an await.
+                if self.next_push_time == next_push_time:
+                    self.next_push_time = time.time() + (
+                        5.0 if clients_checked >= max_checks else push_delay
+                    )
 
                 # SAFETY: Reset error counter on successful iteration
                 self.consecutive_sync_errors = 0
