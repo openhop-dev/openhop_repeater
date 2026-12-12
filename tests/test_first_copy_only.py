@@ -55,7 +55,11 @@ HELPERS = (
 class Engine:
     """The forwarding engine, reduced to what the router asks of it: what it has seen."""
 
+    claim_packet = RepeaterHandler.claim_packet
+
     def __init__(self):
+        self._pending_packets = {}
+        self.record_duplicate = MagicMock()
         self.seen = set()
         self.given = []
         self.local_hash_bytes = US
@@ -132,7 +136,8 @@ def test_the_first_copy_reaches_the_companion_and_the_relayed_one_does_not():
     relayed = a_packet(path=b"\xaa")  # the same packet, back from a neighbour
     hear(daemon, relayed)
     companion.process_received_packet.assert_awaited_once()  # still once
-    assert daemon.repeater_handler.given == [relayed]  # the engine records the repeat
+    assert daemon.repeater_handler.given == []
+    daemon.repeater_handler.record_duplicate.assert_called_once()
 
 
 def test_a_post_sent_from_here_is_not_handed_back_when_a_neighbour_relays_it():
@@ -212,13 +217,13 @@ async def test_a_handler_that_fails_does_not_keep_the_packet_in_hand():
     router = PacketRouter(daemon)
     with pytest.raises(RuntimeError):
         await router._route_packet(a_packet(dest=ROOM, src=COMPANION))
-    assert not router._first_copies
+    assert not daemon.repeater_handler._pending_packets
     # Nothing was handled, so nothing is remembered: the next copy gets its chance, at once.
     await asyncio.wait_for(
         router._route_packet(a_packet(dest=ROOM, src=COMPANION, path=b"\xaa")), timeout=2.0
     )
     assert text_helper.process_text_packet.await_count == 2
-    assert not router._first_copies
+    assert not daemon.repeater_handler._pending_packets
 
 
 # --- With the real engine and the real dispatcher -------------------------------------------
@@ -373,7 +378,10 @@ async def test_pending_copy_alone_decides_forwarding(owned, kind):
     await node.router._route_packet(copy_with_path(b"\xcc"))
     await node.settle(frames=0 if owned else 1)
     bridge.process_received_packet.assert_awaited_once()
-    assert not node.router._first_copies
+    assert not node.engine._pending_packets
+    assert len(node.engine.recent_packets) == 1
+    assert len(node.engine.recent_packets[0]["duplicates"]) == 3
+    assert node.engine.dropped_count == 3
 
 
 @pytest.mark.asyncio
@@ -389,11 +397,57 @@ async def test_cancelling_first_copy_allows_a_later_retry():
     bridge.process_received_packet.side_effect = cancelled
     first = asyncio.create_task(node.router._route_packet(heard(a_packet())))
     await asyncio.wait_for(entered.wait(), 1)
+    for path in (b"\xaa", b"\xbb"):
+        await node.router._route_packet(heard(a_packet(path=path)))
     first.cancel()
     with pytest.raises(asyncio.CancelledError):
         await first
-    assert not node.router._first_copies
+    assert not node.engine._pending_packets
+    assert not node.engine.is_duplicate(a_packet())
+    assert len(node.engine.recent_packets) == 1
+    assert node.engine.recent_packets[0]["is_duplicate"]
+    assert len(node.engine.recent_packets[0]["duplicates"]) == 1
     bridge.process_received_packet.side_effect = None
     await node.router._route_packet(heard(a_packet(path=b"\xaa")))
     assert bridge.process_received_packet.await_count == 2
     assert node.engine.is_duplicate(a_packet())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("early", [0, 2, 26])
+async def test_duplicate_history_and_counts_are_independent_of_arrival_time(early):
+    bridge = a_bridge()
+    node = RealNode({COMPANION: bridge})
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def accept(packet):
+        entered.set()
+        await release.wait()
+        return HandlerResult.consumed()
+
+    bridge.process_received_packet.side_effect = accept
+    first = asyncio.create_task(node.router._route_packet(heard(a_packet())))
+    copies = [heard(a_packet(path=bytes([n]))) for n in range(1, 27)]
+    try:
+        await asyncio.wait_for(entered.wait(), 1)
+        for copy in copies[:early]:
+            await node.router._route_packet(copy)
+        assert len(node.stored()) == early
+    finally:
+        release.set()
+        await first
+    for copy in copies[early:]:
+        await node.router._route_packet(copy)
+
+    engine = node.engine
+    assert engine.dropped_count == engine.flood_dup_count == 26
+    assert len(node.stored()) == 27
+    assert len(engine.recent_packets) == 1
+    original = engine.recent_packets[0]
+    assert not original["is_duplicate"]
+    assert len(original["duplicates"]) == engine.max_duplicates_per_packet
+    assert [d["raw_packet"] for d in original["duplicates"]] == [
+        p.write_to().hex() for p in copies[: engine.max_duplicates_per_packet]
+    ]
+    bridge.process_received_packet.assert_awaited_once()
+    assert not node.radio.frames

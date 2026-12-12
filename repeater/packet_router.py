@@ -1,5 +1,4 @@
 import asyncio
-import inspect
 import logging
 import time
 
@@ -142,29 +141,6 @@ _FIRST_COPY_ONLY_TYPES = frozenset(
 )
 
 
-def _engine_has_seen(daemon, packet, key=None) -> bool:
-    """True when the engine has already seen this packet (received, relayed or sent)."""
-    check = getattr(getattr(daemon, "repeater_handler", None), "is_duplicate", None)
-    if not callable(check) or inspect.iscoroutinefunction(check):
-        return False
-    try:
-        return check(packet, packet_hash=key if isinstance(key, str) else None) is True
-    except Exception as e:  # noqa: BLE001 - a doubt is no reason to drop a first copy
-        logger.debug("Seen check failed: %s", e)
-        return False
-
-
-def _mark_heard(daemon, packet) -> None:
-    """Remember a packet an identity hosted here has handled, so a later copy is a repeat."""
-    mark = getattr(getattr(daemon, "repeater_handler", None), "mark_seen", None)
-    if not callable(mark) or inspect.iscoroutinefunction(mark):
-        return
-    try:
-        mark(packet)
-    except Exception as e:  # noqa: BLE001 - the packet was handled; only the memory of it is lost
-        logger.debug("Seen mark failed: %s", e)
-
-
 class PacketRouter:
     def __init__(self, daemon_instance):
         self.daemon = daemon_instance
@@ -191,9 +167,6 @@ class PacketRouter:
         # Total packets dropped because the cap was reached.  Exposed in logs
         # at shutdown so operators know whether the cap is actually firing.
         self._cap_drop_count: int = 0
-        # Temporary claims are separate from the engine's seen cache so an
-        # unowned first copy can still be forwarded once.
-        self._first_copies: set[str] = set()
 
     async def start(self):
         self.running = True
@@ -679,37 +652,19 @@ class PacketRouter:
 
     async def _route_packet(self, packet):
         """Route one packet. Of the copies of one packet, identities hosted here handle the first."""
+        engine = self.daemon.repeater_handler
         if (
-            packet.get_payload_type() not in _FIRST_COPY_ONLY_TYPES
-            or getattr(packet, "_injected_for_tx", False)
-            or self.daemon.repeater_handler is None
+            engine is not None
+            and packet.get_payload_type() in _FIRST_COPY_ONLY_TYPES
+            and not getattr(packet, "_injected_for_tx", False)
         ):
-            return await PacketRouter._route_one(self, packet)
-
-        key = _companion_dedup_key(packet)
-        if _engine_has_seen(self.daemon, packet, key):
-            return await PacketRouter._route_one(self, packet, heard_before=True)
-        if key is None:
-            return await PacketRouter._route_one(self, packet)
-
-        # Check and claim without yielding. A slow local handler must never
-        # give a repeat a chance to transmit or mark the original seen.
-        if key in self._first_copies:
-            self.daemon.repeater_handler.record_duplicate(
-                packet,
-                rssi=getattr(packet, "rssi", 0) or getattr(packet, "_rssi", 0),
-                snr=getattr(packet, "snr", 0) or getattr(packet, "_snr", 0),
-            )
+            with engine.claim_packet(packet) as key:
+                if key is not None:
+                    await self._route_one(packet, key)
             return
+        await self._route_one(packet)
 
-        self._first_copies.add(key)
-        try:
-            await PacketRouter._route_one(self, packet)
-        finally:
-            self._first_copies.discard(key)
-
-    async def _route_one(self, packet, heard_before=False):
-
+    async def _route_one(self, packet, claim_key: str | None = None):
         payload_type = packet.get_payload_type()
         processed_by_injection = False
         metadata = {
@@ -744,13 +699,6 @@ class PacketRouter:
                     # Engine forwarding is unaffected.
                     companion_bridges = self._companion_bridges_for_packet(packet, metadata)
                     await self._fan_out_to_bridges(packet, companion_bridges, context="ACK")
-
-        elif heard_before:
-            # A repeat: no identity hosted here handles it again. It still goes to the engine
-            # below, which records it as the duplicate it is and does not relay it.
-            logger.debug(
-                "Repeat of a packet already seen (type 0x%02x): not handled again", payload_type
-            )
 
         # Route to specific handlers for parsing only
         elif payload_type == TraceHandler.payload_type():
@@ -1024,14 +972,9 @@ class PacketRouter:
                 companion_bridges = self._companion_bridges_for_packet(packet, metadata)
                 await self._fan_out_to_bridges(packet, companion_bridges, context="GRP_DATA")
 
-        if (
-            processed_by_injection
-            and payload_type in _FIRST_COPY_ONLY_TYPES
-            and not getattr(packet, "_injected_for_tx", False)
-        ):
-            # Handled here and not passed to the engine: it would not know it, and a relayed
-            # copy would be taken for a first one.
-            _mark_heard(getattr(self, "daemon", None), packet)
+        if processed_by_injection and claim_key is not None:
+            # Locally consumed packets bypass the forwarding engine.
+            self.daemon.repeater_handler.mark_seen(packet, packet_hash=claim_key)
 
         # Only pass to repeater engine if not already processed by injection
         # Skip engine for packets we injected for TX (already sent; avoid double-send/double-count)
