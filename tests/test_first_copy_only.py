@@ -356,24 +356,28 @@ async def test_pending_copy_alone_decides_forwarding(owned, kind):
 
     bridge.process_received_packet.side_effect = slow_consumer
     first = asyncio.create_task(node.router._route_packet(copy_with_path(b"")))
+    await asyncio.wait_for(entered.wait(), 1)
+    repeats = [
+        asyncio.create_task(node.router._route_packet(copy_with_path(path)))
+        for path in (b"\xaa", b"\xbb")
+    ]
     try:
-        await asyncio.wait_for(entered.wait(), 1)
-        for path in (b"\xaa", b"\xbb"):
-            repeat = copy_with_path(path)
-            await asyncio.wait_for(node.router._route_packet(repeat), 1)
-            assert not node.engine.is_duplicate(repeat)
         await node.settle(frames=0)
-        assert node.engine.flood_dup_count == 2
-        assert node.engine.rx_count == 2
-        assert node.engine.airtime_stats()["total_rx_airtime_ms"] > 0
-        assert len(node.stored()) == 2
-        for record in node.stored():
-            assert record["is_duplicate"] and not record["transmitted"]
-            assert record["drop_reason"] == DropReason.DUPLICATE
-            assert record["rssi"] == -80 and record["snr"] == 5.0
+        assert all(not task.done() for task in repeats)
+        assert not node.stored()
     finally:
         release.set()
-        await first
+        await asyncio.wait_for(asyncio.gather(first, *repeats), 2)
+
+    assert node.engine.flood_dup_count == 2
+    assert node.engine.airtime_stats()["total_rx_airtime_ms"] > 0
+    assert len(node.stored()) == 3
+    duplicates = [record for record in node.stored() if record["is_duplicate"]]
+    assert len(duplicates) == 2
+    for record in duplicates:
+        assert not record["transmitted"]
+        assert record["drop_reason"] == DropReason.DUPLICATE
+        assert record["rssi"] == -80 and record["snr"] == 5.0
 
     await node.router._route_packet(copy_with_path(b"\xcc"))
     await node.settle(frames=0 if owned else 1)
@@ -397,18 +401,15 @@ async def test_cancelling_first_copy_allows_a_later_retry():
     bridge.process_received_packet.side_effect = cancelled
     first = asyncio.create_task(node.router._route_packet(heard(a_packet())))
     await asyncio.wait_for(entered.wait(), 1)
-    for path in (b"\xaa", b"\xbb"):
-        await node.router._route_packet(heard(a_packet(path=path)))
+    retry = asyncio.create_task(node.router._route_packet(heard(a_packet(path=b"\xaa"))))
+    await asyncio.sleep(0)
+    assert not retry.done()
+    bridge.process_received_packet.side_effect = None
     first.cancel()
     with pytest.raises(asyncio.CancelledError):
         await first
+    await asyncio.wait_for(retry, 1)
     assert not node.engine._pending_packets
-    assert not node.engine.is_duplicate(a_packet())
-    assert len(node.engine.recent_packets) == 1
-    assert node.engine.recent_packets[0]["is_duplicate"]
-    assert len(node.engine.recent_packets[0]["duplicates"]) == 1
-    bridge.process_received_packet.side_effect = None
-    await node.router._route_packet(heard(a_packet(path=b"\xaa")))
     assert bridge.process_received_packet.await_count == 2
     assert node.engine.is_duplicate(a_packet())
 
@@ -430,12 +431,13 @@ async def test_duplicate_history_and_counts_are_independent_of_arrival_time(earl
     copies = [heard(a_packet(path=bytes([n]))) for n in range(1, 27)]
     try:
         await asyncio.wait_for(entered.wait(), 1)
-        for copy in copies[:early]:
-            await node.router._route_packet(copy)
-        assert len(node.stored()) == early
+        waiting = [asyncio.create_task(node.router._route_packet(copy)) for copy in copies[:early]]
+        await asyncio.sleep(0)
+        assert not node.stored()
     finally:
         release.set()
         await first
+    await asyncio.gather(*waiting)
     for copy in copies[early:]:
         await node.router._route_packet(copy)
 
@@ -451,3 +453,111 @@ async def test_duplicate_history_and_counts_are_independent_of_arrival_time(earl
     ]
     bridge.process_received_packet.assert_awaited_once()
     assert not node.radio.frames
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["forward", "monitor"])
+async def test_unseen_first_copy_does_not_disqualify_a_shorter_path(mode):
+    bridge = a_bridge()
+    node = RealNode({COMPANION: bridge})
+    node.engine.config = {**CONFIG, "repeater": {**CONFIG["repeater"], "mode": mode}}
+    node.engine.max_flood_hops = 2
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def reject(packet):
+        entered.set()
+        await release.wait()
+        return HandlerResult.not_for_us()
+
+    bridge.process_received_packet.side_effect = reject
+
+    async def route(path):
+        await node.router._route_packet(heard(a_packet(kind=PAYLOAD_TYPE_PATH, path=path)))
+
+    first = asyncio.create_task(route(b"\xaa\xbb"))
+    await asyncio.wait_for(entered.wait(), 1)
+    second = asyncio.create_task(route(b""))
+    await asyncio.sleep(0)
+    assert not node.radio.frames
+    release.set()
+    await asyncio.gather(first, second)
+    await node.settle(frames=int(mode == "forward"))
+    assert node.engine.flood_dup_count == 0
+    assert len(node.stored()) == 2
+    assert not any(record["is_duplicate"] for record in node.stored())
+    if mode == "forward":
+        assert node.stored()[1]["transmitted"]
+    else:
+        assert all(r["drop_reason"] == DropReason.REPEAT_DISABLED for r in node.stored())
+
+
+@pytest.mark.asyncio
+async def test_duty_cycle_rejection_keeps_original_even_with_full_duplicate_history():
+    node = RealNode({})
+    first = heard(a_packet())
+    engine = node.engine
+    engine.max_duplicates_per_packet = 2
+
+    def reject(*args):
+        for n in range(3):
+            engine.record_duplicate(heard(a_packet(path=bytes([n]))))
+        return False, 2.0
+
+    with patch.object(engine, "_egress_can_transmit", side_effect=reject):
+        await node.router._route_packet(first)
+    assert engine.flood_dup_count == 3
+    assert len(engine.recent_packets) == 1
+    original = engine.recent_packets[0]
+    assert not original["is_duplicate"]
+    assert original["drop_reason"] == DropReason.DUTY_CYCLE_LIMIT
+    assert len(original["duplicates"]) == 2
+    assert len(node.stored()) == 4
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("missing", [True, False])
+async def test_local_history_survives_missing_or_failing_storage(missing):
+    node = RealNode({COMPANION: a_bridge()})
+    if missing:
+        node.engine.storage = None
+    else:
+        node.engine.storage.record_packet.side_effect = RuntimeError("unavailable")
+    await node.router._route_packet(heard(a_packet()))
+    await node.router._route_packet(heard(a_packet(path=b"\xaa")))
+    (original,) = node.engine.recent_packets
+    assert not original["is_duplicate"]
+    assert len(original["duplicates"]) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("raises", [True, False])
+async def test_failed_tx_keeps_original_and_releases_duplicates_before_tx_completes(raises):
+    node = RealNode({})
+    engine = node.engine
+    pending = asyncio.get_running_loop().create_future()
+    started = asyncio.Event()
+
+    async def schedule(*args, **kwargs):
+        started.set()
+        return pending
+
+    with patch.object(engine, "_schedule_egress_tx", side_effect=schedule):
+        first = asyncio.create_task(node.router._route_packet(heard(a_packet())))
+        await asyncio.wait_for(started.wait(), 1)
+        await asyncio.wait_for(node.router._route_packet(heard(a_packet(path=b"\xaa"))), 1)
+        assert not first.done()
+        assert engine.flood_dup_count == 1
+        if raises:
+            pending.set_exception(RuntimeError("radio busy"))
+            with pytest.raises(RuntimeError, match="radio busy"):
+                await first
+        else:
+            pending.set_result(False)
+            await first
+    (original,) = engine.recent_packets
+    assert not original["is_duplicate"]
+    assert original["drop_reason"] == "TX failed"
+    assert len(original["duplicates"]) == 1
+    assert engine.flood_dup_count == 1
+    assert engine.dropped_count == 2
+    assert not engine._pending_packets

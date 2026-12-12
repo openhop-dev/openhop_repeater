@@ -5,8 +5,8 @@ import math
 import secrets
 import time
 from collections import OrderedDict, deque
-from collections.abc import Iterator, Mapping
-from contextlib import contextmanager
+from collections.abc import AsyncIterator, Mapping
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from enum import Enum
 from itertools import islice
@@ -158,6 +158,13 @@ class FanoutTxResult:
         return self.results[0] if self.results else None
 
 
+@dataclass
+class _PendingPacket:
+    decided: asyncio.Event = field(default_factory=asyncio.Event)
+    # Repeats may arrive while a decided forward is waiting for TX.
+    copies: list[dict] = field(default_factory=list)
+
+
 class RepeaterHandler(BaseHandler):
     # Packets scheduled but not yet sent (firmware getOutboundTotal()); a class
     # default so a handler built without __init__ still counts from zero.
@@ -192,9 +199,7 @@ class RepeaterHandler(BaseHandler):
         self.airtime_mgr = self.airtime_budgets.default
         self.policy_engine = PolicyEngine.from_runtime_config(config)
         self.seen_packets = OrderedDict()
-        # Active handlers own their full hash until they finish. Only the
-        # bounded UI history waits for the original. Storage writes immediately.
-        self._pending_packets: dict[str, list[dict]] = {}
+        self._pending_packets: dict[str, _PendingPacket] = {}
         self.cache_ttl = max(
             300, config.get("repeater", {}).get("cache_ttl", 3600)
         )  # Min 5 min, default 1 hour
@@ -402,6 +407,7 @@ class RepeaterHandler(BaseHandler):
         # clone the packet to avoid modifying the original
         processed_packet = copy.deepcopy(packet)
 
+        tx_error = None
         transmitted = False
         tx_delay_ms = 0.0
         drop_reason = None
@@ -428,6 +434,10 @@ class RepeaterHandler(BaseHandler):
         original_path_hashes = packet.get_path_hashes_hex()
         path_hash_size = packet.get_path_hash_size()
 
+        # Forwarding marks its own hash before TX. A failed send is still
+        # the original reception, even if the hash is now in the cache.
+        seen_on_arrival = not local_transmission and pkt_hash_full in self.seen_packets
+
         if not local_transmission:
             payload_type = (
                 packet.get_payload_type() if hasattr(packet, "get_payload_type") else None
@@ -449,7 +459,7 @@ class RepeaterHandler(BaseHandler):
                     rssi=rssi,
                     snr=snr,
                     score=score,
-                    is_duplicate=(pkt_hash_full in self.seen_packets),
+                    is_duplicate=seen_on_arrival,
                     rx_radio_id=rx_radio_id,
                 )
 
@@ -564,10 +574,13 @@ class RepeaterHandler(BaseHandler):
                 try:
                     tx_result = await self._await_egress_tx(tx_task, fwd_pkt)
                 except Exception as e:
-                    transmitted = False
-                    drop_reason = failure_reason
                     logger.warning(f"{failure_label}: {e}")
-                    raise
+                    if local_transmission:
+                        raise
+                    # Keep the received original in history before propagating
+                    # the send error, just as for a negative TX result.
+                    tx_error = e
+                    tx_result = FanoutTxResult()
                 # One logical forward, however many radios carried it: the
                 # per-radio sent_flood/sent_direct counters track physical sends.
                 if tx_result.any_success:
@@ -650,10 +663,7 @@ class RepeaterHandler(BaseHandler):
                     f"Packet header=0x{packet.header:02x}, type={payload_type}, route={route_type}"
                 )
 
-        # Check if this is a duplicate
-        is_dupe = pkt_hash_full in self.seen_packets and not transmitted
-
-        # Set drop reason for duplicates and count flood vs direct dups
+        is_dupe = seen_on_arrival and not transmitted
         if is_dupe and drop_reason is None:
             drop_reason = DropReason.DUPLICATE
         if is_dupe:
@@ -715,6 +725,8 @@ class RepeaterHandler(BaseHandler):
                 logger.error(f"Failed to store packet record: {e}")
 
         self._remember_packet(packet_record, pkt_hash_full)
+        if tx_error is not None:
+            raise tx_error
         return transmitted
 
     @staticmethod
@@ -749,8 +761,6 @@ class RepeaterHandler(BaseHandler):
         TRACE packets are excluded: TraceHelper.log_trace_record stores the real trace path;
         packet.path on TRACE holds SNR bytes, not routing hashes.
         """
-        if not self.storage:
-            return
         rssi = metadata.get("rssi", 0)
         snr = metadata.get("snr", 0.0)
         if not hasattr(packet, "header") or packet.header is None:
@@ -784,11 +794,11 @@ class RepeaterHandler(BaseHandler):
             ),
             packet_hash=packet_hash,
         )
-        try:
-            self.storage.record_packet(packet_record, skip_mqtt=False)
-        except Exception as e:
-            logger.error(f"Failed to store packet record (record_packet_only): {e}")
-            return
+        if self.storage:
+            try:
+                self.storage.record_packet(packet_record, skip_mqtt=False)
+            except Exception as e:
+                logger.error(f"Failed to store packet record (record_packet_only): {e}")
         self._remember_packet(packet_record, packet_hash)
 
     # Another radio of this node hears a send only while it is on the air or
@@ -869,15 +879,21 @@ class RepeaterHandler(BaseHandler):
                 return True
         return False
 
-    @contextmanager
-    def claim_packet(self, packet: Packet) -> Iterator[str | None]:
-        """Reserve first delivery without preventing the engine from forwarding it.
+    @asynccontextmanager
+    async def claim_packet(self, packet: Packet) -> AsyncIterator[str | None]:
+        """Serialize decisions for one hash within the router's in-flight cap.
 
-        Check and claim synchronously. Repeats are recorded immediately, even
-        if the first handler is still authenticating or awaiting transmission.
+        A rejected path need not be seen. Recheck after the owner finishes so
+        an eligible copy gets the same decision as if it had arrived later.
+        No timeout may let a repeat race an unresolved authentication.
         """
         key = packet.calculate_packet_hash().hex().upper()
-        if key in self._pending_packets or self.is_duplicate(packet, packet_hash=key):
+        while (owner := self._pending_packets.get(key)) is not None:
+            if owner.decided.is_set():
+                break  # Forward committed, TX still in progress.
+            await owner.decided.wait()
+
+        if owner is not None or self.is_duplicate(packet, packet_hash=key):
             self.record_duplicate(
                 packet,
                 rssi=getattr(packet, "rssi", 0) or getattr(packet, "_rssi", 0),
@@ -887,11 +903,13 @@ class RepeaterHandler(BaseHandler):
             yield None
             return
 
-        self._pending_packets[key] = []
+        self._pending_packets[key] = _PendingPacket()
         try:
             yield key
         finally:
-            pending = self._pending_packets.pop(key)
+            owner = self._pending_packets.pop(key)
+            owner.decided.set()
+            pending = owner.copies
             # If the original failed or was cancelled before recording, keep
             # the observations visible without marking the packet seen.
             if pending:
@@ -977,7 +995,8 @@ class RepeaterHandler(BaseHandler):
 
     def _remember_packet(self, record: dict, packet_hash: str) -> None:
         """Group early and late repeats under the same original in recent history."""
-        pending = self._pending_packets.get(packet_hash)
+        owner = self._pending_packets.get(packet_hash)
+        pending = owner.copies if owner else None
         if record["is_duplicate"]:
             copies = pending
             if copies is None:
@@ -1200,6 +1219,9 @@ class RepeaterHandler(BaseHandler):
 
         pkt_hash = packet_hash or packet.calculate_packet_hash().hex().upper()
         self.seen_packets[pkt_hash] = time.time()
+        owner = self._pending_packets.get(pkt_hash)
+        if owner is not None:
+            owner.decided.set()
 
         if len(self.seen_packets) > self.max_cache_size:
             self.seen_packets.popitem(last=False)

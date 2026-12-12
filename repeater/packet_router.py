@@ -417,7 +417,7 @@ class PacketRouter:
     def _record_for_ui(self, packet, metadata: dict) -> None:
         """Record an injection-only packet for the web UI (storage + recent_packets)."""
         handler = getattr(self.daemon, "repeater_handler", None)
-        if handler and getattr(handler, "storage", None):
+        if handler:
             try:
                 handler.record_packet_only(packet, metadata)
             except Exception as e:
@@ -658,7 +658,7 @@ class PacketRouter:
             and packet.get_payload_type() in _FIRST_COPY_ONLY_TYPES
             and not getattr(packet, "_injected_for_tx", False)
         ):
-            with engine.claim_packet(packet) as key:
+            async with engine.claim_packet(packet) as key:
                 if key is not None:
                     await self._route_one(packet, key)
             return
