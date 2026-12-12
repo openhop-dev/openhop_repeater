@@ -616,7 +616,8 @@ async def test_dispatcher_to_companion_accounts_for_each_path_once(dedupe, arriv
         await receive(b"")
         if arrival == "pending":
             await asyncio.sleep(0)
-            assert daemon.router._in_flight == 2
+            assert daemon.router._in_flight == 1
+            assert daemon.router._waiting_count == 1
             assert not node.radio.frames
         release.set()
         await asyncio.wait_for(idle(), 2)
@@ -636,3 +637,147 @@ async def test_dispatcher_to_companion_accounts_for_each_path_once(dedupe, arriv
     assert server._write_queue.get_nowait() == struct.pack(
         "<cHBB7I", b">", 30, 24, 2, 2, tx, tx, 0, 2, 0, 7
     )
+
+
+@pytest.mark.asyncio
+async def test_duplicate_burst_leaves_router_slots_for_unrelated_packets():
+    bridge = a_bridge()
+    node = RealNode({COMPANION: bridge})
+    router = node.router
+    entered, release, other = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    first = a_packet()
+
+    async def authenticate(packet):
+        if packet.payload == first.payload:
+            entered.set()
+            await release.wait()
+        else:
+            other.set()
+        return HandlerResult.consumed()
+
+    bridge.process_received_packet.side_effect = authenticate
+    copies = router._max_in_flight + 5
+    await router.start()
+    try:
+        await router.enqueue(heard(first))
+        await asyncio.wait_for(entered.wait(), 1)
+        for hop in range(copies):
+            await router.enqueue(heard(a_packet(path=bytes([hop]))))
+        await router.enqueue(heard(a_packet(body=b"z" * 18)))
+        await asyncio.wait_for(other.wait(), 1)
+        assert router._waiting_count == copies
+        assert router._in_flight <= 2
+        assert router._cap_drop_count == 0
+    finally:
+        release.set()
+        await router.stop()
+
+    assert bridge.process_received_packet.await_count == 2
+    assert len(node.stored()) == copies + 2
+    assert node.engine.flood_dup_count == copies
+    assert not router._waiting_copies and router._waiting_count == 0
+    assert not node.radio.frames
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", [PAYLOAD_TYPE_TXT_MSG, PAYLOAD_TYPE_PATH, PAYLOAD_TYPE_RESPONSE])
+async def test_cancel_after_authentication_keeps_local_delivery(kind):
+    first, second = a_bridge(), a_bridge()
+    node = RealNode({COMPANION: first, ROOM: second})
+    entered = asyncio.Event()
+
+    async def block(packet):
+        entered.set()
+        await asyncio.Event().wait()
+
+    # Text tries a colliding local identity after the companion. PATH and
+    # RESPONSE with an ephemeral destination try every hosted companion.
+    dest = COMPANION if kind == PAYLOAD_TYPE_TXT_MSG else 0x42
+    if kind == PAYLOAD_TYPE_TXT_MSG:
+        helper = MagicMock()
+        helper.handlers = {COMPANION: object()}
+        helper.process_text_packet = block
+        node.router.daemon.text_helper = helper
+    else:
+        second.process_received_packet.side_effect = block
+
+    async def receive(path):
+        await node.router._route_packet(heard(a_packet(kind=kind, dest=dest, path=path)))
+
+    owner = asyncio.create_task(receive(b""))
+    await asyncio.wait_for(entered.wait(), 1)
+    # The original is already stored while the second candidate is pending.
+    await asyncio.wait_for(receive(b"\xbb"), 1)
+    owner.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await owner
+    await asyncio.wait_for(receive(b"\xaa"), 1)
+    first.process_received_packet.assert_awaited_once()
+    assert [row["is_duplicate"] for row in node.stored()] == [False, True, True]
+    (original,) = node.engine.recent_packets
+    assert not original["is_duplicate"]
+    assert len(original["duplicates"]) == 2
+    assert not node.engine._pending_packets
+    assert not node.radio.frames
+
+
+@pytest.mark.asyncio
+async def test_router_accounts_for_copy_while_radio_send_is_pending():
+    node = RealNode({})
+    pending = asyncio.get_running_loop().create_future()
+    started = asyncio.Event()
+
+    async def schedule(*args, **kwargs):
+        started.set()
+        return pending
+
+    with patch.object(node.engine, "_schedule_egress_tx", side_effect=schedule):
+        await node.router.start()
+        try:
+            await node.router.enqueue(heard(a_packet()))
+            await asyncio.wait_for(started.wait(), 1)
+            await node.router.enqueue(heard(a_packet(path=b"\xaa")))
+            await asyncio.sleep(0)
+            assert node.engine.flood_dup_count == 1
+            assert node.router._in_flight == 1
+        finally:
+            pending.set_result(False)
+            await node.router.stop()
+    assert len(node.stored()) == 2
+    (original,) = node.engine.recent_packets
+    assert len(original["duplicates"]) == 1
+
+
+@pytest.mark.asyncio
+async def test_waiting_copy_limit_does_not_block_another_hash(caplog):
+    bridge = a_bridge()
+    node = RealNode({COMPANION: bridge})
+    router = node.router
+    router.queue = asyncio.Queue(maxsize=2)
+    entered, release, other = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    async def authenticate(packet):
+        if not entered.is_set():
+            entered.set()
+            await release.wait()
+        else:
+            other.set()
+        return HandlerResult.consumed()
+
+    bridge.process_received_packet.side_effect = authenticate
+    await router.start()
+    try:
+        await router.enqueue(heard(a_packet()))
+        await asyncio.wait_for(entered.wait(), 1)
+        for hop in range(3):
+            await router.enqueue(heard(a_packet(path=bytes([hop]))))
+            await asyncio.sleep(0)
+        await router.enqueue(heard(a_packet(body=b"q" * 18)))
+        await asyncio.wait_for(other.wait(), 1)
+        assert router._waiting_count == 2
+        assert "Pending copy limit reached" in caplog.text
+    finally:
+        release.set()
+        await router.stop()
+    assert node.engine.flood_dup_count == 2
+    assert not router._waiting_copies and router._waiting_count == 0

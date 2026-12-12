@@ -497,7 +497,7 @@ class _StubRouter(PacketRouter):
             repeater_handler=None,
         )
 
-    async def _fan_out_to_bridges(self, packet, bridges, context=""):
+    async def _fan_out_to_bridges(self, packet, bridges, context="", on_authenticated=None):
         self.fanned_out.append((packet, dict(bridges), context))
         return (bool(bridges), False)
 

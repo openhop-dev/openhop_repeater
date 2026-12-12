@@ -161,8 +161,9 @@ class FanoutTxResult:
 @dataclass
 class _PendingPacket:
     decided: asyncio.Event = field(default_factory=asyncio.Event)
-    # Repeats may arrive while a decided forward is waiting for TX.
-    copies: list[dict] = field(default_factory=list)
+    # Buffer repeats only until the original has been recorded. A local
+    # handler can still be running after that point.
+    copies: list[dict] | None = field(default_factory=list)
 
 
 class RepeaterHandler(BaseHandler):
@@ -1009,9 +1010,10 @@ class RepeaterHandler(BaseHandler):
                 copies.append(record)
             return
 
-        if pending:
-            record["duplicates"] = pending.copy()
-            pending.clear()
+        if owner is not None:
+            if pending:
+                record["duplicates"] = pending
+            owner.copies = None
         self._append_recent_packet(record)
 
     def cleanup_cache(self):
