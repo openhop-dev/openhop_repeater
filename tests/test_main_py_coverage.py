@@ -786,3 +786,24 @@ def test_main_unexpected_error_keeps_traceback(caplog):
     assert len(fatal) == 1
     assert fatal[0].exc_info is not None  # traceback preserved for real crashes
     assert not any("Configuration error" in r.getMessage() for r in caplog.records)
+
+
+@pytest.mark.asyncio
+async def test_companion_packet_frame_is_shared_across_identities():
+    import struct
+
+    from repeater.companion.frame_server import CompanionFrameServer
+
+    daemon = RepeaterDaemon(_base_config(), radio=object())
+    daemon.repeater_handler = SimpleNamespace(rx_count=99, forwarded_count=77, dropped_count=42)
+    counters = dict(recv=9, sent=7, flood_tx=3, direct_tx=4, flood_rx=5, direct_rx=2, recv_errors=1)
+    daemon.dispatcher = SimpleNamespace(get_packet_stats=counters.copy)
+    for identity in ("01", "02"):
+        bridge = MagicMock()
+        server = CompanionFrameServer(bridge, identity, stats_getter=daemon._get_companion_stats)
+        server._write_queue = asyncio.Queue()
+        await server._handle_cmd(bytes([56, STATS_TYPE_PACKETS]))
+        assert server._write_queue.get_nowait() == struct.pack(
+            "<cHBB7I", b">", 30, 24, 2, 9, 7, 3, 4, 5, 2, 1
+        )
+        bridge.get_stats.assert_not_called()

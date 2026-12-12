@@ -353,8 +353,9 @@ sensors:
     #     low_cell_mv: 3150   # Per-cell warning threshold in mV
 
     # Example openHop Modem sensor. This reads a networked openHop Modem's
-    # HTTP /api/stats JSON API for modem diagnostics, including GPS fields
-    # when the modem exposes them. If password is set to the same value as
+    # HTTP /api/stats JSON API for modem diagnostics, including GPS fields.
+    # On v1.5.0+ the standard endpoint also reads /api/radios and /api/tcp-ports.
+    # One sensor covers every radio on the modem. If password matches
     # modem_tcp.token, the repeater can use one shared modem secret.
     # - type: openhop_modem
     #   name: modem

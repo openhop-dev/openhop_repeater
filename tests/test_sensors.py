@@ -213,7 +213,8 @@ def test_pymc_modem_sensor_reads_modem_stats(monkeypatch):
 
     def _urlopen(request, timeout=None):
         captured["url"] = request.full_url
-        captured["auth"] = request.headers.get("Authorization")
+        # Include headers sent only on the original request, not on redirects.
+        captured["auth"] = request.get_header("Authorization")
         captured["timeout"] = timeout
         return _Response()
 
