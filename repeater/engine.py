@@ -158,22 +158,6 @@ class FanoutTxResult:
         return self.results[0] if self.results else None
 
 
-_ZERO_NOISE_FLOOR = {"count": 0, "warned_at": 0.0}
-
-
-def _warn_zero_noise_floor() -> None:
-    """Count 0 dBm noise floor readings; warn at most every 10 minutes."""
-    _ZERO_NOISE_FLOOR["count"] += 1
-    now = time.time()
-    if now - _ZERO_NOISE_FLOOR["warned_at"] >= 600:
-        _ZERO_NOISE_FLOOR["warned_at"] = now
-        logger.warning(
-            "Radio reported a 0 dBm noise floor (%d reading(s) so far); ignored. "
-            "A modem reset usually clears this.",
-            _ZERO_NOISE_FLOOR["count"],
-        )
-
-
 @dataclass
 class _PendingPacket:
     # Buffer repeats only until the original has been recorded. A local
@@ -299,6 +283,7 @@ class RepeaterHandler(BaseHandler):
         self.noise_floor_interval = NOISE_FLOOR_INTERVAL  # 30 seconds
         self._background_task = None
         self._cached_noise_floor = None
+        self._zero_noise_floor_by_radio: dict[str | None, tuple[int, float | None]] = {}
         # Last sample per radio id, on a fabric only. /stats reports the default
         # radio's figure as it always has; this carries the others so a bridge's
         # sidebar curves all advance on the same beat.
@@ -2512,18 +2497,29 @@ class RepeaterHandler(BaseHandler):
         elif route in (ROUTE_TYPE_DIRECT, ROUTE_TYPE_TRANSPORT_DIRECT):
             self.sent_direct_count += 1
 
-    @staticmethod
-    def _read_noise_floor(radio) -> Optional[float]:
+    def _warn_zero_noise_floor(self, radio_id: str | None) -> None:
+        """Count 0 dBm readings and warn at most every 10 minutes per radio."""
+        count, warned_at = self._zero_noise_floor_by_radio.get(radio_id, (0, None))
+        count += 1
+        now = time.monotonic()
+        should_warn = warned_at is None or now - warned_at >= 600
+        self._zero_noise_floor_by_radio[radio_id] = (count, now if should_warn else warned_at)
+        if should_warn:
+            logger.warning(
+                "Radio %s reported a 0 dBm noise floor (%d reading(s) so far); ignored. "
+                "A modem reset usually clears this.",
+                radio_id or "default",
+                count,
+            )
+
+    def _read_noise_floor(self, radio, radio_id: str | None = None) -> float | None:
         """Read one radio's noise floor, or None when it cannot answer."""
         try:
             if radio is not None and hasattr(radio, "get_noise_floor"):
                 value = radio.get_noise_floor()
                 if value == 0:
-                    # Some modems (seen on a Heltec V3 running the MeshCore KISS modem
-                    # firmware) start answering 0 dBm after a few hours, until they are
-                    # reset. 0 dBm is not a real LoRa noise floor: treat it as no reading
-                    # so it is not stored, charted or published over MQTT.
-                    _warn_zero_noise_floor()
+                    # Older cores can pass through a KISS modem's invalid 0 dBm reading.
+                    self._warn_zero_noise_floor(radio_id)
                     return None
                 return value
             return None
@@ -2533,7 +2529,9 @@ class RepeaterHandler(BaseHandler):
 
     def get_noise_floor(self) -> Optional[float]:
         """Noise floor of the default radio, which is what /stats reports."""
-        return self._read_noise_floor(self.dispatcher.radio if self.dispatcher else None)
+        fabric, _ = self._fabric_endpoints()
+        radio_id = getattr(fabric, "default_radio_id", None)
+        return self._read_noise_floor(self.dispatcher.radio if self.dispatcher else None, radio_id)
 
     def _sampling_radios(self) -> list:
         """``(radio_id, radio)`` for every radio to sample, the default radio first.
@@ -2944,12 +2942,12 @@ class RepeaterHandler(BaseHandler):
     def _read_noise_floor_for(self, radio_id: Optional[str], radio) -> Optional[float]:
         """Read the noise floor of one sampled radio.
 
-        The default radio goes through ``get_noise_floor`` so everything that
+        The unlabelled sampler goes through ``get_noise_floor`` so everything that
         reports it reads the same path.
         """
         if radio_id is None:
             return self.get_noise_floor()
-        return self._read_noise_floor(radio)
+        return self._read_noise_floor(radio, radio_id)
 
     async def _record_crc_errors_async(self):
         """Persist each radio's CRC error delta from its hardware counter.

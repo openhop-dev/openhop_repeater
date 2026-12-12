@@ -3040,11 +3040,6 @@ class TestEngineTransmissionAndBackgroundLifecycle:
             await handler._record_noise_floor_async()
         handler.storage.record_noise_floor.assert_not_called()
 
-        with patch.object(handler, "get_noise_floor", return_value=0.0):
-            await handler._record_noise_floor_async()
-        handler.storage.record_noise_floor.assert_called_once_with(0.0, None, publish=True)
-        assert handler._cached_noise_floor == 0.0
-
         with patch.object(handler, "get_noise_floor", side_effect=RuntimeError("noise fail")):
             await handler._record_noise_floor_async()
 
@@ -3172,13 +3167,78 @@ class TestEngineRecordAndCleanupHelpers:
         fake_task.cancel.assert_called_once()
 
 
-def test_read_noise_floor_treats_zero_dbm_as_no_reading():
-    """A 0 dBm answer from the radio is not a noise floor: report no reading."""
-    from repeater.engine import RepeaterHandler
+@pytest.mark.asyncio
+async def test_read_noise_floor_treats_zero_dbm_as_no_reading(handler):
+    radio = handler.dispatcher.radio
+    radio.get_noise_floor.side_effect = [-117.5, 0.0, -112]
 
-    radio = MagicMock()
-    radio.get_noise_floor.return_value = 0
-    assert RepeaterHandler._read_noise_floor(radio) is None
+    await handler._record_noise_floor_async()
+    observations = handler._cached_noise_floor_observations.copy()
+    await handler._record_noise_floor_async()
 
-    radio.get_noise_floor.return_value = -112
-    assert RepeaterHandler._read_noise_floor(radio) == -112
+    assert handler.get_cached_noise_floor() == -117.5
+    assert handler._cached_noise_floor_observations == observations
+    handler.storage.record_noise_floor.assert_called_once_with(-117.5, None, publish=True)
+
+    await handler._record_noise_floor_async()
+
+    assert handler.get_cached_noise_floor() == -112
+    assert handler.storage.record_noise_floor.call_count == 2
+    handler.storage.record_noise_floor.assert_called_with(-112, None, publish=True)
+
+
+def test_zero_noise_floor_warning_counts_are_independent_between_handlers(handler, caplog):
+    other_handler = _make_handler_with_hash(bytes([LOCAL_HASH]))
+    handler.dispatcher.radio.get_noise_floor.return_value = 0
+    other_handler.dispatcher.radio.get_noise_floor.return_value = 0
+    caplog.clear()
+
+    assert handler.get_noise_floor() is None
+    assert handler.get_noise_floor() is None
+    assert other_handler.get_noise_floor() is None
+
+    warnings = [message for message in caplog.messages if "0 dBm noise floor" in message]
+    assert len(warnings) == 2
+    assert all("(1 reading(s) so far)" in message for message in warnings)
+
+
+def test_zero_noise_floor_warning_is_rate_limited(handler, caplog):
+    handler.dispatcher.radio.get_noise_floor.return_value = 0
+    caplog.clear()
+
+    with patch("repeater.engine.time.monotonic", return_value=0.0) as monotonic:
+        assert handler.get_noise_floor() is None
+        monotonic.return_value = 599.0
+        assert handler.get_noise_floor() is None
+        assert len(caplog.messages) == 1
+
+        monotonic.return_value = 600.0
+        assert handler.get_noise_floor() is None
+
+    assert len(caplog.messages) == 2
+    assert "(3 reading(s) so far)" in caplog.messages[-1]
+    assert "A modem reset usually clears this." in caplog.messages[-1]
+
+
+@pytest.mark.asyncio
+async def test_zero_noise_floor_warning_counts_are_independent_between_radios(handler, caplog):
+    local = _make_radio()
+    link = _make_radio()
+    local.get_noise_floor.return_value = 0
+    link.get_noise_floor.return_value = 0
+    facade = handler.dispatcher.radio
+    facade.fabric.radios = {"local": local, "link": link}
+    facade.fabric.default_radio_id = "local"
+    facade.fabric.get_radio.side_effect = facade.fabric.radios.__getitem__
+    facade.get_noise_floor.side_effect = local.get_noise_floor
+    caplog.clear()
+
+    assert handler.get_noise_floor() is None
+    await handler._record_noise_floor_async()
+
+    warnings = [message for message in caplog.messages if "0 dBm noise floor" in message]
+    assert len(warnings) == 2
+    assert warnings[0].startswith("Radio local reported")
+    assert warnings[1].startswith("Radio link reported")
+    assert all("(1 reading(s) so far)" in message for message in warnings)
+    handler.storage.record_noise_floor.assert_not_called()
