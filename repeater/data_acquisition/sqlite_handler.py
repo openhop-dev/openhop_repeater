@@ -14,6 +14,9 @@ from openhop_core.protocol.packet_utils import calculate_lora_airtime_ms
 
 logger = logging.getLogger("SQLiteHandler")
 
+_room_push_state_resets: set[tuple[Path, str]] = set()
+_room_push_state_reset_lock = threading.Lock()
+
 # Only this fixed expression is interpolated in MCP queries. Values are bound separately.
 _MONITORING_DROP_REASON = """CASE
     WHEN drop_reason IS NULL OR drop_reason = '' THEN NULL
@@ -5152,16 +5155,23 @@ class SQLiteHandler:
             logger.error(f"Failed to upsert client sync: {e}")
             return False
 
-    def clear_room_pending_acks(self, room_hash: str) -> None:
-        with self._connect() as conn:
-            conn.execute(
-                """
-                UPDATE room_client_sync
-                SET pending_ack_crc = 0, push_post_timestamp = 0, ack_timeout_time = 0
-                WHERE room_hash = ? AND pending_ack_crc != 0
-                """,
-                (room_hash,),
-            )
+    def reset_stale_room_push_state(self, room_hash: str) -> None:
+        # Firmware loses this state on reboot. Room re-registration can leave a push in flight.
+        key = (self.sqlite_path.resolve(), room_hash)
+        with _room_push_state_reset_lock:
+            if key in _room_push_state_resets:
+                return
+            with self._connect() as conn:
+                conn.execute(
+                    """
+                    UPDATE room_client_sync
+                    SET pending_ack_crc = 0, push_post_timestamp = 0, ack_timeout_time = 0,
+                        push_failures = 0
+                    WHERE room_hash = ?
+                    """,
+                    (room_hash,),
+                )
+            _room_push_state_resets.add(key)
 
     def get_client_sync(self, room_hash: str, client_pubkey: str) -> Optional[Dict]:
         """Get client sync state."""

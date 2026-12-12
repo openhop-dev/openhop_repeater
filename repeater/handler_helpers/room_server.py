@@ -1001,7 +1001,7 @@ class RoomServer:
 
         logger.info(f"Room '{self.room_name}' sync loop starting (delayed {startup_delay:.1f}s)")
 
-        clear_pending_acks = True
+        reset_push_state = True
         while self._running:
             try:
                 await asyncio.sleep(SYNC_PUSH_INTERVAL_MS / 1000.0)
@@ -1016,12 +1016,11 @@ class RoomServer:
                     self.consecutive_sync_errors = 0  # Reset after pause
                     continue
 
-                if clear_pending_acks:
-                    # Firmware loses pending ACKs when the room restarts.
+                if reset_push_state:
                     await self._submit_sync(
-                        self.db.clear_room_pending_acks, f"0x{self.room_hash:02X}"
+                        self.db.reset_stale_room_push_state, f"0x{self.room_hash:02X}"
                     )
-                    clear_pending_acks = False
+                    reset_push_state = False
 
                 # Periodic cleanup check (every 10 minutes)
                 if time.time() - self.last_cleanup_time > self.cleanup_interval:
