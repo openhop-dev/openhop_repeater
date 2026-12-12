@@ -51,7 +51,7 @@ from repeater.identity_manager import (
 )
 from repeater.logging_utils import normalize_log_level
 from repeater.neighbors_publisher import NeighborsPublisher
-from repeater.packet_router import PacketRouter
+from repeater.packet_router import FIRST_COPY_ONLY_TYPES, PacketRouter
 from repeater.region_map_builder import (
     build_region_map,
     resolve_default_region,
@@ -499,6 +499,7 @@ class RepeaterDaemon:
                 self.config.get("repeater", {}).get("dispatcher_dedupe_enabled", False)
             )
             self.dispatcher = Dispatcher(self.radio, dedupe_enabled=dedupe_enabled)
+            self._register_duplicate_logging_hook(dedupe_enabled)
             # Flood reception-quality delay base (MeshCore "set rxdelay");
             # 0 keeps flood processing immediate, the firmware default.
             self.dispatcher.rx_delay_base = float(
@@ -786,8 +787,6 @@ class RepeaterDaemon:
                 "Raw RX subscriber registered (%s companion frame server(s)). Connect a client to see rx_log (0x88).",
                 n,
             )
-
-            self._register_duplicate_logging_hook(dedupe_enabled)
 
             # When trace reaches final node, push PUSH_CODE_TRACE_DATA (0x89) to companion clients (firmware onTraceRecv)
             self.trace_helper.on_trace_complete = self._on_trace_complete_for_companions
@@ -1405,24 +1404,21 @@ class RepeaterDaemon:
                 logger.debug("Companion bridge RAW_CUSTOM error: %s", e)
 
     def _register_duplicate_logging_hook(self, dedupe_enabled: bool) -> None:
-        """Register pre-dedup duplicate logging only when dispatcher dedupe is active."""
-        if not self.dispatcher or not dedupe_enabled:
+        """Let the engine decide first-copy eligibility and log actual dispatcher drops."""
+        if not dedupe_enabled:
             return
-        # When dispatcher dedupe is disabled, duplicates still flow through
-        # router -> repeater_handler and are already recorded there.
-        self.dispatcher.add_raw_packet_subscriber(self._on_raw_packet_for_dedup_logging)
+        configure = getattr(self.dispatcher, "set_duplicate_handler", None)
+        if configure is None:
+            logger.warning(
+                "Legacy dispatcher deduplication is active. Upgrade openhop_core to "
+                "preserve alternate paths and log filtered duplicates."
+            )
+            return
+        configure(self._on_dispatcher_duplicate, delegated_rx_types=FIRST_COPY_ONLY_TYPES)
 
-    def _on_raw_packet_for_dedup_logging(self, pkt, data: bytes, analysis: dict) -> None:
-        """Record duplicate packets for UI visibility.
-
-        Called by Dispatcher's raw_packet_subscriber (pre-dedup) so we see
-        all path variants.  Only records packets the engine has already seen;
-        novel packets are left for the normal handler path.
-        """
+    def _on_dispatcher_duplicate(self, pkt) -> None:
         if not self.repeater_handler:
             return
-        if not self.repeater_handler.is_duplicate(pkt):
-            return  # First variant — will reach engine via normal handler path
         rssi = getattr(pkt, "_rssi", 0) or 0
         snr = getattr(pkt, "_snr", 0.0) or 0.0
         self.repeater_handler.record_duplicate(pkt, rssi=rssi, snr=snr)
@@ -1708,7 +1704,8 @@ class RepeaterDaemon:
                 "direct_tx": 0,
                 "flood_rx": getattr(engine, "rx_count", 0),
                 "direct_rx": 0,
-                "recv_errors": getattr(engine, "dropped_count", 0),
+                # MeshCore reports radio read errors, including CRC failures.
+                "recv_errors": engine.get_crc_error_count(),
             }
         return {}
 

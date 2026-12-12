@@ -2913,8 +2913,8 @@ class TestEngineTransmissionAndBackgroundLifecycle:
         pkt.header = ROUTE_TYPE_FLOOD | (0x01 << PH_TYPE_SHIFT)
         handler.storage.record_packet.side_effect = RuntimeError("db down")
         handler.record_packet_only(pkt, {"rssi": -70, "snr": 2.0})
-        # Storage failure should not append to recent list.
-        assert len(handler.recent_packets) == n_before
+        # The in-memory original still anchors later duplicates if storage fails.
+        assert len(handler.recent_packets) == n_before + 1
 
     def test_log_trace_record_updates_counters_even_if_storage_fails(self, handler):
         base_rx = handler.rx_count
