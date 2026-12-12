@@ -126,6 +126,7 @@ class PluginRuntime:
         # Preserve enabled flag across reinstall
         prev = self.storage.read_state(plugin_id) or {}
         enabled = bool(prev.get("enabled", False))
+        replaced = prev.get("version")
         self.storage.set_current(plugin_id, version)
         self.storage.write_state(plugin_id, {"version": version, "enabled": enabled})
 
@@ -134,6 +135,15 @@ class PluginRuntime:
                 self._runtime_state[plugin_id] = (
                     PluginState.DISABLED if not enabled else PluginState.STOPPED
                 )
+            running = plugin_id in self._handles
+
+        # An install does not stop the plugin, so a running one may still be
+        # executing from an older release. Otherwise only this one is read;
+        # the release it replaces stays so its wheel can be reinstalled. A
+        # reinstall adds no release, and pruning then would drop that one.
+        if not running and replaced != version:
+            keep = {version, replaced} if replaced else {version}
+            self.storage.prune_releases(plugin_id, keep)
 
         return {
             "id": plugin_id,
