@@ -224,25 +224,52 @@ def test_lost_slots_and_poll_failure_clear_metrics_and_recovery_is_fresh(modem):
     assert sensor.read()["data"][key] == 0
 
 
-@pytest.mark.parametrize("flag", ["enabled", "ready", "present"])
-def test_inactive_slot_keeps_status_and_port_not_phantom_rf_values(modem, flag):
+@pytest.mark.parametrize("flag", ["enabled", "ready", "present", "tx_ready"])
+def test_slot_status_never_hides_reported_statistics(modem, flag):
     responses, _, create = modem
     secondary = responses["/api/stats"]["radios"][0]
-    secondary[flag] = False
+    secondary.update(connected_client_ip=None, **{flag: False})
     secondary["radio"]["state"] = "Disabled" if flag == "enabled" else "Error"
+    secondary["counters"]["last_snr_db"] = None
     (reading,) = create().read_all()
     data = reading["data"]
     assert reading["ok"] and data[f"modem:/radios/1/{flag}"] is False
+    assert data["modem:/radios/1/client_connected"] is False
     assert data["modem:/radios/1/tcp_port"] == 5056
-    assert data["modem:/radios/1/counters/last_rssi_dbm"] is None
-    assert data["modem:/radios/1/radio/frequency_hz"] is None
-    assert (
-        next(m for m in reading["metrics"] if m["id"] == "/radios/1/counters/last_rssi_dbm")[
-            "reason"
-        ]
-        == "source_unavailable"
-    )
+    assert data["modem:/radios/1/counters/rx_packets"] == 3
+    assert data["modem:/radios/1/counters/crc_errors"] == 0
+    assert data["modem:/radios/1/counters/last_rssi_dbm"] == -89
+    assert data["modem:/radios/1/radio/frequency_hz"] == 906875000
+    metrics = {m["id"]: m for m in reading["metrics"]}
+    assert metrics["/radios/1/counters/last_rssi_dbm"]["available"]
+    assert metrics["/radios/1/counters/last_snr_db"]["reason"] == "null"
     assert data["rx_packets"] == 31
+
+
+def test_disconnected_primary_keeps_its_own_counters(modem):
+    responses, _, create = modem
+    primary = responses["/api/stats"]["radios"][1]
+    primary.update(ready=False, enabled=False, connected_client_ip=None)
+    (reading,) = create().read_all()
+    assert reading["data"]["rx_packets"] == 31
+    assert reading["data"]["modem:/radios/0/client_connected"] is False
+    assert reading["data"]["modem:/radios/1/counters/rx_packets"] == 3
+
+
+@pytest.mark.parametrize("client", [None, "192.0.2.21"])
+def test_dedicated_radio_not_in_stats_is_visible_regardless_of_owner(modem, client):
+    responses, _, create = modem
+    inline = responses["/api/stats"]["radios"]
+    secondary = inline.pop(0)
+    secondary["connected_client_ip"] = client
+    responses["/api/radios"] = [inline[0], secondary]
+    responses["/api/tcp-ports"] = {"supported": True, "tcp_ports": [5055, 6317]}
+    (reading,) = create().read_all()
+    data = reading["data"]
+    assert data["modem:/radios/1/counters/rx_packets"] == 3
+    assert data["modem:/radios/1/client_connected"] is (client is not None)
+    assert data["modem:/radios/1/tcp_port"] == 6317
+    assert "192.0.2." not in json.dumps(reading)
 
 
 def test_reject_untyped_values_and_respect_sensor_exclusions(modem):

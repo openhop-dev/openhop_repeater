@@ -55,13 +55,10 @@ def index_radios(rows: Any) -> dict[int, dict]:
 def supplement_radios(slots: dict[int, dict], response: Any) -> dict[int, dict]:
     """Keep one stats snapshot authoritative, filling only absent fields by ID."""
     extra = index_radios(response)
-    if not slots:
-        return extra
-    if slots.keys() != extra.keys():
-        return slots
-    merged = {}
-    for index, row in slots.items():
-        other = extra[index]
+    # A modem can report slots that have no connection to this repeater.
+    merged = extra | slots
+    for index in slots.keys() & extra.keys():
+        row, other = slots[index], extra[index]
         merged[index] = other | row
         for group in ("radio", "counters"):
             if isinstance(other.get(group), dict) and isinstance(row.get(group), dict):
@@ -164,7 +161,7 @@ class RadioMetrics:
         state = radio.get("state") if isinstance(radio, dict) else None
         if state in _STATES and not self.excluded(prefix + "/radio/state"):
             data.setdefault("radio_state" if index == 0 else f"rf{index + 1}_radio_state", state)
-        inactive = any(row.get(k) is False for k in ("enabled", "present", "ready"))
+        # Ownership and readiness are status fields, not validity tests for counters.
         for field, (title, unit, kind, category) in _FIELDS.items():
             path = f"{prefix}/{field}"
             if self.excluded(path):
@@ -186,7 +183,7 @@ class RadioMetrics:
                 key = _PRIMARY_NAMES.get(leaf, leaf)
                 # Single-radio boards keep their legacy cards and scalar port.
                 if single:
-                    if not (group and inactive) and _valid(value, kind, field):
+                    if _valid(value, kind, field):
                         data.setdefault(key, value)
                     continue
                 if group:
@@ -200,8 +197,6 @@ class RadioMetrics:
                 "kind": kind,
                 "category": category,
             }
-            if group and inactive:
-                reasons[path] = "source_unavailable"
-            elif not _valid(value, kind, field):
+            if not _valid(value, kind, field):
                 reasons[path] = "null" if value is None else "invalid"
             data[key] = None if path in reasons else value
