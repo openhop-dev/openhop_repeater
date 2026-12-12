@@ -160,7 +160,6 @@ class FanoutTxResult:
 
 @dataclass
 class _PendingPacket:
-    decided: asyncio.Event = field(default_factory=asyncio.Event)
     # Buffer repeats only until the original has been recorded. A local
     # handler can still be running after that point.
     copies: list[dict] | None = field(default_factory=list)
@@ -882,19 +881,12 @@ class RepeaterHandler(BaseHandler):
 
     @asynccontextmanager
     async def claim_packet(self, packet: Packet) -> AsyncIterator[str | None]:
-        """Serialize decisions for one hash within the router's in-flight cap.
+        """Decide first-copy eligibility and buffer repeats until the original is recorded.
 
-        A rejected path need not be seen. Recheck after the owner finishes so
-        an eligible copy gets the same decision as if it had arrived later.
-        No timeout may let a repeat race an unresolved authentication.
+        The router serialises claims for each packet hash.
         """
         key = packet.calculate_packet_hash().hex().upper()
-        while (owner := self._pending_packets.get(key)) is not None:
-            if owner.decided.is_set():
-                break  # Forward committed, TX still in progress.
-            await owner.decided.wait()
-
-        if owner is not None or self.is_duplicate(packet, packet_hash=key):
+        if self.is_duplicate(packet, packet_hash=key):
             self.record_duplicate(
                 packet,
                 rssi=getattr(packet, "rssi", 0) or getattr(packet, "_rssi", 0),
@@ -908,9 +900,7 @@ class RepeaterHandler(BaseHandler):
         try:
             yield key
         finally:
-            owner = self._pending_packets.pop(key)
-            owner.decided.set()
-            pending = owner.copies
+            pending = self._pending_packets.pop(key).copies
             # If the original failed or was cancelled before recording, keep
             # the observations visible without marking the packet seen.
             if pending:
@@ -1221,9 +1211,6 @@ class RepeaterHandler(BaseHandler):
 
         pkt_hash = packet_hash or packet.calculate_packet_hash().hex().upper()
         self.seen_packets[pkt_hash] = time.time()
-        owner = self._pending_packets.get(pkt_hash)
-        if owner is not None:
-            owner.decided.set()
 
         if len(self.seen_packets) > self.max_cache_size:
             self.seen_packets.popitem(last=False)

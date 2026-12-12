@@ -12,6 +12,7 @@ the real dispatcher behind it, on a radio that records what goes on the air.
 import asyncio
 import logging
 import time
+from contextlib import asynccontextmanager
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -259,6 +260,11 @@ CONFIG = {
 }
 
 
+async def router_idle(router):
+    while not router.queue.empty() or router._in_flight:
+        await asyncio.sleep(0.001)
+
+
 class RealNode:
     def __init__(self, bridges):
         self.radio = Radio()
@@ -273,6 +279,20 @@ class RealNode:
         daemon.dispatcher = dispatcher
         daemon.config = CONFIG
         self.router = PacketRouter(daemon)
+
+    @asynccontextmanager
+    async def routing(self, packet, entered):
+        """Run the queue until the first copy reaches the blocked handler."""
+        await self.router.start()
+        try:
+            await self.router.enqueue(packet)
+            await asyncio.wait_for(entered.wait(), 1)
+            (task,) = self.router._route_tasks
+            yield task
+        finally:
+            for task in self.router._route_tasks:
+                task.cancel()
+            await self.router.stop()
 
     def stored(self):
         return [c.args[0] for c in self.engine.storage.record_packet.call_args_list]
@@ -355,19 +375,14 @@ async def test_pending_copy_alone_decides_forwarding(owned, kind):
         return HandlerResult.consumed() if owned else HandlerResult.not_for_us()
 
     bridge.process_received_packet.side_effect = slow_consumer
-    first = asyncio.create_task(node.router._route_packet(copy_with_path(b"")))
-    await asyncio.wait_for(entered.wait(), 1)
-    repeats = [
-        asyncio.create_task(node.router._route_packet(copy_with_path(path)))
-        for path in (b"\xaa", b"\xbb")
-    ]
-    try:
+    async with node.routing(copy_with_path(b""), entered) as first:
+        for path in (b"\xaa", b"\xbb"):
+            await node.router.enqueue(copy_with_path(path))
         await node.settle(frames=0)
-        assert all(not task.done() for task in repeats)
+        assert node.router._waiting_count == 2
         assert not node.stored()
-    finally:
         release.set()
-        await asyncio.wait_for(asyncio.gather(first, *repeats), 2)
+        await asyncio.wait_for(first, 2)
 
     assert node.engine.flood_dup_count == 2
     assert node.engine.airtime_stats()["total_rx_airtime_ms"] > 0
@@ -399,16 +414,15 @@ async def test_cancelling_first_copy_allows_a_later_retry():
         await asyncio.Event().wait()
 
     bridge.process_received_packet.side_effect = cancelled
-    first = asyncio.create_task(node.router._route_packet(heard(a_packet())))
-    await asyncio.wait_for(entered.wait(), 1)
-    retry = asyncio.create_task(node.router._route_packet(heard(a_packet(path=b"\xaa"))))
-    await asyncio.sleep(0)
-    assert not retry.done()
-    bridge.process_received_packet.side_effect = None
-    first.cancel()
-    with pytest.raises(asyncio.CancelledError):
-        await first
-    await asyncio.wait_for(retry, 1)
+    async with node.routing(heard(a_packet()), entered) as first:
+        assert not first.done()
+        first.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await first
+        assert not node.engine._pending_packets
+        bridge.process_received_packet.side_effect = None
+        await node.router.enqueue(heard(a_packet(path=b"\xaa")))
+        await asyncio.wait_for(router_idle(node.router), 1)
     assert not node.engine._pending_packets
     assert bridge.process_received_packet.await_count == 2
     assert node.engine.is_duplicate(a_packet())
@@ -427,17 +441,15 @@ async def test_duplicate_history_and_counts_are_independent_of_arrival_time(earl
         return HandlerResult.consumed()
 
     bridge.process_received_packet.side_effect = accept
-    first = asyncio.create_task(node.router._route_packet(heard(a_packet())))
     copies = [heard(a_packet(path=bytes([n]))) for n in range(1, 27)]
-    try:
-        await asyncio.wait_for(entered.wait(), 1)
-        waiting = [asyncio.create_task(node.router._route_packet(copy)) for copy in copies[:early]]
+    async with node.routing(heard(a_packet()), entered) as first:
+        for copy in copies[:early]:
+            await node.router.enqueue(copy)
         await asyncio.sleep(0)
+        assert node.router._waiting_count == early
         assert not node.stored()
-    finally:
         release.set()
-        await first
-    await asyncio.gather(*waiting)
+        await asyncio.wait_for(first, 2)
     for copy in copies[early:]:
         await node.router._route_packet(copy)
 
@@ -471,16 +483,14 @@ async def test_unseen_first_copy_does_not_disqualify_a_shorter_path(mode):
 
     bridge.process_received_packet.side_effect = reject
 
-    async def route(path):
-        await node.router._route_packet(heard(a_packet(kind=PAYLOAD_TYPE_PATH, path=path)))
-
-    first = asyncio.create_task(route(b"\xaa\xbb"))
-    await asyncio.wait_for(entered.wait(), 1)
-    second = asyncio.create_task(route(b""))
-    await asyncio.sleep(0)
-    assert not node.radio.frames
-    release.set()
-    await asyncio.gather(first, second)
+    original = heard(a_packet(kind=PAYLOAD_TYPE_PATH, path=b"\xaa\xbb"))
+    async with node.routing(original, entered) as first:
+        await node.router.enqueue(heard(a_packet(kind=PAYLOAD_TYPE_PATH, path=b"")))
+        await asyncio.sleep(0)
+        assert node.router._waiting_count == 1
+        assert not node.radio.frames
+        release.set()
+        await asyncio.wait_for(first, 2)
     await node.settle(frames=int(mode == "forward"))
     assert node.engine.flood_dup_count == 0
     assert len(node.stored()) == 2
@@ -531,7 +541,7 @@ async def test_local_history_survives_missing_or_failing_storage(missing):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("raises", [True, False])
-async def test_failed_tx_keeps_original_and_releases_duplicates_before_tx_completes(raises):
+async def test_failed_tx_keeps_original_and_releases_duplicates_before_tx_completes(raises, caplog):
     node = RealNode({})
     engine = node.engine
     pending = asyncio.get_running_loop().create_future()
@@ -542,18 +552,19 @@ async def test_failed_tx_keeps_original_and_releases_duplicates_before_tx_comple
         return pending
 
     with patch.object(engine, "_schedule_egress_tx", side_effect=schedule):
-        first = asyncio.create_task(node.router._route_packet(heard(a_packet())))
-        await asyncio.wait_for(started.wait(), 1)
-        await asyncio.wait_for(node.router._route_packet(heard(a_packet(path=b"\xaa"))), 1)
-        assert not first.done()
-        assert engine.flood_dup_count == 1
-        if raises:
-            pending.set_exception(RuntimeError("radio busy"))
-            with pytest.raises(RuntimeError, match="radio busy"):
-                await first
-        else:
-            pending.set_result(False)
-            await first
+        async with node.routing(heard(a_packet()), started) as first:
+            await node.router.enqueue(heard(a_packet(path=b"\xaa")))
+            await asyncio.sleep(0)
+            assert not first.done()
+            assert engine.flood_dup_count == 1
+            if raises:
+                error = RuntimeError("radio busy")
+                pending.set_exception(error)
+            else:
+                pending.set_result(False)
+            await asyncio.wait_for(first, 2)
+            if raises:
+                assert any(r.exc_info and r.exc_info[1] is error for r in caplog.records)
     (original,) = engine.recent_packets
     assert not original["is_duplicate"]
     assert original["drop_reason"] == "TX failed"
@@ -599,10 +610,6 @@ async def test_dispatcher_to_companion_accounts_for_each_path_once(dedupe, arriv
         data = bytes(a_packet(kind=PAYLOAD_TYPE_PATH, path=path).write_to())
         await dispatcher._process_received_packet(data, -80, 5.0)
 
-    async def idle():
-        while not daemon.router.queue.empty() or daemon.router._in_flight:
-            await asyncio.sleep(0.001)
-
     bridge.process_received_packet.side_effect = authenticate
     await daemon.router.start()
     try:
@@ -610,7 +617,7 @@ async def test_dispatcher_to_companion_accounts_for_each_path_once(dedupe, arriv
         await asyncio.wait_for(entered.wait(), 1)
         if arrival != "pending":
             release.set()
-            await asyncio.wait_for(idle(), 2)
+            await asyncio.wait_for(router_idle(daemon.router), 2)
         if arrival == "expired":
             dispatcher.packet_filter.window_seconds = 0
         await receive(b"")
@@ -620,7 +627,7 @@ async def test_dispatcher_to_companion_accounts_for_each_path_once(dedupe, arriv
             assert daemon.router._waiting_count == 1
             assert not node.radio.frames
         release.set()
-        await asyncio.wait_for(idle(), 2)
+        await asyncio.wait_for(router_idle(daemon.router), 2)
     finally:
         release.set()
         await daemon.router.stop()
@@ -701,17 +708,19 @@ async def test_cancel_after_authentication_keeps_local_delivery(kind):
     else:
         second.process_received_packet.side_effect = block
 
-    async def receive(path):
-        await node.router._route_packet(heard(a_packet(kind=kind, dest=dest, path=path)))
+    def copy_with_path(path):
+        return heard(a_packet(kind=kind, dest=dest, path=path))
 
-    owner = asyncio.create_task(receive(b""))
-    await asyncio.wait_for(entered.wait(), 1)
-    # The original is already stored while the second candidate is pending.
-    await asyncio.wait_for(receive(b"\xbb"), 1)
-    owner.cancel()
-    with pytest.raises(asyncio.CancelledError):
-        await owner
-    await asyncio.wait_for(receive(b"\xaa"), 1)
+    async with node.routing(copy_with_path(b""), entered) as owner:
+        # The original is already stored while the second candidate is pending.
+        await node.router.enqueue(copy_with_path(b"\xbb"))
+        await asyncio.sleep(0)
+        assert node.engine.flood_dup_count == 1
+        owner.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await owner
+        await node.router.enqueue(copy_with_path(b"\xaa"))
+        await asyncio.wait_for(router_idle(node.router), 1)
     first.process_received_packet.assert_awaited_once()
     assert [row["is_duplicate"] for row in node.stored()] == [False, True, True]
     (original,) = node.engine.recent_packets
