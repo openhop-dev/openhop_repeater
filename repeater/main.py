@@ -1656,6 +1656,13 @@ class RepeaterDaemon:
             STATS_TYPE_RADIO,
         )
 
+        if stats_type == STATS_TYPE_PACKETS:
+            # All hosted identities share the node's radios. Count each RF event
+            # once, regardless of how many local bridges consume the packet.
+            snapshot = getattr(self.dispatcher, "get_packet_stats", None)
+            if callable(snapshot):
+                return snapshot()
+
         if not self.repeater_handler:
             return {}
         engine = self.repeater_handler
@@ -1692,6 +1699,7 @@ class RepeaterDaemon:
                 "tx_air_secs": tx_air_secs,
                 "rx_air_secs": 0,
             }
+        # Compatibility with older core releases without dispatcher counters.
         if stats_type == STATS_TYPE_PACKETS:
             return {
                 "recv": getattr(engine, "rx_count", 0),
