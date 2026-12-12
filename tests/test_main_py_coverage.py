@@ -119,16 +119,25 @@ def test_get_stats_includes_public_key_gps_sensors_and_radio_state():
 
 def test_register_duplicate_logging_hook_only_when_dispatcher_dedup_enabled():
     daemon = RepeaterDaemon(_base_config(), radio=object())
-    dispatcher = SimpleNamespace(add_raw_packet_subscriber=MagicMock())
+    from repeater.packet_router import FIRST_COPY_ONLY_TYPES
+
+    dispatcher = SimpleNamespace(set_duplicate_handler=MagicMock())
     daemon.dispatcher = dispatcher
-
     daemon._register_duplicate_logging_hook(False)
-    dispatcher.add_raw_packet_subscriber.assert_not_called()
-
+    dispatcher.set_duplicate_handler.assert_not_called()
     daemon._register_duplicate_logging_hook(True)
-    dispatcher.add_raw_packet_subscriber.assert_called_once_with(
-        daemon._on_raw_packet_for_dedup_logging
+    dispatcher.set_duplicate_handler.assert_called_once_with(
+        daemon._on_dispatcher_duplicate, delegated_rx_types=FIRST_COPY_ONLY_TYPES
     )
+
+
+def test_legacy_dispatcher_keeps_filtering_without_predicting_drops(caplog):
+    daemon = RepeaterDaemon(_base_config(), radio=object())
+    daemon.dispatcher = SimpleNamespace(dedupe_enabled=True, add_raw_packet_subscriber=MagicMock())
+    daemon._register_duplicate_logging_hook(True)
+    assert daemon.dispatcher.dedupe_enabled
+    daemon.dispatcher.add_raw_packet_subscriber.assert_not_called()
+    assert "Upgrade openhop_core" in caplog.text
 
 
 def test_detect_container_from_proc_env_and_fallback_path():
@@ -159,6 +168,7 @@ async def test_get_companion_stats_core_radio_packets_and_unknown():
         rx_count=7,
         forwarded_count=4,
         dropped_count=2,
+        get_crc_error_count=lambda: 11,
     )
     daemon.repeater_handler = engine
     daemon.companion_bridges = {
@@ -181,7 +191,7 @@ async def test_get_companion_stats_core_radio_packets_and_unknown():
     packets = await daemon._get_companion_stats(STATS_TYPE_PACKETS)
     assert packets["recv"] == 7
     assert packets["sent"] == 4
-    assert packets["recv_errors"] == 2
+    assert packets["recv_errors"] == 11
 
     assert await daemon._get_companion_stats(999) == {}
 
@@ -206,15 +216,11 @@ async def test_raw_rx_and_duplicate_logging_hooks():
     fs_other.push_rx_raw.assert_called_once()
     daemon.companion_frame_servers = [fs_ok, fs_fail]
 
-    engine = SimpleNamespace(
-        is_duplicate=MagicMock(side_effect=[False, True]),
-        record_duplicate=MagicMock(),
-    )
+    engine = SimpleNamespace(record_duplicate=MagicMock())
     daemon.repeater_handler = engine
 
     pkt = SimpleNamespace(_rssi=-77, _snr=1.5)
-    daemon._on_raw_packet_for_dedup_logging(pkt, b"", {})
-    daemon._on_raw_packet_for_dedup_logging(pkt, b"", {})
+    daemon._on_dispatcher_duplicate(pkt)
     engine.record_duplicate.assert_called_once_with(pkt, rssi=-77, snr=1.5)
 
 
@@ -807,3 +813,30 @@ async def test_companion_packet_frame_is_shared_across_identities():
             "<cHBB7I", b">", 30, 24, 2, 9, 7, 3, 4, 5, 2, 1
         )
         bridge.get_stats.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_legacy_dispatcher_packet_frame_reports_radio_errors_only():
+    import struct
+
+    from repeater.companion.frame_server import CompanionFrameServer
+
+    daemon = RepeaterDaemon(_base_config(), radio=object())
+    daemon.dispatcher = SimpleNamespace()
+    engine = SimpleNamespace(
+        uptime_seconds=100,
+        airtime_stats=dict,
+        rx_count=8,
+        forwarded_count=4,
+        dropped_count=2,
+        get_crc_error_count=lambda: 7,
+    )
+    daemon.repeater_handler = engine
+    server = CompanionFrameServer(MagicMock(), "01", stats_getter=daemon._get_companion_stats)
+    server._write_queue = asyncio.Queue()
+    for drops in (2, 45):
+        engine.dropped_count = drops
+        await server._handle_cmd(bytes([56, STATS_TYPE_PACKETS]))
+        assert server._write_queue.get_nowait() == struct.pack(
+            "<cHBB7I", b">", 30, 24, 2, 8, 4, 4, 0, 8, 0, 7
+        )

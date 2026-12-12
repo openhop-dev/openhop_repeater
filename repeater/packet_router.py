@@ -1,6 +1,8 @@
 import asyncio
 import logging
 import time
+from collections import deque
+from collections.abc import Callable
 
 from openhop_core.node.handlers.ack import AckHandler
 from openhop_core.node.handlers.advert import AdvertHandler
@@ -125,6 +127,22 @@ def _drop_reason_from_recent_packets(handler, packet) -> str | None:
     return None
 
 
+# First packet wins, as in MeshCore (Mesh::onRecvPacket: wasSeen / markSeen
+# around the handling of each of these). Before, a copy of a packet already handled or sent
+# here was handled again when a neighbour relayed it back: a hosted room's own post reached
+# the companion hosted beside it a second time, and the route that companion answered with
+# replaced the direct one, so the room's later posts depended on that neighbour.
+FIRST_COPY_ONLY_TYPES = frozenset(
+    {
+        ProtocolRequestHandler.payload_type(),  # REQ
+        LoginResponseHandler.payload_type(),  # RESPONSE
+        TextMessageHandler.payload_type(),  # TXT_MSG
+        LoginServerHandler.payload_type(),  # ANON_REQ
+        PathHandler.payload_type(),  # PATH, which ProtocolResponseHandler names too
+    }
+)
+
+
 class PacketRouter:
     def __init__(self, daemon_instance):
         self.daemon = daemon_instance
@@ -144,6 +162,10 @@ class PacketRouter:
         # starving the event loop.
         self._in_flight: int = 0
         self._max_in_flight: int = 30
+        # One task per active first-copy hash. Keep alternate paths in arrival
+        # order, bounded separately from the slots for unrelated traffic.
+        self._waiting_copies: dict[bytes, deque[Packet]] = {}
+        self._waiting_count = 0
         # Live set of in-flight tasks — kept in sync with _in_flight via the
         # done-callback.  Used exclusively for shutdown drain; the integer
         # counter is used for the cap check (faster, single source of truth).
@@ -327,7 +349,9 @@ class PacketRouter:
             }
         return companion_bridges
 
-    async def _fan_out_to_bridges(self, packet, bridges, *, context: str) -> tuple:
+    async def _fan_out_to_bridges(
+        self, packet, bridges, *, context: str, on_authenticated: Callable[[], None] | None = None
+    ) -> tuple:
         """Offer packet to each bridge; report ``(delivered, authenticated)``.
 
         Accepts a dict of bridges — pass a single-entry dict for targeted delivery
@@ -355,11 +379,19 @@ class PacketRouter:
             delivered = True
             if result.authenticated is True:
                 authenticated = True
+                if on_authenticated is not None:
+                    on_authenticated()
         return delivered, authenticated
 
     async def _consume_via_local_candidates(
-        self, packet, metadata: dict, dest_hash, helper, process_method_name: str
-    ) -> bool:
+        self,
+        packet,
+        metadata: dict,
+        dest_hash,
+        helper,
+        process_method_name: str,
+        on_authenticated: Callable[[], None],
+    ) -> None:
         """Try every local candidate that shares ``dest_hash`` and report consumption.
 
         The on-air destination hash is only one byte, so several local identities
@@ -369,8 +401,7 @@ class PacketRouter:
         offered the packet; the one whose key MAC-verifies it consumes it, the
         other fails HMAC and no-ops.
 
-        Returns True only when at least one candidate authenticated (decrypted)
-        the packet. Consuming solely on authenticated handling is what lets a
+        Report authentication before awaiting another candidate. This lets a
         one-byte prefix collision with a remote node — or a forged packet — fall
         through to the forwarding engine instead of being swallowed.
         """
@@ -379,7 +410,6 @@ class PacketRouter:
         has_companion = dest_hash is not None and dest_hash in companion_bridges
         has_local_identity = dest_hash is not None and dest_hash in helper_handlers
 
-        consumed = False
         if has_companion:
             # A raising bridge must not abort the candidate loop: the colliding
             # room-server / repeater identity below still gets offered the packet.
@@ -389,19 +419,18 @@ class PacketRouter:
                 logger.debug("Companion bridge candidate error: %s", e)
             else:
                 if bridge_result.authenticated:
-                    consumed = True
+                    on_authenticated()
         # Offer to the room-server / repeater identity when it shares the hash
         # (collision) or when no local companion claims it at all (normal
         # server-owned + remote-forward handling).
         if helper and (has_local_identity or not has_companion):
             if await getattr(helper, process_method_name)(packet):
-                consumed = True
-        return consumed
+                on_authenticated()
 
     def _record_for_ui(self, packet, metadata: dict) -> None:
         """Record an injection-only packet for the web UI (storage + recent_packets)."""
         handler = getattr(self.daemon, "repeater_handler", None)
-        if handler and getattr(handler, "storage", None):
+        if handler:
             try:
                 handler.record_packet_only(packet, metadata)
             except Exception as e:
@@ -614,6 +643,27 @@ class PacketRouter:
             try:
                 # stop() cancels this task, so an idle router can simply wait.
                 packet = await self.queue.get()
+                key = None
+                if self._needs_claim(packet):
+                    key = packet.calculate_packet_hash()
+                    if key in self._waiting_copies:
+                        # A committed forward may still be waiting on its radio.
+                        # Account for later copies immediately in that case.
+                        engine = self.daemon.repeater_handler
+                        if not self._waiting_copies[key] and engine.is_duplicate(packet):
+                            engine.record_duplicate(
+                                packet,
+                                rssi=getattr(packet, "rssi", 0) or getattr(packet, "_rssi", 0),
+                                snr=getattr(packet, "snr", 0) or getattr(packet, "_snr", 0),
+                                packet_hash=key.hex().upper(),
+                            )
+                            continue
+                        if self._waiting_count >= self.queue.maxsize:
+                            logger.warning("Pending copy limit reached, dropping packet")
+                            continue
+                        self._waiting_copies[key].append(packet)
+                        self._waiting_count += 1
+                        continue
                 # Drop early if the in-flight cap is reached.  This is a last-resort
                 # safety valve — under normal operation LoRa airtime and the duty-cycle
                 # gate keep _in_flight well below _max_in_flight.
@@ -628,14 +678,52 @@ class PacketRouter:
                     )
                     continue
                 self._in_flight += 1
-                task = asyncio.create_task(self._route_packet(packet))
+                if key is None:
+                    task = asyncio.create_task(self._route_packet(packet))
+                else:
+                    self._waiting_copies[key] = deque()
+                    task = asyncio.create_task(self._route_copies(packet, key))
                 self._route_tasks.add(task)
                 task.add_done_callback(self._on_route_done)
             except Exception as e:
                 logger.error(f"Router error: {e}", exc_info=True)
 
-    async def _route_packet(self, packet):
+    def _needs_claim(self, packet) -> bool:
+        return (
+            self.daemon.repeater_handler is not None
+            and packet.get_payload_type() in FIRST_COPY_ONLY_TYPES
+            and not getattr(packet, "_injected_for_tx", False)
+        )
 
+    async def _route_copies(self, packet: Packet, key: bytes) -> None:
+        """Recheck each copy after its predecessor has made a routing decision."""
+        waiting = self._waiting_copies[key]
+        try:
+            while True:
+                try:
+                    await self._route_packet(packet)
+                except Exception:
+                    # A broken handler must not discard the other paths.
+                    logger.exception("Failed to route packet")
+                if not waiting:
+                    return
+                packet = waiting.popleft()
+                self._waiting_count -= 1
+        finally:
+            self._waiting_count -= len(waiting)
+            del self._waiting_copies[key]
+
+    async def _route_packet(self, packet):
+        """Route one packet. Of the copies of one packet, identities hosted here handle the first."""
+        if self._needs_claim(packet):
+            engine = self.daemon.repeater_handler
+            async with engine.claim_packet(packet) as key:
+                if key is not None:
+                    await self._route_one(packet, key)
+            return
+        await self._route_one(packet)
+
+    async def _route_one(self, packet, claim_key: str | None = None):
         payload_type = packet.get_payload_type()
         processed_by_injection = False
         metadata = {
@@ -646,6 +734,17 @@ class PacketRouter:
                 getattr(packet, "_rx_radio_id", None) or getattr(packet, "rx_radio_id", None)
             ),
         }
+
+        def consume_local() -> None:
+            # Commit before awaiting another identity. A later cancellation
+            # cannot undo a successful delivery or make a repeat eligible.
+            nonlocal processed_by_injection
+            if processed_by_injection:
+                return
+            processed_by_injection = True
+            if claim_key is not None:
+                self.daemon.repeater_handler.mark_seen(packet, packet_hash=claim_key)
+            self._record_for_ui(packet, metadata)
 
         # MeshCore routes direct packets with remaining hops before normal
         # payload dispatch. Only TRACE, high-bit CONTROL, and early ACK handling
@@ -738,11 +837,14 @@ class PacketRouter:
             # then forwarded by the engine. Our own injected ANON_REQ is suppressed
             # by the engine's duplicate (mark_seen) check.
             dest_hash = packet.payload[0] if packet.payload else None
-            if await self._consume_via_local_candidates(
-                packet, metadata, dest_hash, self.daemon.login_helper, "process_login_packet"
-            ):
-                processed_by_injection = True
-                self._record_for_ui(packet, metadata)
+            await self._consume_via_local_candidates(
+                packet,
+                metadata,
+                dest_hash,
+                self.daemon.login_helper,
+                "process_login_packet",
+                consume_local,
+            )
 
         elif payload_type == AckHandler.payload_type():
             # Ensure ACK CRC reaches dispatcher waiter path even when only router fallback is active.
@@ -773,11 +875,14 @@ class PacketRouter:
             # room-server message and a prefix collision with a remote node still
             # forwards.
             dest_hash = packet.payload[0] if packet.payload else None
-            if await self._consume_via_local_candidates(
-                packet, metadata, dest_hash, self.daemon.text_helper, "process_text_packet"
-            ):
-                processed_by_injection = True
-                self._record_for_ui(packet, metadata)
+            await self._consume_via_local_candidates(
+                packet,
+                metadata,
+                dest_hash,
+                self.daemon.text_helper,
+                "process_text_packet",
+                consume_local,
+            )
 
         elif payload_type == PathHandler.payload_type():
             # Always let PathHelper inspect/decrypt PATH first so out_path and bundled ACK state
@@ -788,26 +893,29 @@ class PacketRouter:
                     consumed = (await self.daemon.path_helper.process_path_packet(packet)) is True
                 except Exception as e:
                     logger.debug(f"Path helper processing error: {e}")
+            if consumed:
+                consume_local()
             # The helper/bridge results decide ownership: a direct middle hop
             # that cannot authenticate remains eligible for engine forwarding,
-            # while a local MAC-authenticated PATH is consumed below.
+            # while an authenticated PATH stays local.
             dest_hash = packet.payload[0] if packet.payload else None
             companion_bridges = self._companion_bridges_for_packet(packet, metadata)
             if dest_hash is not None and dest_hash in companion_bridges:
                 if not self._was_delivered_to_companions(packet):
-                    delivered, authenticated = await self._fan_out_to_bridges(
-                        packet, {dest_hash: companion_bridges[dest_hash]}, context="PATH"
+                    delivered, _ = await self._fan_out_to_bridges(
+                        packet,
+                        {dest_hash: companion_bridges[dest_hash]},
+                        context="PATH",
+                        on_authenticated=consume_local,
                     )
-                    consumed = authenticated or consumed
                     if delivered:
                         self._mark_delivered_to_companions(packet)
             elif companion_bridges and not self._was_delivered_to_companions(packet):
                 # Dest not in bridges: path-return with ephemeral dest (e.g. multi-hop login).
                 # Deliver to all bridges; each will try to decrypt and ignore if not relevant.
-                delivered, authenticated = await self._fan_out_to_bridges(
-                    packet, companion_bridges, context="PATH"
+                delivered, _ = await self._fan_out_to_bridges(
+                    packet, companion_bridges, context="PATH", on_authenticated=consume_local
                 )
-                consumed = authenticated or consumed
                 if delivered:
                     self._mark_delivered_to_companions(packet)
                 logger.debug(
@@ -815,18 +923,12 @@ class PacketRouter:
                     dest_hash or 0,
                     len(companion_bridges),
                 )
-            if consumed:
-                # A local MAC-authenticated PATH belongs to this node. Do not
-                # let the forwarding engine retransmit it, but retain it for UI.
-                processed_by_injection = True
-                self._record_for_ui(packet, metadata)
 
         elif payload_type == LoginResponseHandler.payload_type():
             # PAYLOAD_TYPE_RESPONSE (0x01): payload is dest_hash(1)+src_hash(1)+encrypted.
             # Deliver to the bridge that is the destination, or to all bridges when the
             # response is addressed to this repeater (path-based reply: firmware sends
             # to first hop instead of original requester).
-            consumed = False
             dest_hash = packet.payload[0] if packet.payload and len(packet.payload) >= 1 else None
 
             # A neighbour's answer to our own anon-regions scope query is addressed
@@ -845,21 +947,23 @@ class PacketRouter:
 
             if scope_consumed:
                 packet.mark_do_not_retransmit()
-                processed_by_injection = True
-                self._record_for_ui(packet, metadata)
+                consume_local()
                 companion_bridges = {}
             else:
                 companion_bridges = self._companion_bridges_for_packet(packet, metadata)
             local_hash = getattr(self.daemon, "local_hash", None)
             if dest_hash is not None and dest_hash in companion_bridges:
-                _, consumed = await self._fan_out_to_bridges(
-                    packet, {dest_hash: companion_bridges[dest_hash]}, context="RESPONSE"
+                await self._fan_out_to_bridges(
+                    packet,
+                    {dest_hash: companion_bridges[dest_hash]},
+                    context="RESPONSE",
+                    on_authenticated=consume_local,
                 )
                 logger.info("RESPONSE dest=0x%02x delivered to companion bridge", dest_hash)
             elif dest_hash == local_hash and companion_bridges:
                 # Response addressed to this repeater (e.g. path-based reply to first hop)
-                _, consumed = await self._fan_out_to_bridges(
-                    packet, companion_bridges, context="RESPONSE"
+                await self._fan_out_to_bridges(
+                    packet, companion_bridges, context="RESPONSE", on_authenticated=consume_local
                 )
                 logger.info(
                     "RESPONSE dest=0x%02x (local) delivered to %d companion bridge(s)",
@@ -870,22 +974,18 @@ class PacketRouter:
                 # Dest not in bridges and not local: likely ANON_REQ response (dest = ephemeral
                 # sender hash). Deliver to all bridges; each will try to decrypt and ignore if
                 # not relevant (firmware-like behavior, works with multiple companion bridges).
-                _, consumed = await self._fan_out_to_bridges(
-                    packet, companion_bridges, context="RESPONSE"
+                await self._fan_out_to_bridges(
+                    packet, companion_bridges, context="RESPONSE", on_authenticated=consume_local
                 )
                 logger.debug(
                     "RESPONSE dest=0x%02x (anon) delivered to %d bridge(s) for matching",
                     dest_hash or 0,
                     len(companion_bridges),
                 )
-            if consumed:
-                processed_by_injection = True
-                self._record_for_ui(packet, metadata)
-            elif companion_bridges and _is_direct_final_hop(packet):
+            if companion_bridges and _is_direct_final_hop(packet):
                 # DIRECT with empty path is engine release hygiene: there is
                 # no next hop, even when no local identity authenticated it.
-                processed_by_injection = True
-                self._record_for_ui(packet, metadata)
+                consume_local()
 
         elif payload_type == ProtocolResponseHandler.payload_type():
             # PAYLOAD_TYPE_PATH (0x08): protocol responses (telemetry, binary, etc.).
@@ -896,14 +996,13 @@ class PacketRouter:
             final_hop = _is_direct_final_hop(packet)
             if companion_bridges and (final_hop or not self._was_delivered_to_companions(packet)):
                 delivered, _ = await self._fan_out_to_bridges(
-                    packet, companion_bridges, context="RESPONSE"
+                    packet, companion_bridges, context="RESPONSE", on_authenticated=consume_local
                 )
                 if delivered:
                     self._mark_delivered_to_companions(packet)
             if companion_bridges and final_hop:
                 # DIRECT with empty path: we're the final hop, so consume after delivery.
-                processed_by_injection = True
-                self._record_for_ui(packet, metadata)
+                consume_local()
 
         elif payload_type == ProtocolRequestHandler.payload_type():
             # Same one-byte dest-hash collision handling as the login/text paths:
@@ -912,23 +1011,23 @@ class PacketRouter:
             # consume only when one authenticates the REQ; otherwise leave it for
             # the engine.
             dest_hash = packet.payload[0] if packet.payload else None
-            if await self._consume_via_local_candidates(
+            await self._consume_via_local_candidates(
                 packet,
                 metadata,
                 dest_hash,
                 self.daemon.protocol_request_helper,
                 "process_request_packet",
-            ):
-                processed_by_injection = True
-                self._record_for_ui(packet, metadata)
-            else:
+                consume_local,
+            )
+            if not processed_by_injection:
                 companion_bridges = self._companion_bridges_for_packet(packet, metadata)
                 if companion_bridges and _is_direct_final_hop(packet):
                     # OpenHop release hygiene: an empty-path DIRECT has no next hop,
                     # so consume after offering it to bridges even without MAC ownership.
-                    await self._fan_out_to_bridges(packet, companion_bridges, context="REQ")
-                    processed_by_injection = True
-                    self._record_for_ui(packet, metadata)
+                    await self._fan_out_to_bridges(
+                        packet, companion_bridges, context="REQ", on_authenticated=consume_local
+                    )
+                    consume_local()
 
         elif payload_type == PAYLOAD_TYPE_GRP_TXT:
             # GRP_TXT: pass to all companions (they filter by channel); still forward.

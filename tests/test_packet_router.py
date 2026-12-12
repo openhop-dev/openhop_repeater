@@ -19,6 +19,7 @@ import functools
 import hashlib
 import time
 import unittest
+from contextlib import nullcontext
 from unittest.mock import AsyncMock, MagicMock, patch
 
 from openhop_core.companion import CompanionBridge, Contact
@@ -58,10 +59,19 @@ from repeater.policy_engine import PolicyEngine
 # ---------------------------------------------------------------------------
 
 
+def _mock_engine(**kwargs):
+    engine = AsyncMock(**kwargs)
+    engine.claim_packet = MagicMock(
+        side_effect=lambda pkt: nullcontext(pkt.calculate_packet_hash().hex())
+    )
+    engine.mark_seen = MagicMock()
+    return engine
+
+
 def _make_daemon():
     """Minimal daemon that satisfies PacketRouter without touching hardware."""
     daemon = MagicMock()
-    daemon.repeater_handler = AsyncMock(return_value=True)
+    daemon.repeater_handler = _mock_engine(return_value=True)
     daemon.repeater_handler.record_packet_only = MagicMock()
     daemon.trace_helper = None
     daemon.discovery_helper = None
@@ -277,7 +287,7 @@ class TestInFlightCap(unittest.IsolatedAsyncioTestCase):
     async def test_route_grp_txt_reuses_policy_precheck_metadata(self):
         """GRP_TXT should not force a second policy evaluation when the router already pre-checked it."""
         daemon = _make_daemon()
-        daemon.repeater_handler = AsyncMock(return_value=True)
+        daemon.repeater_handler = _mock_engine(return_value=True)
         daemon.repeater_handler.storage = MagicMock()
         daemon.repeater_handler.record_packet_only = MagicMock()
         daemon.repeater_handler.policy_engine = PolicyEngine({"enabled": True, "rules": []})
@@ -366,7 +376,7 @@ class TestInFlightCap(unittest.IsolatedAsyncioTestCase):
     async def test_non_injected_handler_false_is_logged(self):
         """Inbound packets should log when repeater_handler reports TX failure."""
         daemon = _make_daemon()
-        daemon.repeater_handler = AsyncMock(return_value=False)
+        daemon.repeater_handler = _mock_engine(return_value=False)
         router = PacketRouter(daemon)
         pkt = _make_packet(payload_type=0xFF)
 
@@ -384,7 +394,7 @@ class TestInFlightCap(unittest.IsolatedAsyncioTestCase):
             metadata["_repeater_drop_reason"] = "Max flood hops limit reached"
             return False
 
-        daemon.repeater_handler = AsyncMock(side_effect=_handler)
+        daemon.repeater_handler = _mock_engine(side_effect=_handler)
         router = PacketRouter(daemon)
         pkt = _make_packet(payload_type=0x04)
         pkt.header = 0x11  # type=4, route=FLOOD
@@ -612,7 +622,7 @@ class TestPacketRouterRoutingBranches(unittest.IsolatedAsyncioTestCase):
 
     async def test_inject_packet_returns_false_on_engine_error(self):
         daemon = _make_daemon()
-        daemon.repeater_handler = AsyncMock(side_effect=RuntimeError("boom"))
+        daemon.repeater_handler = _mock_engine(side_effect=RuntimeError("boom"))
         router = PacketRouter(daemon)
         ok = await router.inject_packet(_make_packet())
         self.assertFalse(ok)
@@ -707,7 +717,7 @@ class TestPacketRouterRoutingBranches(unittest.IsolatedAsyncioTestCase):
         daemon = _make_daemon()
         bridge = _make_bridge()
         daemon.companion_bridges = {0x7A: bridge}
-        daemon.repeater_handler = AsyncMock()
+        daemon.repeater_handler = _mock_engine()
         daemon.repeater_handler.storage = MagicMock()
         daemon.repeater_handler.record_packet_only = MagicMock()
         router = PacketRouter(daemon)
@@ -728,7 +738,7 @@ class TestPacketRouterRoutingBranches(unittest.IsolatedAsyncioTestCase):
         daemon.login_helper = MagicMock()
         daemon.login_helper.handlers = {0xF5: MagicMock()}
         daemon.login_helper.process_login_packet = AsyncMock(return_value=True)
-        daemon.repeater_handler = AsyncMock()
+        daemon.repeater_handler = _mock_engine()
         daemon.repeater_handler.storage = MagicMock()
         daemon.repeater_handler.record_packet_only = MagicMock()
         router = PacketRouter(daemon)
@@ -748,7 +758,7 @@ class TestPacketRouterRoutingBranches(unittest.IsolatedAsyncioTestCase):
         daemon.login_helper = MagicMock()
         daemon.login_helper.handlers = {}  # no room-server identity at this hash
         daemon.login_helper.process_login_packet = AsyncMock(return_value=False)
-        daemon.repeater_handler = AsyncMock()
+        daemon.repeater_handler = _mock_engine()
         daemon.repeater_handler.storage = MagicMock()
         daemon.repeater_handler.record_packet_only = MagicMock()
         router = PacketRouter(daemon)
@@ -766,7 +776,7 @@ class TestPacketRouterRoutingBranches(unittest.IsolatedAsyncioTestCase):
         daemon.login_helper = MagicMock()
         daemon.login_helper.handlers = {0xF5: MagicMock()}
         daemon.login_helper.process_login_packet = AsyncMock(return_value=True)
-        daemon.repeater_handler = AsyncMock()
+        daemon.repeater_handler = _mock_engine()
         daemon.repeater_handler.storage = MagicMock()
         daemon.repeater_handler.record_packet_only = MagicMock()
         router = PacketRouter(daemon)
@@ -797,7 +807,7 @@ class TestPacketRouterRoutingBranches(unittest.IsolatedAsyncioTestCase):
         daemon.text_helper = MagicMock()
         daemon.text_helper.handlers = {0xF5: MagicMock()}
         daemon.text_helper.process_text_packet = AsyncMock(return_value=True)
-        daemon.repeater_handler = AsyncMock()
+        daemon.repeater_handler = _mock_engine()
         daemon.repeater_handler.storage = MagicMock()
         daemon.repeater_handler.record_packet_only = MagicMock()
         router = PacketRouter(daemon)
@@ -816,7 +826,7 @@ class TestPacketRouterRoutingBranches(unittest.IsolatedAsyncioTestCase):
         daemon.text_helper = MagicMock()
         daemon.text_helper.handlers = {}  # no room-server text identity here
         daemon.text_helper.process_text_packet = AsyncMock(return_value=False)
-        daemon.repeater_handler = AsyncMock()
+        daemon.repeater_handler = _mock_engine()
         daemon.repeater_handler.storage = MagicMock()
         daemon.repeater_handler.record_packet_only = MagicMock()
         router = PacketRouter(daemon)
@@ -1328,7 +1338,7 @@ class TestInjectedTxRawEcho(unittest.IsolatedAsyncioTestCase):
     async def test_inject_packet_no_echo_when_tx_fails(self):
         """A failed local transmission must not echo a raw RX frame."""
         daemon = _make_daemon()
-        daemon.repeater_handler = AsyncMock(return_value=False)
+        daemon.repeater_handler = _mock_engine(return_value=False)
         daemon._on_raw_rx_for_companions = AsyncMock()
         router = PacketRouter(daemon)
 
@@ -1346,7 +1356,7 @@ class TestInjectedTxRawEcho(unittest.IsolatedAsyncioTestCase):
             with self.subTest(mode=mode):
                 daemon = _make_daemon()
                 daemon.config = {"repeater": {"mode": mode}}
-                daemon.repeater_handler = AsyncMock(return_value=False)
+                daemon.repeater_handler = _mock_engine(return_value=False)
                 router = PacketRouter(daemon)
 
                 with self.assertLogs("PacketRouter", level="WARNING") as logs:
@@ -1560,7 +1570,7 @@ class TestCompanionDeliveryFailureHandling(unittest.IsolatedAsyncioTestCase):
         daemon.login_helper = MagicMock()
         daemon.login_helper.handlers = {0xF5: MagicMock()}
         daemon.login_helper.process_login_packet = AsyncMock(return_value=True)
-        daemon.repeater_handler = AsyncMock()
+        daemon.repeater_handler = _mock_engine()
         daemon.repeater_handler.storage = MagicMock()
         daemon.repeater_handler.record_packet_only = MagicMock()
         router = PacketRouter(daemon)

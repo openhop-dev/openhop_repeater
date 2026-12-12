@@ -5,7 +5,8 @@ import math
 import secrets
 import time
 from collections import OrderedDict, deque
-from collections.abc import Mapping
+from collections.abc import AsyncIterator, Mapping
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from enum import Enum
 from itertools import islice
@@ -157,6 +158,14 @@ class FanoutTxResult:
         return self.results[0] if self.results else None
 
 
+@dataclass
+class _PendingPacket:
+    decided: asyncio.Event = field(default_factory=asyncio.Event)
+    # Buffer repeats only until the original has been recorded. A local
+    # handler can still be running after that point.
+    copies: list[dict] | None = field(default_factory=list)
+
+
 class RepeaterHandler(BaseHandler):
     # Packets scheduled but not yet sent (firmware getOutboundTotal()); a class
     # default so a handler built without __init__ still counts from zero.
@@ -191,6 +200,7 @@ class RepeaterHandler(BaseHandler):
         self.airtime_mgr = self.airtime_budgets.default
         self.policy_engine = PolicyEngine.from_runtime_config(config)
         self.seen_packets = OrderedDict()
+        self._pending_packets: dict[str, _PendingPacket] = {}
         self.cache_ttl = max(
             300, config.get("repeater", {}).get("cache_ttl", 3600)
         )  # Min 5 min, default 1 hour
@@ -312,6 +322,21 @@ class RepeaterHandler(BaseHandler):
 
         self._start_background_tasks()
 
+    def _record_reception(self, packet: Packet, metadata: Optional[dict] = None) -> None:
+        """Count each RF reception, including repeats logged without forwarding."""
+        self.rx_count += 1
+        route_type = packet.header & PH_ROUTE_MASK
+        if route_type in (ROUTE_TYPE_FLOOD, ROUTE_TYPE_TRANSPORT_FLOOD):
+            self.recv_flood_count += 1
+        elif route_type in (ROUTE_TYPE_DIRECT, ROUTE_TYPE_TRANSPORT_DIRECT):
+            self.recv_direct_count += 1
+        try:
+            rx_mgr = self.airtime_budgets.for_radio(self._rx_radio_id_of(packet, metadata))
+            rx_airtime_ms = rx_mgr.calculate_airtime(packet.get_raw_length())
+            rx_mgr.record_rx(rx_airtime_ms)
+        except Exception as exc:
+            logger.debug(f"Failed to record RX airtime: {exc}")
+
     async def __call__(
         self,
         packet: Packet,
@@ -324,18 +349,7 @@ class RepeaterHandler(BaseHandler):
 
         # Only count as receive when packet came from the radio (not locally injected)
         if not local_transmission:
-            self.rx_count += 1
-            route_type = packet.header & PH_ROUTE_MASK
-            if route_type in (ROUTE_TYPE_FLOOD, ROUTE_TYPE_TRANSPORT_FLOOD):
-                self.recv_flood_count += 1
-            elif route_type in (ROUTE_TYPE_DIRECT, ROUTE_TYPE_TRANSPORT_DIRECT):
-                self.recv_direct_count += 1
-            try:
-                rx_mgr = self.airtime_budgets.for_radio(self._rx_radio_id_of(packet, metadata))
-                rx_airtime_ms = rx_mgr.calculate_airtime(packet.get_raw_length())
-                rx_mgr.record_rx(rx_airtime_ms)
-            except Exception as exc:
-                logger.debug(f"Failed to record RX airtime: {exc}")
+            self._record_reception(packet, metadata)
 
         route_type = packet.header & PH_ROUTE_MASK
         pkt_hash_full = packet.calculate_packet_hash().hex().upper()
@@ -394,6 +408,7 @@ class RepeaterHandler(BaseHandler):
         # clone the packet to avoid modifying the original
         processed_packet = copy.deepcopy(packet)
 
+        tx_error = None
         transmitted = False
         tx_delay_ms = 0.0
         drop_reason = None
@@ -420,6 +435,10 @@ class RepeaterHandler(BaseHandler):
         original_path_hashes = packet.get_path_hashes_hex()
         path_hash_size = packet.get_path_hash_size()
 
+        # Forwarding marks its own hash before TX. A failed send is still
+        # the original reception, even if the hash is now in the cache.
+        seen_on_arrival = not local_transmission and pkt_hash_full in self.seen_packets
+
         if not local_transmission:
             payload_type = (
                 packet.get_payload_type() if hasattr(packet, "get_payload_type") else None
@@ -441,7 +460,7 @@ class RepeaterHandler(BaseHandler):
                     rssi=rssi,
                     snr=snr,
                     score=score,
-                    is_duplicate=(pkt_hash_full in self.seen_packets),
+                    is_duplicate=seen_on_arrival,
                     rx_radio_id=rx_radio_id,
                 )
 
@@ -556,10 +575,13 @@ class RepeaterHandler(BaseHandler):
                 try:
                     tx_result = await self._await_egress_tx(tx_task, fwd_pkt)
                 except Exception as e:
-                    transmitted = False
-                    drop_reason = failure_reason
                     logger.warning(f"{failure_label}: {e}")
-                    raise
+                    if local_transmission:
+                        raise
+                    # Keep the received original in history before propagating
+                    # the send error, just as for a negative TX result.
+                    tx_error = e
+                    tx_result = FanoutTxResult()
                 # One logical forward, however many radios carried it: the
                 # per-radio sent_flood/sent_direct counters track physical sends.
                 if tx_result.any_success:
@@ -642,17 +664,11 @@ class RepeaterHandler(BaseHandler):
                     f"Packet header=0x{packet.header:02x}, type={payload_type}, route={route_type}"
                 )
 
-        # Check if this is a duplicate
-        is_dupe = pkt_hash_full in self.seen_packets and not transmitted
-
-        # Set drop reason for duplicates and count flood vs direct dups
+        is_dupe = seen_on_arrival and not transmitted
         if is_dupe and drop_reason is None:
             drop_reason = DropReason.DUPLICATE
         if is_dupe:
-            if route_type in (ROUTE_TYPE_FLOOD, ROUTE_TYPE_TRANSPORT_FLOOD):
-                self.flood_dup_count += 1
-            elif route_type in (ROUTE_TYPE_DIRECT, ROUTE_TYPE_TRANSPORT_DIRECT):
-                self.direct_dup_count += 1
+            self._count_duplicate(route_type)
 
         # Expose effective drop reason to PacketRouter.
         # Some Packet implementations are slot-based and cannot accept dynamic attrs.
@@ -710,23 +726,9 @@ class RepeaterHandler(BaseHandler):
             except Exception as e:
                 logger.error(f"Failed to store packet record: {e}")
 
-        # If this is a duplicate, try to attach it to the original packet
-        if is_dupe and len(self.recent_packets) > 0:
-            prev_pkt = self._recent_hash_index.get(packet_record["packet_hash"])
-            if prev_pkt is not None:
-                # Add duplicate to original packet's duplicate list
-                if "duplicates" not in prev_pkt:
-                    prev_pkt["duplicates"] = []
-                if len(prev_pkt["duplicates"]) < self.max_duplicates_per_packet:
-                    prev_pkt["duplicates"].append(packet_record)
-                # Don't add duplicate to main list, just track in original
-            else:
-                # Original not found, add as regular packet
-                self._append_recent_packet(packet_record)
-        else:
-            # Not a duplicate or first occurrence
-            self._append_recent_packet(packet_record)
-
+        self._remember_packet(packet_record, pkt_hash_full)
+        if tx_error is not None:
+            raise tx_error
         return transmitted
 
     @staticmethod
@@ -761,8 +763,6 @@ class RepeaterHandler(BaseHandler):
         TRACE packets are excluded: TraceHelper.log_trace_record stores the real trace path;
         packet.path on TRACE holds SNR bytes, not routing hashes.
         """
-        if not self.storage:
-            return
         rssi = metadata.get("rssi", 0)
         snr = metadata.get("snr", 0.0)
         if not hasattr(packet, "header") or packet.header is None:
@@ -777,6 +777,7 @@ class RepeaterHandler(BaseHandler):
         path_hash_size = packet.get_path_hash_size()
         path_hash = self._path_hash_display(original_path_hashes)
         src_hash, dst_hash = self._packet_record_src_dst(packet, payload_type)
+        packet_hash = packet.calculate_packet_hash().hex().upper()
         packet_record = self._build_packet_record(
             packet,
             payload_type,
@@ -793,14 +794,14 @@ class RepeaterHandler(BaseHandler):
                 or getattr(packet, "_rx_radio_id", None)
                 or getattr(packet, "rx_radio_id", None)
             ),
-            packet_hash=packet.calculate_packet_hash().hex().upper(),
+            packet_hash=packet_hash,
         )
-        try:
-            self.storage.record_packet(packet_record, skip_mqtt=False)
-        except Exception as e:
-            logger.error(f"Failed to store packet record (record_packet_only): {e}")
-            return
-        self._append_recent_packet(packet_record)
+        if self.storage:
+            try:
+                self.storage.record_packet(packet_record, skip_mqtt=False)
+            except Exception as e:
+                logger.error(f"Failed to store packet record (record_packet_only): {e}")
+        self._remember_packet(packet_record, packet_hash)
 
     # Another radio of this node hears a send only while it is on the air or
     # shortly after, allowing for a remote modem's delivery delay.
@@ -880,20 +881,53 @@ class RepeaterHandler(BaseHandler):
                 return True
         return False
 
-    def record_duplicate(self, packet: Packet, rssi: int = 0, snr: float = 0.0) -> None:
-        """Record a known-duplicate packet for UI/storage visibility without forwarding.
+    @asynccontextmanager
+    async def claim_packet(self, packet: Packet) -> AsyncIterator[str | None]:
+        """Serialize decisions for one hash within the router's in-flight cap.
 
-        Called by the raw_packet_subscriber path so that path variants blocked
-        by the Dispatcher's payload-based dedup still appear in the UI.
+        A rejected path need not be seen. Recheck after the owner finishes so
+        an eligible copy gets the same decision as if it had arrived later.
+        No timeout may let a repeat race an unresolved authentication.
         """
-        self.rx_count += 1
+        key = packet.calculate_packet_hash().hex().upper()
+        while (owner := self._pending_packets.get(key)) is not None:
+            if owner.decided.is_set():
+                break  # Forward committed, TX still in progress.
+            await owner.decided.wait()
+
+        if owner is not None or self.is_duplicate(packet, packet_hash=key):
+            self.record_duplicate(
+                packet,
+                rssi=getattr(packet, "rssi", 0) or getattr(packet, "_rssi", 0),
+                snr=getattr(packet, "snr", 0) or getattr(packet, "_snr", 0),
+                packet_hash=key,
+            )
+            yield None
+            return
+
+        self._pending_packets[key] = _PendingPacket()
+        try:
+            yield key
+        finally:
+            owner = self._pending_packets.pop(key)
+            owner.decided.set()
+            pending = owner.copies
+            # If the original failed or was cancelled before recording, keep
+            # the observations visible without marking the packet seen.
+            if pending:
+                first, *rest = pending
+                if rest:
+                    first["duplicates"] = rest
+                self._append_recent_packet(first)
+
+    def record_duplicate(
+        self, packet: Packet, rssi: int = 0, snr: float = 0.0, *, packet_hash: str | None = None
+    ) -> None:
+        """Record a dispatcher or router duplicate without forwarding it."""
+        self._record_reception(packet)
+        self.dropped_count += 1
         route_type = packet.header & PH_ROUTE_MASK
-        if route_type in (ROUTE_TYPE_FLOOD, ROUTE_TYPE_TRANSPORT_FLOOD):
-            self.recv_flood_count += 1
-            self.flood_dup_count += 1
-        elif route_type in (ROUTE_TYPE_DIRECT, ROUTE_TYPE_TRANSPORT_DIRECT):
-            self.recv_direct_count += 1
-            self.direct_dup_count += 1
+        self._count_duplicate(route_type)
 
         header_info = PacketHeaderUtils.parse_header(packet.header)
         payload_type = header_info["payload_type"]
@@ -903,7 +937,7 @@ class RepeaterHandler(BaseHandler):
         path_hash_size = packet.get_path_hash_size()
         path_hash = self._path_hash_display(original_path_hashes)
         src_hash, dst_hash = self._packet_record_src_dst(packet, payload_type)
-        pkt_hash_full = packet.calculate_packet_hash().hex().upper()
+        pkt_hash_full = packet_hash or packet.calculate_packet_hash().hex().upper()
 
         frame_len = packet.get_raw_length() if hasattr(packet, "get_raw_length") else 0
         score = flood_rx_metrics(
@@ -953,17 +987,35 @@ class RepeaterHandler(BaseHandler):
             except Exception as e:
                 logger.error(f"Failed to store duplicate record: {e}")
 
-        # Group under original in recent_packets
-        if len(self.recent_packets) > 0:
-            prev_pkt = self._recent_hash_index.get(packet_record["packet_hash"])
-            if prev_pkt is not None:
-                if "duplicates" not in prev_pkt:
-                    prev_pkt["duplicates"] = []
-                prev_pkt["duplicates"].append(packet_record)
-            else:
-                self._append_recent_packet(packet_record)
-        else:
-            self._append_recent_packet(packet_record)
+        self._remember_packet(packet_record, pkt_hash_full)
+
+    def _count_duplicate(self, route_type: int) -> None:
+        if route_type in (ROUTE_TYPE_FLOOD, ROUTE_TYPE_TRANSPORT_FLOOD):
+            self.flood_dup_count += 1
+        elif route_type in (ROUTE_TYPE_DIRECT, ROUTE_TYPE_TRANSPORT_DIRECT):
+            self.direct_dup_count += 1
+
+    def _remember_packet(self, record: dict, packet_hash: str) -> None:
+        """Group early and late repeats under the same original in recent history."""
+        owner = self._pending_packets.get(packet_hash)
+        pending = owner.copies if owner else None
+        if record["is_duplicate"]:
+            copies = pending
+            if copies is None:
+                original = self._recent_hash_index.get(record["packet_hash"])
+                if original is None:
+                    self._append_recent_packet(record)
+                    return
+                copies = original.setdefault("duplicates", [])
+            if len(copies) < self.max_duplicates_per_packet:
+                copies.append(record)
+            return
+
+        if owner is not None:
+            if pending:
+                record["duplicates"] = pending
+            owner.copies = None
+        self._append_recent_packet(record)
 
     def cleanup_cache(self):
 
@@ -1177,6 +1229,9 @@ class RepeaterHandler(BaseHandler):
 
         pkt_hash = packet_hash or packet.calculate_packet_hash().hex().upper()
         self.seen_packets[pkt_hash] = time.time()
+        owner = self._pending_packets.get(pkt_hash)
+        if owner is not None:
+            owner.decided.set()
 
         if len(self.seen_packets) > self.max_cache_size:
             self.seen_packets.popitem(last=False)
