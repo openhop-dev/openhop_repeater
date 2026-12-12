@@ -219,6 +219,14 @@ def test_merge_overrides_by_name_later_wins_documented_rule():
     assert pipeline[0]["host"] == "mqtt.waev.app"
 
 
+def test_merge_overrides_by_name_keeps_tls_keys_the_override_does_not_name():
+    """An override that sets one TLS key must not switch TLS off."""
+    merged = _merge_overrides_by_name(
+        _expand_preset_entries([{"preset": "waev"}]) + [{"name": "Waev", "tls": {"insecure": True}}]
+    )
+    assert merged[0]["tls"] == {"enabled": True, "insecure": True}
+
+
 # --------------------------------------------------------------------
 # MC2MQTT family parity in topic resolution
 # --------------------------------------------------------------------
@@ -318,6 +326,29 @@ def test_connect_failure_schedules_reconnect_with_actual_error_reason(monkeypatc
     conn._on_connect(client=None, userdata=None, flags=None, rc=5)
 
     assert captured["reason"] == "Not authorized (JWT signature/format invalid)"
+
+
+def test_connect_socket_failure_schedules_reconnect(monkeypatch):
+    """A connect that fails before the handshake (DNS or socket down at boot) must retry."""
+    conn = _make_broker_connection("letsmesh")
+    captured = {}
+
+    def fake_schedule_reconnect(reason="connection lost"):
+        captured["reason"] = reason
+
+    def failing_connect(*args, **kwargs):
+        raise OSError("[Errno -3] Temporary failure in name resolution")
+
+    monkeypatch.setattr(conn, "_schedule_reconnect", fake_schedule_reconnect)
+    monkeypatch.setattr(conn.client, "connect", failing_connect)
+    monkeypatch.setattr(
+        conn.client, "loop_start", lambda: captured.setdefault("loop_started", True)
+    )
+
+    conn.connect()
+
+    assert captured["reason"] == "[Errno -3] Temporary failure in name resolution"
+    assert "loop_started" not in captured
 
 
 def test_schedule_reconnect_uses_exponential_backoff_and_cap(monkeypatch):

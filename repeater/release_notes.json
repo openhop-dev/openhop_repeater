@@ -1,0 +1,635 @@
+{
+  "schema_version": 1,
+  "id": "repeater-1.1.5",
+  "version": "1.1.5",
+  "core_version": "1.1.4",
+  "content": {
+    "en": {
+      "summary": "English and German throughout the dashboard, a better experience on your phone, and more reliable radio handling.",
+      "highlights": [
+        {
+          "id": "languages",
+          "title": "English & German",
+          "description": "Switch language across the built-in screens, settings and dialogs without losing your drafts or selected filters."
+        },
+        {
+          "id": "mobile",
+          "title": "Made for your phone",
+          "description": "Improved iPhone scrolling, larger touch controls, wrapping labels and dialogs with reachable actions."
+        },
+        {
+          "id": "radio",
+          "title": "A clearer view of radio health",
+          "description": "The correlation timeline uses the full CRC history for your selected window, with more readable charts."
+        },
+        {
+          "id": "features",
+          "title": "Network and MQTT usage",
+          "description": "Inspect rolling upload/download totals and MQTT payload totals per broker, from one hour to one week."
+        }
+      ],
+      "fixes": [
+        "CH341 receive handling services latched radio interrupts when USB polling misses an edge.",
+        "Startup and connection messages share one toast; automatic update results stay in the notification bell.",
+        "Companion response timeouts account for the configured preamble, and TCP modems retain their reported TX power.",
+        "Route handling, setup, sensor configuration, database operations and container updates receive further fixes."
+      ],
+      "changes": [
+        {
+          "text": "Dashboard: English and German translations, mobile scrolling and dialog improvements, and one startup toast.",
+          "url": "https://github.com/openhop-dev/openHop_RepeaterUI"
+        },
+        {
+          "text": "Return the complete CRC history for the selected time window.",
+          "url": "https://github.com/openhop-dev/openhop_repeater/commit/206ca3f"
+        },
+        {
+          "text": "Repeater #603: fix arc chart limits",
+          "url": "https://github.com/openhop-dev/openhop_repeater/pull/603"
+        },
+        {
+          "text": "Repeater #584: fix(router): say when no_tx mode is what blocked an injected TX",
+          "url": "https://github.com/openhop-dev/openhop_repeater/pull/584"
+        },
+        {
+          "text": "Repeater #571: perf(router): wait on the queue instead of polling it every 100 ms",
+          "url": "https://github.com/openhop-dev/openhop_repeater/pull/571"
+        },
+        {
+          "text": "Repeater #577: fix(airtime): record a packet's length on air, not its payload's",
+          "url": "https://github.com/openhop-dev/openhop_repeater/pull/577"
+        },
+        {
+          "text": "Repeater #600: Fix: radio configuration, companion delivery and repeater reliability issues",
+          "url": "https://github.com/openhop-dev/openhop_repeater/pull/600"
+        },
+        {
+          "text": "Repeater #529: fix(sensors): make the I2C schema defaults load; UPS (E) current",
+          "url": "https://github.com/openhop-dev/openhop_repeater/pull/529"
+        },
+        {
+          "text": "Repeater #593: fix(test): Test suite silently exits at ~84% when run in a container",
+          "url": "https://github.com/openhop-dev/openhop_repeater/pull/593"
+        },
+        {
+          "text": "Repeater #562: fix(config): keep a radio's modem token when importing radios[]",
+          "url": "https://github.com/openhop-dev/openhop_repeater/pull/562"
+        },
+        {
+          "text": "Repeater #595: fix(test): Fix OS-dependent collector tests in `test_default_route.py`",
+          "url": "https://github.com/openhop-dev/openhop_repeater/pull/595"
+        },
+        {
+          "text": "Repeater #591: fix(api): read the JSON body in db_purge again",
+          "url": "https://github.com/openhop-dev/openhop_repeater/pull/591"
+        },
+        {
+          "text": "Repeater #555: fix(sensors): read the VE.Direct port once even past its deadline",
+          "url": "https://github.com/openhop-dev/openhop_repeater/pull/555"
+        },
+        {
+          "text": "Repeater #580: Add BME680 sensor plug-in",
+          "url": "https://github.com/openhop-dev/openhop_repeater/pull/580"
+        },
+        {
+          "text": "Repeater #582: fix(rrdtool): keep the packet counters in the RRD handler",
+          "url": "https://github.com/openhop-dev/openhop_repeater/pull/582"
+        },
+        {
+          "text": "Repeater #590: fix(api): remove json type required for maintenance operations on the database",
+          "url": "https://github.com/openhop-dev/openhop_repeater/pull/590"
+        },
+        {
+          "text": "Repeater #492: feat(radio): AGC reset interval and FEM gain control for KISS and openHop modems",
+          "url": "https://github.com/openhop-dev/openhop_repeater/pull/492"
+        },
+        {
+          "text": "Repeater #559: fix(login): forget a client's route on a flood login",
+          "url": "https://github.com/openhop-dev/openhop_repeater/pull/559"
+        },
+        {
+          "text": "Repeater #544: fix(text): route DM ACKs on the client's known out_path",
+          "url": "https://github.com/openhop-dev/openhop_repeater/pull/544"
+        },
+        {
+          "text": "Repeater #554: feat(api): answer companion sends with the sent packet's hash",
+          "url": "https://github.com/openhop-dev/openhop_repeater/pull/554"
+        },
+        {
+          "text": "Repeater #553: feat(api): per-message flood scope and timestamp on send_channel_message",
+          "url": "https://github.com/openhop-dev/openhop_repeater/pull/553"
+        },
+        {
+          "text": "Repeater #552: feat(api): let companion send_text answer at transmit",
+          "url": "https://github.com/openhop-dev/openhop_repeater/pull/552"
+        },
+        {
+          "text": "Repeater #551: feat(api): pass attempt and timestamp through companion send_text",
+          "url": "https://github.com/openhop-dev/openhop_repeater/pull/551"
+        },
+        {
+          "text": "Repeater #558: test(companion): read the channel send's result as truthy",
+          "url": "https://github.com/openhop-dev/openhop_repeater/pull/558"
+        },
+        {
+          "text": "Repeater #556: fix(companion): answer send_channel_message's sent as a bool",
+          "url": "https://github.com/openhop-dev/openhop_repeater/pull/556"
+        },
+        {
+          "text": "Repeater #477: fix: stop companion runtime when deleting its identity",
+          "url": "https://github.com/openhop-dev/openhop_repeater/pull/477"
+        },
+        {
+          "text": "Repeater #479: feat(companion): opt-in history of sent and received messages",
+          "url": "https://github.com/openhop-dev/openhop_repeater/pull/479"
+        },
+        {
+          "text": "Repeater #550: fix(web): include merged RepeaterUI in backend upgrades",
+          "url": "https://github.com/openhop-dev/openhop_repeater/pull/550"
+        },
+        {
+          "text": "Repeater #549: feat: add persistent network and MQTT usage tracking",
+          "url": "https://github.com/openhop-dev/openhop_repeater/pull/549"
+        },
+        {
+          "text": "Repeater #521: Clear the policy decrypt cache at the start of evaluate()",
+          "url": "https://github.com/openhop-dev/openhop_repeater/pull/521"
+        },
+        {
+          "text": "Repeater #523: feat(sensors): add read-only Victron VE.Direct telemetry",
+          "url": "https://github.com/openhop-dev/openhop_repeater/pull/523"
+        },
+        {
+          "text": "Repeater #522: fix(router): confirm companion sends from early direct and multipart ACKs",
+          "url": "https://github.com/openhop-dev/openhop_repeater/pull/522"
+        },
+        {
+          "text": "Repeater #513: feat(acl): admit a blank password as guest when the repeater has no guest password",
+          "url": "https://github.com/openhop-dev/openhop_repeater/pull/513"
+        },
+        {
+          "text": "Repeater #512: fix(api): match ACL identity_hash on the full multi-byte hash",
+          "url": "https://github.com/openhop-dev/openhop_repeater/pull/512"
+        },
+        {
+          "text": "Repeater #500: fix(companion): delete an overwritten contact from storage",
+          "url": "https://github.com/openhop-dev/openhop_repeater/pull/500"
+        },
+        {
+          "text": "Repeater #497: Merge  #464, #487, #491, #493, #494",
+          "url": "https://github.com/openhop-dev/openhop_repeater/pull/497"
+        },
+        {
+          "text": "Repeater #488: fix(mqtt): report the telemetry an observer needs to meter a bridge",
+          "url": "https://github.com/openhop-dev/openhop_repeater/pull/488"
+        },
+        {
+          "text": "Repeater #473: test(companion): guard inheritance of Core's per-message flood scope",
+          "url": "https://github.com/openhop-dev/openhop_repeater/pull/473"
+        },
+        {
+          "text": "Repeater #474: feat(mqtt): attribute published packets to the radio that carried them",
+          "url": "https://github.com/openhop-dev/openhop_repeater/pull/474"
+        },
+        {
+          "text": "Repeater #469: feat(ws): accept API tokens on /ws/companion_frame",
+          "url": "https://github.com/openhop-dev/openhop_repeater/pull/469"
+        },
+        {
+          "text": "Repeater #466: fix(engine): preserve scope on relayed flood packets",
+          "url": "https://github.com/openhop-dev/openhop_repeater/pull/466"
+        },
+        {
+          "text": "Repeater #463: fix legacy restart interrupted.",
+          "url": "https://github.com/openhop-dev/openhop_repeater/pull/463"
+        },
+        {
+          "text": "Core #189: Fix: companion timing, modem power reporting and dev version bumps",
+          "url": "https://github.com/openhop-dev/openhop_core/pull/189"
+        },
+        {
+          "text": "Core #188: fix(ch341): service latched IRQs when USB polling misses an edge",
+          "url": "https://github.com/openhop-dev/openhop_core/pull/188"
+        },
+        {
+          "text": "Core #174: feat(companion): report the sent packet's hash",
+          "url": "https://github.com/openhop-dev/openhop_core/pull/174"
+        },
+        {
+          "text": "Core #173: fix(kiss): stop a modem that isn't reading from hanging the repeater",
+          "url": "https://github.com/openhop-dev/openhop_core/pull/173"
+        },
+        {
+          "text": "Core #153: feat(hardware): AGC reset interval and FEM gain control for KISS and openHop modems",
+          "url": "https://github.com/openhop-dev/openhop_core/pull/153"
+        },
+        {
+          "text": "Core #167: feat(companion): report each message a companion sends",
+          "url": "https://github.com/openhop-dev/openhop_core/pull/167"
+        },
+        {
+          "text": "Core #168: fix(companion): send a channel message under its own slot's secret",
+          "url": "https://github.com/openhop-dev/openhop_core/pull/168"
+        },
+        {
+          "text": "Core #129: Retain the destination public key on addressed packets",
+          "url": "https://github.com/openhop-dev/openhop_core/pull/129"
+        },
+        {
+          "text": "Core #162: fix(return-path): never re-teach over a copy delivered in-process",
+          "url": "https://github.com/openhop-dev/openhop_core/pull/162"
+        },
+        {
+          "text": "Core #171: fix(companion): move a contact's lastmod when its path is learned",
+          "url": "https://github.com/openhop-dev/openhop_core/pull/171"
+        },
+        {
+          "text": "Core #166: Regenerate client-repeat ACK sequences",
+          "url": "https://github.com/openhop-dev/openhop_core/pull/166"
+        },
+        {
+          "text": "Core #165: Align OpenHop Core’s companion behavior with MeshCore 1.18.",
+          "url": "https://github.com/openhop-dev/openhop_core/pull/165"
+        },
+        {
+          "text": "Core #163: fix(companion): size the write queue for a raised contact limit",
+          "url": "https://github.com/openhop-dev/openhop_core/pull/163"
+        },
+        {
+          "text": "Core #147: fix(companion): handle frames over MAX_FRAME_SIZE like firmware",
+          "url": "https://github.com/openhop-dev/openhop_core/pull/147"
+        },
+        {
+          "text": "Core #133: fix(companion): report cached noise floor in radio stats",
+          "url": "https://github.com/openhop-dev/openhop_core/pull/133"
+        },
+        {
+          "text": "Core #159: login_server: do not log the decrypted login plaintext and the password",
+          "url": "https://github.com/openhop-dev/openhop_core/pull/159"
+        },
+        {
+          "text": "Core #160: fix(kiss): stop implicit DTR resets and bind serial workers to their handle",
+          "url": "https://github.com/openhop-dev/openhop_core/pull/160"
+        },
+        {
+          "text": "Core #158: feat(companion): v14 companion CLI, remote CLI and reboot",
+          "url": "https://github.com/openhop-dev/openhop_core/pull/158"
+        },
+        {
+          "text": "Core #157: fix(companion): serialize NODE_DISCOVERED advert processing",
+          "url": "https://github.com/openhop-dev/openhop_core/pull/157"
+        },
+        {
+          "text": "Core #148: feat(hardware): measure_rssi_dwell for spectrum sweeps on the SX1262",
+          "url": "https://github.com/openhop-dev/openhop_core/pull/148"
+        },
+        {
+          "text": "Core #146: feat(companion): per-message flood scope override for channel messages",
+          "url": "https://github.com/openhop-dev/openhop_core/pull/146"
+        },
+        {
+          "text": "Core #145: Fix SX1262 RX IRQ race and TX busy state",
+          "url": "https://github.com/openhop-dev/openhop_core/pull/145"
+        }
+      ],
+      "thanks": "Thank you to everyone who contributes code, tests releases, reports bugs and helps other operators."
+    },
+    "de": {
+      "summary": "Englisch und Deutsch im gesamten Dashboard, bessere Bedienung auf dem Smartphone und zuverlässigere Funkanbindung.",
+      "highlights": [
+        {
+          "id": "languages",
+          "title": "Englisch & Deutsch",
+          "description": "Wechsle die Sprache auf den integrierten Seiten, in Einstellungen und Dialogen, ohne Entwürfe oder gewählte Filter zu verlieren."
+        },
+        {
+          "id": "mobile",
+          "title": "Besser auf dem Smartphone",
+          "description": "Verbessertes Scrollen auf dem iPhone, größere Touch-Bedienelemente, passende Textumbrüche und erreichbare Dialogaktionen."
+        },
+        {
+          "id": "radio",
+          "title": "Funkzustand besser verstehen",
+          "description": "Die Korrelationszeitleiste nutzt den vollständigen CRC-Verlauf für den gewählten Zeitraum und zeigt besser lesbare Diagramme."
+        },
+        {
+          "id": "features",
+          "title": "Netzwerk- und MQTT-Nutzung",
+          "description": "Prüfe rollierende Upload- und Download-Summen sowie MQTT-Nutzdaten je Broker über Zeiträume von einer Stunde bis zu einer Woche."
+        }
+      ],
+      "fixes": [
+        "Der CH341-Empfang verarbeitet gespeicherte Funkinterrupts auch dann, wenn USB-Abfragen eine Signalflanke übersehen.",
+        "Start- und Verbindungsmeldungen teilen sich eine Benachrichtigung; automatische Update-Ergebnisse bleiben in der Glocke.",
+        "Companion-Antwortzeitlimits berücksichtigen die konfigurierte Präambel; TCP-Modems behalten ihre gemeldete Sendeleistung.",
+        "Weitere Korrekturen betreffen Routen, Einrichtung, Sensorkonfiguration, Datenbankfunktionen und Container-Updates."
+      ],
+      "changes": [
+        {
+          "text": "Dashboard: englische und deutsche Übersetzungen, besseres mobiles Scrollen und Dialoge sowie eine gemeinsame Startmeldung.",
+          "url": "https://github.com/openhop-dev/openHop_RepeaterUI"
+        },
+        {
+          "text": "Vollständiger CRC-Verlauf für den gewählten Zeitraum.",
+          "url": "https://github.com/openhop-dev/openhop_repeater/commit/206ca3f"
+        },
+        {
+          "text": "Repeater #603: fix arc chart limits",
+          "url": "https://github.com/openhop-dev/openhop_repeater/pull/603"
+        },
+        {
+          "text": "Repeater #584: fix(router): say when no_tx mode is what blocked an injected TX",
+          "url": "https://github.com/openhop-dev/openhop_repeater/pull/584"
+        },
+        {
+          "text": "Repeater #571: perf(router): wait on the queue instead of polling it every 100 ms",
+          "url": "https://github.com/openhop-dev/openhop_repeater/pull/571"
+        },
+        {
+          "text": "Repeater #577: fix(airtime): record a packet's length on air, not its payload's",
+          "url": "https://github.com/openhop-dev/openhop_repeater/pull/577"
+        },
+        {
+          "text": "Repeater #600: Fix: radio configuration, companion delivery and repeater reliability issues",
+          "url": "https://github.com/openhop-dev/openhop_repeater/pull/600"
+        },
+        {
+          "text": "Repeater #529: fix(sensors): make the I2C schema defaults load; UPS (E) current",
+          "url": "https://github.com/openhop-dev/openhop_repeater/pull/529"
+        },
+        {
+          "text": "Repeater #593: fix(test): Test suite silently exits at ~84% when run in a container",
+          "url": "https://github.com/openhop-dev/openhop_repeater/pull/593"
+        },
+        {
+          "text": "Repeater #562: fix(config): keep a radio's modem token when importing radios[]",
+          "url": "https://github.com/openhop-dev/openhop_repeater/pull/562"
+        },
+        {
+          "text": "Repeater #595: fix(test): Fix OS-dependent collector tests in `test_default_route.py`",
+          "url": "https://github.com/openhop-dev/openhop_repeater/pull/595"
+        },
+        {
+          "text": "Repeater #591: fix(api): read the JSON body in db_purge again",
+          "url": "https://github.com/openhop-dev/openhop_repeater/pull/591"
+        },
+        {
+          "text": "Repeater #555: fix(sensors): read the VE.Direct port once even past its deadline",
+          "url": "https://github.com/openhop-dev/openhop_repeater/pull/555"
+        },
+        {
+          "text": "Repeater #580: Add BME680 sensor plug-in",
+          "url": "https://github.com/openhop-dev/openhop_repeater/pull/580"
+        },
+        {
+          "text": "Repeater #582: fix(rrdtool): keep the packet counters in the RRD handler",
+          "url": "https://github.com/openhop-dev/openhop_repeater/pull/582"
+        },
+        {
+          "text": "Repeater #590: fix(api): remove json type required for maintenance operations on the database",
+          "url": "https://github.com/openhop-dev/openhop_repeater/pull/590"
+        },
+        {
+          "text": "Repeater #492: feat(radio): AGC reset interval and FEM gain control for KISS and openHop modems",
+          "url": "https://github.com/openhop-dev/openhop_repeater/pull/492"
+        },
+        {
+          "text": "Repeater #559: fix(login): forget a client's route on a flood login",
+          "url": "https://github.com/openhop-dev/openhop_repeater/pull/559"
+        },
+        {
+          "text": "Repeater #544: fix(text): route DM ACKs on the client's known out_path",
+          "url": "https://github.com/openhop-dev/openhop_repeater/pull/544"
+        },
+        {
+          "text": "Repeater #554: feat(api): answer companion sends with the sent packet's hash",
+          "url": "https://github.com/openhop-dev/openhop_repeater/pull/554"
+        },
+        {
+          "text": "Repeater #553: feat(api): per-message flood scope and timestamp on send_channel_message",
+          "url": "https://github.com/openhop-dev/openhop_repeater/pull/553"
+        },
+        {
+          "text": "Repeater #552: feat(api): let companion send_text answer at transmit",
+          "url": "https://github.com/openhop-dev/openhop_repeater/pull/552"
+        },
+        {
+          "text": "Repeater #551: feat(api): pass attempt and timestamp through companion send_text",
+          "url": "https://github.com/openhop-dev/openhop_repeater/pull/551"
+        },
+        {
+          "text": "Repeater #558: test(companion): read the channel send's result as truthy",
+          "url": "https://github.com/openhop-dev/openhop_repeater/pull/558"
+        },
+        {
+          "text": "Repeater #556: fix(companion): answer send_channel_message's sent as a bool",
+          "url": "https://github.com/openhop-dev/openhop_repeater/pull/556"
+        },
+        {
+          "text": "Repeater #477: fix: stop companion runtime when deleting its identity",
+          "url": "https://github.com/openhop-dev/openhop_repeater/pull/477"
+        },
+        {
+          "text": "Repeater #479: feat(companion): opt-in history of sent and received messages",
+          "url": "https://github.com/openhop-dev/openhop_repeater/pull/479"
+        },
+        {
+          "text": "Repeater #550: fix(web): include merged RepeaterUI in backend upgrades",
+          "url": "https://github.com/openhop-dev/openhop_repeater/pull/550"
+        },
+        {
+          "text": "Repeater #549: feat: add persistent network and MQTT usage tracking",
+          "url": "https://github.com/openhop-dev/openhop_repeater/pull/549"
+        },
+        {
+          "text": "Repeater #521: Clear the policy decrypt cache at the start of evaluate()",
+          "url": "https://github.com/openhop-dev/openhop_repeater/pull/521"
+        },
+        {
+          "text": "Repeater #523: feat(sensors): add read-only Victron VE.Direct telemetry",
+          "url": "https://github.com/openhop-dev/openhop_repeater/pull/523"
+        },
+        {
+          "text": "Repeater #522: fix(router): confirm companion sends from early direct and multipart ACKs",
+          "url": "https://github.com/openhop-dev/openhop_repeater/pull/522"
+        },
+        {
+          "text": "Repeater #513: feat(acl): admit a blank password as guest when the repeater has no guest password",
+          "url": "https://github.com/openhop-dev/openhop_repeater/pull/513"
+        },
+        {
+          "text": "Repeater #512: fix(api): match ACL identity_hash on the full multi-byte hash",
+          "url": "https://github.com/openhop-dev/openhop_repeater/pull/512"
+        },
+        {
+          "text": "Repeater #500: fix(companion): delete an overwritten contact from storage",
+          "url": "https://github.com/openhop-dev/openhop_repeater/pull/500"
+        },
+        {
+          "text": "Repeater #497: Merge  #464, #487, #491, #493, #494",
+          "url": "https://github.com/openhop-dev/openhop_repeater/pull/497"
+        },
+        {
+          "text": "Repeater #488: fix(mqtt): report the telemetry an observer needs to meter a bridge",
+          "url": "https://github.com/openhop-dev/openhop_repeater/pull/488"
+        },
+        {
+          "text": "Repeater #473: test(companion): guard inheritance of Core's per-message flood scope",
+          "url": "https://github.com/openhop-dev/openhop_repeater/pull/473"
+        },
+        {
+          "text": "Repeater #474: feat(mqtt): attribute published packets to the radio that carried them",
+          "url": "https://github.com/openhop-dev/openhop_repeater/pull/474"
+        },
+        {
+          "text": "Repeater #469: feat(ws): accept API tokens on /ws/companion_frame",
+          "url": "https://github.com/openhop-dev/openhop_repeater/pull/469"
+        },
+        {
+          "text": "Repeater #466: fix(engine): preserve scope on relayed flood packets",
+          "url": "https://github.com/openhop-dev/openhop_repeater/pull/466"
+        },
+        {
+          "text": "Repeater #463: fix legacy restart interrupted.",
+          "url": "https://github.com/openhop-dev/openhop_repeater/pull/463"
+        },
+        {
+          "text": "Core #189: Fix: companion timing, modem power reporting and dev version bumps",
+          "url": "https://github.com/openhop-dev/openhop_core/pull/189"
+        },
+        {
+          "text": "Core #188: fix(ch341): service latched IRQs when USB polling misses an edge",
+          "url": "https://github.com/openhop-dev/openhop_core/pull/188"
+        },
+        {
+          "text": "Core #174: feat(companion): report the sent packet's hash",
+          "url": "https://github.com/openhop-dev/openhop_core/pull/174"
+        },
+        {
+          "text": "Core #173: fix(kiss): stop a modem that isn't reading from hanging the repeater",
+          "url": "https://github.com/openhop-dev/openhop_core/pull/173"
+        },
+        {
+          "text": "Core #153: feat(hardware): AGC reset interval and FEM gain control for KISS and openHop modems",
+          "url": "https://github.com/openhop-dev/openhop_core/pull/153"
+        },
+        {
+          "text": "Core #167: feat(companion): report each message a companion sends",
+          "url": "https://github.com/openhop-dev/openhop_core/pull/167"
+        },
+        {
+          "text": "Core #168: fix(companion): send a channel message under its own slot's secret",
+          "url": "https://github.com/openhop-dev/openhop_core/pull/168"
+        },
+        {
+          "text": "Core #129: Retain the destination public key on addressed packets",
+          "url": "https://github.com/openhop-dev/openhop_core/pull/129"
+        },
+        {
+          "text": "Core #162: fix(return-path): never re-teach over a copy delivered in-process",
+          "url": "https://github.com/openhop-dev/openhop_core/pull/162"
+        },
+        {
+          "text": "Core #171: fix(companion): move a contact's lastmod when its path is learned",
+          "url": "https://github.com/openhop-dev/openhop_core/pull/171"
+        },
+        {
+          "text": "Core #166: Regenerate client-repeat ACK sequences",
+          "url": "https://github.com/openhop-dev/openhop_core/pull/166"
+        },
+        {
+          "text": "Core #165: Align OpenHop Core’s companion behavior with MeshCore 1.18.",
+          "url": "https://github.com/openhop-dev/openhop_core/pull/165"
+        },
+        {
+          "text": "Core #163: fix(companion): size the write queue for a raised contact limit",
+          "url": "https://github.com/openhop-dev/openhop_core/pull/163"
+        },
+        {
+          "text": "Core #147: fix(companion): handle frames over MAX_FRAME_SIZE like firmware",
+          "url": "https://github.com/openhop-dev/openhop_core/pull/147"
+        },
+        {
+          "text": "Core #133: fix(companion): report cached noise floor in radio stats",
+          "url": "https://github.com/openhop-dev/openhop_core/pull/133"
+        },
+        {
+          "text": "Core #159: login_server: do not log the decrypted login plaintext and the password",
+          "url": "https://github.com/openhop-dev/openhop_core/pull/159"
+        },
+        {
+          "text": "Core #160: fix(kiss): stop implicit DTR resets and bind serial workers to their handle",
+          "url": "https://github.com/openhop-dev/openhop_core/pull/160"
+        },
+        {
+          "text": "Core #158: feat(companion): v14 companion CLI, remote CLI and reboot",
+          "url": "https://github.com/openhop-dev/openhop_core/pull/158"
+        },
+        {
+          "text": "Core #157: fix(companion): serialize NODE_DISCOVERED advert processing",
+          "url": "https://github.com/openhop-dev/openhop_core/pull/157"
+        },
+        {
+          "text": "Core #148: feat(hardware): measure_rssi_dwell for spectrum sweeps on the SX1262",
+          "url": "https://github.com/openhop-dev/openhop_core/pull/148"
+        },
+        {
+          "text": "Core #146: feat(companion): per-message flood scope override for channel messages",
+          "url": "https://github.com/openhop-dev/openhop_core/pull/146"
+        },
+        {
+          "text": "Core #145: Fix SX1262 RX IRQ race and TX busy state",
+          "url": "https://github.com/openhop-dev/openhop_core/pull/145"
+        }
+      ],
+      "thanks": "Vielen Dank an alle, die Code beitragen, Versionen testen, Fehler melden und andere Betreiber unterstützen."
+    }
+  },
+  "contributors": [
+    {
+      "login": "agessaman",
+      "url": "https://github.com/agessaman"
+    },
+    {
+      "login": "anieto",
+      "url": "https://github.com/anieto"
+    },
+    {
+      "login": "coliss86",
+      "url": "https://github.com/coliss86"
+    },
+    {
+      "login": "flackrat",
+      "url": "https://github.com/flackrat"
+    },
+    {
+      "login": "makrohard",
+      "url": "https://github.com/makrohard"
+    },
+    {
+      "login": "rightup",
+      "url": "https://github.com/rightup"
+    },
+    {
+      "login": "rmurray484",
+      "url": "https://github.com/rmurray484"
+    },
+    {
+      "login": "SparkyJosh",
+      "url": "https://github.com/SparkyJosh"
+    },
+    {
+      "login": "TeTeHacko",
+      "url": "https://github.com/TeTeHacko"
+    },
+    {
+      "login": "Treehouse-00",
+      "url": "https://github.com/Treehouse-00"
+    },
+    {
+      "login": "yellowcooln",
+      "url": "https://github.com/yellowcooln"
+    }
+  ],
+  "changelog_url": "https://github.com/openhop-dev/openhop_repeater/releases"
+}

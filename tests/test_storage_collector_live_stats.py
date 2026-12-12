@@ -57,7 +57,7 @@ def _make_collector() -> StorageCollector:
 
 def _handler(**overrides) -> SimpleNamespace:
     handler = SimpleNamespace(
-        start_time=0.0,
+        uptime_seconds=60.0,
         forwarded_count=3,
         rx_count=11,
         airtime_stats=lambda: {

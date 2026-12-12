@@ -158,6 +158,41 @@ def test_filtering_narrows_to_one_radio(bridge_db):
     assert bridge_db.get_crc_error_count(radio_id="local") == 2
 
 
+@pytest.mark.parametrize(
+    "radio_id, expected_records, expected_errors",
+    [(None, 2200, 5500), ("link", 1100, 3300)],
+)
+def test_crc_history_keeps_the_full_window_past_1000_batches(
+    handler, radio_id, expected_records, expected_errors
+):
+    now = time.time()
+    rows = [
+        (now - 3600 + index * 2 + offset, count, radio)
+        for index in range(1100)
+        for offset, count, radio in [(0, 2, "local"), (0.5, 3, "link")]
+    ]
+    with handler._connect() as conn:
+        conn.executemany(
+            "INSERT INTO crc_errors (timestamp, count, radio_id) VALUES (?, ?, ?)",
+            rows + [(now - 90000, 100, "link")],
+        )
+
+    history = handler.get_crc_error_history(hours=24, radio_id=radio_id, radio_profiles=BRIDGE)
+
+    assert len(history) == expected_records
+    assert sum(row["count"] for row in history) == expected_errors
+    assert history[0]["timestamp"] == now - 3600 + (0.5 if radio_id else 0)
+    assert [row["timestamp"] for row in history] == sorted(
+        row[0] for row in rows if not radio_id or row[2] == radio_id
+    )
+    assert handler.get_crc_error_count(hours=24, radio_id=radio_id) == expected_errors
+    # An explicit caller limit still selects the latest batches, oldest first.
+    limited = handler.get_crc_error_history(
+        hours=24, limit=2, radio_id=radio_id, radio_profiles=BRIDGE
+    )
+    assert limited == history[-2:]
+
+
 def test_filtered_stats_describe_one_receiver(bridge_db):
     """Averaged across a bridge these numbers describe neither band."""
     both = bridge_db.get_noise_floor_stats()

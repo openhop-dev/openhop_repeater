@@ -14,6 +14,10 @@ import asyncio
 from unittest.mock import patch
 
 import pytest
+from openhop_core.companion.constants import (
+    RESP_CODE_CONTACT_MSG_RECV_V3,
+    RESP_CODE_NO_MORE_MESSAGES,
+)
 from openhop_core.companion.message_queue import MessageQueue
 from openhop_core.companion.models import QueuedMessage
 from openhop_core.protocol.constants import TXT_TYPE_PLAIN
@@ -31,10 +35,14 @@ class _Bridge:
     def __init__(self, max_size: int = 100):
         self.message_queue = MessageQueue(max_size=max_size)
 
+    def sync_next_message(self):
+        return self.message_queue.pop()
+
 
 def _server(handler: SQLiteHandler, bridge: _Bridge) -> CompanionFrameServer:
     fs = CompanionFrameServer.__new__(CompanionFrameServer)
     fs.sqlite_handler = handler
+    fs._pending_message_writes = set()
     fs.companion_hash = _HASH
     fs.bridge = bridge
     return fs
@@ -109,6 +117,56 @@ async def _settle() -> None:
     """Yield enough for a freshly created task to reach its ``to_thread`` gate."""
     for _ in range(4):
         await asyncio.sleep(0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("late_message", [False, True])
+async def test_sync_during_persistence_delivers_each_message_once(tmp_path, late_message):
+    handler = SQLiteHandler(tmp_path)
+    bridge = _Bridge()
+    fs = _server(handler, bridge)
+    fs._app_target_ver = 3
+    frames = []
+    fs._write_frame = frames.append
+    gate = _Gate()
+
+    async def delayed_write(func, /, *args, **kwargs):
+        if func == handler.companion_push_message:
+            return await gate.to_thread(func, *args, **kwargs)
+        return func(*args, **kwargs)
+
+    with patch(_TO_THREAD, delayed_write):
+        entry, msg = _msg("first", b"\x11", "HASH-1")
+        bridge.message_queue.push(entry)
+        writer = asyncio.create_task(fs._persist_companion_message(msg, entry))
+        await _settle()
+        reader = asyncio.create_task(fs._cmd_sync_next_message(b""))
+        await _settle()
+
+        if late_message:
+            entry2, msg2 = _msg("second", b"\x22", "HASH-2")
+            bridge.message_queue.push(entry2)
+            writer2 = asyncio.create_task(fs._persist_companion_message(msg2, entry2))
+            await _settle()
+
+        await gate.release(0)
+        if late_message:
+            await gate.release(1)
+            await writer2
+        await asyncio.gather(writer, reader)
+        if late_message:
+            await fs._cmd_sync_next_message(b"")
+        await fs._cmd_sync_next_message(b"")
+
+    count = 2 if late_message else 1
+    assert [frame[0] for frame in frames] == [RESP_CODE_CONTACT_MSG_RECV_V3] * count + [
+        RESP_CODE_NO_MORE_MESSAGES
+    ]
+    assert frames[0].endswith(b"first")
+    if late_message:
+        assert frames[1].endswith(b"second")
+    assert bridge.message_queue.is_empty()
+    assert _persisted_texts(handler) == set()
 
 
 @pytest.mark.asyncio

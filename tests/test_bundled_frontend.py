@@ -52,6 +52,16 @@ def test_bundle_includes_the_radio_front_end_controls():
         assert label in javascript
 
 
+def test_bundle_includes_native_mcp_token_management_and_activity():
+    # Packaging coverage: reject a refresh from a UI without the native MCP page.
+    # This does not substitute for the standalone UI's behavioral/auth tests.
+    javascript = reachable_javascript(BUNDLE)
+    for endpoint in ("/mcp/settings", "/mcp/create_token", "/mcp/revoke_token", "/mcp/activity"):
+        assert endpoint in javascript
+    for label in ("Connection URL", "Agent activity", "Read-only", "Read/write"):
+        assert label in javascript
+
+
 def test_bundle_has_verifiable_source_and_file_manifest():
     result = subprocess.run(
         [sys.executable, str(ROOT / "scripts/check_frontend_bundle.py")],
@@ -85,3 +95,22 @@ def test_bundle_checker_rejects_incomplete_or_stale_installation(tmp_path, mutat
     )
     assert result.returncode != 0
     assert "Frontend bundle verification failed" in result.stderr
+
+
+def test_bundle_checker_rejects_uncommitted_ui_source(tmp_path):
+    import json
+
+    bundle = tmp_path / "html"
+    shutil.copytree(BUNDLE, bundle)
+    manifest_path = bundle / "frontend-build.json"
+    manifest = json.loads(manifest_path.read_text())
+    manifest["source"]["dirty"] = True
+    manifest_path.write_text(json.dumps(manifest))
+    result = subprocess.run(
+        [sys.executable, str(ROOT / "scripts/check_frontend_bundle.py"), "--root", str(bundle)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode != 0
+    assert "uncommitted UI source" in result.stderr

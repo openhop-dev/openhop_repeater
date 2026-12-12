@@ -356,6 +356,7 @@ def load_config(config_path: Optional[str] = None) -> Dict[str, Any]:
             "max_clients": 32,  # firmware MAX_CLIENTS
             "admin_password": None,
             "guest_password": None,
+            "ro_password": None,
             "allow_read_only": False,
             "jwt_secret": None,
             "jwt_expiry_minutes": 60,

@@ -1,5 +1,6 @@
 from unittest.mock import patch
 
+import pytest
 import yaml
 from openhop_core.protocol.constants import PAYLOAD_TYPE_GRP_TXT
 from openhop_core.protocol.identity import LocalIdentity
@@ -88,6 +89,31 @@ def test_policy_engine_default_action_applies_when_no_match():
     decision = engine.evaluate(pkt, {"route_type": 2})
 
     assert decision.action == "drop"
+    assert decision.matched is False
+
+
+@pytest.mark.parametrize("group", ["all", "any"])
+@pytest.mark.parametrize(
+    "condition",
+    [
+        {"any": [{"field": "hop_count", "op": "equals", "value": 1}]},
+        {},
+        {"field": None},
+        {"field": ""},
+        {"field": 1},
+    ],
+)
+def test_policy_engine_condition_without_valid_field_does_not_drop(group, condition):
+    engine = PolicyEngine(
+        {
+            "enabled": True,
+            "rules": [{"id": 2, "if": {group: [condition]}, "then": {"action": "drop"}}],
+        }
+    )
+
+    decision = engine.evaluate(_DummyPacket(), {"hop_count": 2})
+
+    assert decision.action == "allow"
     assert decision.matched is False
 
 
