@@ -117,7 +117,7 @@ def hear(daemon, packet):
 
 def test_the_types_the_firmware_handles_once_are_all_named():
     # Two handler classes carry the PATH number, which once hid that RESPONSE was missing.
-    assert packet_router._FIRST_COPY_ONLY_TYPES == {
+    assert packet_router.FIRST_COPY_ONLY_TYPES == {
         PAYLOAD_TYPE_REQ,
         PAYLOAD_TYPE_RESPONSE,
         PAYLOAD_TYPE_TXT_MSG,
@@ -339,7 +339,7 @@ async def test_real_engine_a_packet_for_someone_else_is_still_relayed_once():
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("owned", [True, False], ids=["local", "forward"])
-@pytest.mark.parametrize("kind", sorted(packet_router._FIRST_COPY_ONLY_TYPES))
+@pytest.mark.parametrize("kind", sorted(packet_router.FIRST_COPY_ONLY_TYPES))
 async def test_pending_copy_alone_decides_forwarding(owned, kind):
     """A repeat must never reach the radio while the original awaits authentication."""
     bridge = a_bridge()
@@ -561,3 +561,78 @@ async def test_failed_tx_keeps_original_and_releases_duplicates_before_tx_comple
     assert engine.flood_dup_count == 1
     assert engine.dropped_count == 2
     assert not engine._pending_packets
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("dedupe", [False, True])
+@pytest.mark.parametrize("arrival", ["pending", "settled", "expired"])
+@pytest.mark.parametrize("case", ["consumed", "forwarded", "hop_limit"])
+async def test_dispatcher_to_companion_accounts_for_each_path_once(dedupe, arrival, case):
+    """Feed wire bytes through the actual fallback queue and read CMD_GET_STATS."""
+    import struct
+
+    from repeater.companion.frame_server import CompanionFrameServer
+    from repeater.main import RepeaterDaemon
+
+    bridge = a_bridge()
+    node = RealNode({COMPANION: bridge})
+    node.radio.crc_error_count = 7
+    node.engine.max_flood_hops = 2
+    daemon = RepeaterDaemon(CONFIG, radio=node.radio)
+    daemon.companion_bridges = {COMPANION: bridge}
+    daemon.repeater_handler = node.engine
+    daemon.router = PacketRouter(daemon)
+    dispatcher = daemon.dispatcher = node.engine.dispatcher
+    dispatcher.dedupe_enabled = dedupe
+    daemon._register_duplicate_logging_hook(dedupe)
+    dispatcher.register_fallback_handler(daemon._router_callback)
+    raw = MagicMock()
+    dispatcher.add_raw_rx_subscriber(raw)
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def authenticate(packet):
+        entered.set()
+        await release.wait()
+        return HandlerResult.consumed() if case == "consumed" else HandlerResult.not_for_us()
+
+    async def receive(path):
+        data = bytes(a_packet(kind=PAYLOAD_TYPE_PATH, path=path).write_to())
+        await dispatcher._process_received_packet(data, -80, 5.0)
+
+    async def idle():
+        while not daemon.router.queue.empty() or daemon.router._in_flight:
+            await asyncio.sleep(0.001)
+
+    bridge.process_received_packet.side_effect = authenticate
+    await daemon.router.start()
+    try:
+        await receive(b"\xaa\xbb" if case == "hop_limit" else b"\xaa")
+        await asyncio.wait_for(entered.wait(), 1)
+        if arrival != "pending":
+            release.set()
+            await asyncio.wait_for(idle(), 2)
+        if arrival == "expired":
+            dispatcher.packet_filter.window_seconds = 0
+        await receive(b"")
+        if arrival == "pending":
+            await asyncio.sleep(0)
+            assert daemon.router._in_flight == 2
+            assert not node.radio.frames
+        release.set()
+        await asyncio.wait_for(idle(), 2)
+    finally:
+        release.set()
+        await daemon.router.stop()
+
+    tx = int(case != "consumed")
+    assert len(node.radio.frames) == tx
+    bridge.process_received_packet.assert_awaited_once()
+    assert raw.call_count == len(node.stored()) == 2
+    assert node.engine.flood_dup_count == int(case != "hop_limit")
+    assert node.engine.dropped_count == 1
+    server = CompanionFrameServer(bridge, "01", stats_getter=daemon._get_companion_stats)
+    server._write_queue = asyncio.Queue()
+    await server._handle_cmd(bytes([56, 2]))
+    assert server._write_queue.get_nowait() == struct.pack(
+        "<cHBB7I", b">", 30, 24, 2, 2, tx, tx, 0, 2, 0, 7
+    )

@@ -119,16 +119,25 @@ def test_get_stats_includes_public_key_gps_sensors_and_radio_state():
 
 def test_register_duplicate_logging_hook_only_when_dispatcher_dedup_enabled():
     daemon = RepeaterDaemon(_base_config(), radio=object())
-    dispatcher = SimpleNamespace(add_raw_packet_subscriber=MagicMock())
+    from repeater.packet_router import FIRST_COPY_ONLY_TYPES
+
+    dispatcher = SimpleNamespace(set_duplicate_handler=MagicMock())
     daemon.dispatcher = dispatcher
-
     daemon._register_duplicate_logging_hook(False)
-    dispatcher.add_raw_packet_subscriber.assert_not_called()
-
+    dispatcher.set_duplicate_handler.assert_not_called()
     daemon._register_duplicate_logging_hook(True)
-    dispatcher.add_raw_packet_subscriber.assert_called_once_with(
-        daemon._on_raw_packet_for_dedup_logging
+    dispatcher.set_duplicate_handler.assert_called_once_with(
+        daemon._on_dispatcher_duplicate, delegated_rx_types=FIRST_COPY_ONLY_TYPES
     )
+
+
+def test_legacy_dispatcher_keeps_filtering_without_predicting_drops(caplog):
+    daemon = RepeaterDaemon(_base_config(), radio=object())
+    daemon.dispatcher = SimpleNamespace(dedupe_enabled=True, add_raw_packet_subscriber=MagicMock())
+    daemon._register_duplicate_logging_hook(True)
+    assert daemon.dispatcher.dedupe_enabled
+    daemon.dispatcher.add_raw_packet_subscriber.assert_not_called()
+    assert "Upgrade openhop_core" in caplog.text
 
 
 def test_detect_container_from_proc_env_and_fallback_path():
@@ -207,15 +216,11 @@ async def test_raw_rx_and_duplicate_logging_hooks():
     fs_other.push_rx_raw.assert_called_once()
     daemon.companion_frame_servers = [fs_ok, fs_fail]
 
-    engine = SimpleNamespace(
-        is_duplicate=MagicMock(side_effect=[False, True]),
-        record_duplicate=MagicMock(),
-    )
+    engine = SimpleNamespace(record_duplicate=MagicMock())
     daemon.repeater_handler = engine
 
     pkt = SimpleNamespace(_rssi=-77, _snr=1.5)
-    daemon._on_raw_packet_for_dedup_logging(pkt, b"", {})
-    daemon._on_raw_packet_for_dedup_logging(pkt, b"", {})
+    daemon._on_dispatcher_duplicate(pkt)
     engine.record_duplicate.assert_called_once_with(pkt, rssi=-77, snr=1.5)
 
 

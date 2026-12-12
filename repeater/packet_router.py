@@ -130,7 +130,7 @@ def _drop_reason_from_recent_packets(handler, packet) -> str | None:
 # here was handled again when a neighbour relayed it back: a hosted room's own post reached
 # the companion hosted beside it a second time, and the route that companion answered with
 # replaced the direct one, so the room's later posts depended on that neighbour.
-_FIRST_COPY_ONLY_TYPES = frozenset(
+FIRST_COPY_ONLY_TYPES = frozenset(
     {
         ProtocolRequestHandler.payload_type(),  # REQ
         LoginResponseHandler.payload_type(),  # RESPONSE
@@ -655,7 +655,7 @@ class PacketRouter:
         engine = self.daemon.repeater_handler
         if (
             engine is not None
-            and packet.get_payload_type() in _FIRST_COPY_ONLY_TYPES
+            and packet.get_payload_type() in FIRST_COPY_ONLY_TYPES
             and not getattr(packet, "_injected_for_tx", False)
         ):
             async with engine.claim_packet(packet) as key:
