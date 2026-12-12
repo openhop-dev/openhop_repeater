@@ -2,6 +2,7 @@
 
 import json
 import urllib.error
+import urllib.request
 from email.message import Message
 from http.client import IncompleteRead
 from io import BytesIO
@@ -156,6 +157,12 @@ def test_read_only_companion_endpoints_with_same_auth_and_active_bank(modem):
         r.get_method() == "GET" and r.get_header("Authorization") == auth and 0 < t <= 2
         for r, t in calls
     )
+    # Credentials must be sent to the configured modem, never forwarded on redirect.
+    for request, _ in calls:
+        redirected = urllib.request.HTTPRedirectHandler().redirect_request(
+            request, None, 302, "Found", {}, "https://other.invalid/"
+        )
+        assert not redirected.has_header("Authorization")
     assert reading["data"]["modem:/tcp-ports/supported"] is True
     assert reading["data"]["modem:/radios/1/tcp_port"] == 6317
     assert reading["data"]["modem:/radios/1/counters/tx_packets"] == 1
