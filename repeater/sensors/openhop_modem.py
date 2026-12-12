@@ -2,12 +2,16 @@ from __future__ import annotations
 
 import base64
 import json
+import re
+import time
 import urllib.error
 import urllib.request
+from http.client import HTTPException
 from typing import Any, Dict, Optional
 from urllib.parse import urljoin, urlparse
 
 from .base import SensorBase
+from .modem_radios import RadioMetrics, index_radios, supplement_radios, validate_bank
 from .modem_stats_discovery import ModemDiscovery
 from .registry import SensorRegistry
 
@@ -126,10 +130,11 @@ class OpenHopModemSensor(SensorBase):
             # Invalid controls are ignored, reverting to the conservative policy.
             self.log.warning("Invalid modem discovery policy; using default selection")
             self.discovery = ModemDiscovery()
+        self.radio_metrics = RadioMetrics(self.discovery._excluded)
         self._metrics: list[dict[str, Any]] = []
 
     def _reading_metrics(self, ok: bool) -> list[dict[str, Any]]:
-        return self._metrics if ok else self.discovery.failed()
+        return self._metrics if ok else self.discovery.failed() + self.radio_metrics.failed()
 
     def _build_url(self) -> str:
         base_url = self.settings.get("base_url")
@@ -160,36 +165,65 @@ class OpenHopModemSensor(SensorBase):
             raise ValueError("openhop_modem URL must include a host")
         return url
 
-    def _read(self) -> Dict[str, Any]:
-        request = urllib.request.Request(self.url, headers={"Accept": "application/json"})
+    def _fetch(self, url: str, timeout: float, limit: int) -> Any:
+        request = urllib.request.Request(url, headers={"Accept": "application/json"})
         if self.password not in (None, ""):
             raw = f"{self.username}:{self.password}".encode("utf-8")
-            request.add_header("Authorization", "Basic " + base64.b64encode(raw).decode("ascii"))
+            request.add_unredirected_header(
+                "Authorization", "Basic " + base64.b64encode(raw).decode("ascii")
+            )
 
         try:
-            with urllib.request.urlopen(request, timeout=self.timeout_seconds) as response:  # nosec B310
+            with urllib.request.urlopen(request, timeout=timeout) as response:  # nosec B310
                 status = int(getattr(response, "status", 200) or 200)
-                body = response.read(128 * 1024 + 1)
+                body = response.read(limit + 1)
         except urllib.error.HTTPError as exc:
             raise RuntimeError(f"openHop Modem HTTP {exc.code}") from None
-        except urllib.error.URLError:
+        except (OSError, HTTPException):
             raise RuntimeError("openHop Modem request failed") from None
 
         if status < 200 or status >= 300:
             raise RuntimeError(f"openHop Modem HTTP {status}")
-        if len(body) > 128 * 1024:
+        if len(body) > limit:
             raise RuntimeError("openHop Modem response too large")
 
         try:
-            payload = json.loads(body.decode("utf-8"), parse_constant=lambda _value: None)
+            return json.loads(body.decode("utf-8"), parse_constant=lambda _value: None)
         except Exception as exc:
             raise RuntimeError("openHop Modem response was not valid JSON") from exc
+
+    def _optional(self, path: str, deadline: float, limit: int) -> Any:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return None
+        try:
+            return self._fetch(urljoin(self.url, path), remaining, limit)
+        except (OSError, RuntimeError, ValueError):
+            # A missing endpoint or transient error must not discard a good stats read.
+            return None
+
+    def _read(self) -> Dict[str, Any]:
+        deadline = time.monotonic() + self.timeout_seconds
+        payload = self._fetch(self.url, self.timeout_seconds, 128 * 1024)
         if not isinstance(payload, dict):
             raise RuntimeError("openHop Modem response was not a JSON object")
 
         data = self._normalize_payload(payload)
         discovered, self._metrics = self.discovery.select(payload)
         data.update(discovered)
+        slots = index_radios(payload.get("radios"))
+        bank = None
+        parsed = urlparse(self.url)
+        # Older single-radio builds and custom/proxied stats URLs need no probes.
+        version = re.match(r"^v?(\d{1,4})\.(\d{1,4})\.", str(data.get("system_firmware", "")))
+        modern = version and tuple(map(int, version.groups())) >= (1, 5)
+        standard = parsed.path == "/api/stats" and not (
+            parsed.params or parsed.query or parsed.fragment
+        )
+        if standard and (slots or modern):
+            slots = supplement_radios(slots, self._optional("/api/radios", deadline, 16 * 1024))
+            bank = validate_bank(self._optional("/api/tcp-ports", deadline, 1024), slots)
+        self._metrics.extend(self.radio_metrics.project(slots, bank, data))
         return data
 
     def _normalize_payload(self, payload: Dict[str, Any]) -> Dict[str, Any]:

@@ -559,3 +559,61 @@ def test_live_config_update_reresolves_the_default_scope(tmp_path):
     cm.live_update_daemon(["mesh"])
 
     assert daemon.dispatcher.default_flood_transport_key == get_auto_key_for("#usa")
+
+
+@pytest.mark.asyncio
+async def test_locally_injected_scoped_request_records_its_region():
+    """A co-hosted companion's scoped REQ never crosses dispatcher RX, so the
+    router captures its region, as firmware's onRecvPacket does for RF."""
+    from unittest.mock import AsyncMock
+
+    from repeater.packet_router import PacketRouter
+    from repeater.telemetry_subscriptions import handle_subscribe
+
+    rm = build_region_map(
+        {},
+        _FakeHandler(
+            [
+                {
+                    "id": 1,
+                    "name": "#washington",
+                    "flood_policy": "allow",
+                    "transport_key": _b64key("#washington"),
+                    "parent_id": None,
+                },
+                {
+                    "id": 2,
+                    "name": "#oregon",
+                    "flood_policy": "allow",
+                    "transport_key": _b64key("#oregon"),
+                    "parent_id": None,
+                },
+            ]
+        ),
+    )
+    daemon = MagicMock()
+    daemon.repeater_handler = AsyncMock(return_value=True)
+    daemon._on_raw_rx_for_companions = None
+    daemon.dispatcher = SimpleNamespace(region_map=rm)
+    router = PacketRouter(daemon)
+
+    pkt = _scoped_flood(get_auto_key_for("#washington"))
+    assert await router.inject_packet(pkt, origin_hash="0x85")
+    assert pkt._recv_region_entry is not None
+    assert pkt._recv_region_entry.name == "#washington"
+
+    oregon = next(r for r in rm.regions if r.name == "#oregon")
+    from openhop_core import LocalIdentity
+    from openhop_core.protocol import Identity
+
+    from repeater.handler_helpers.acl import PERM_ACL_ADMIN, ClientInfo
+
+    client = ClientInfo(Identity(LocalIdentity().get_public_key()), PERM_ACL_ADMIN)
+    reply = handle_subscribe(
+        client,
+        b"TAG!" + (600).to_bytes(2, "little") + b"\x00\x03" + b"\x01\x02\x01",
+        pkt,
+        default_region_fn=lambda: oregon,
+    )
+    assert reply[4:] == b"#washington"
+    assert client.telem_scope_region_id == 1

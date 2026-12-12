@@ -208,7 +208,7 @@
       "name": "NebraHat-2W",
       "bus_id": 0,
       "cs_id": 0,
-      "cs_pin": 8,
+      "cs_pin": -1,
       "reset_pin": 18,
       "busy_pin": 4,
       "irq_pin": 22,

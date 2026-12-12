@@ -1,5 +1,4 @@
 import io
-import subprocess
 from unittest.mock import MagicMock
 
 import pytest
@@ -146,38 +145,41 @@ def test_restart_scheduler_launch_errors(monkeypatch, error, expected):
     assert expected in message
 
 
-def test_ensure_plugin_manager_service_runs_sudo_bootstrap(monkeypatch):
-    monkeypatch.setattr(su, "is_container", lambda: False)
-    monkeypatch.setattr(su, "is_buildroot", lambda: False)
-    monkeypatch.setattr(su.os, "geteuid", lambda: 1000)
-    monkeypatch.setattr(
-        su.os.path, "isfile", lambda p: p == "/opt/openhop_repeater/venv/bin/python"
-    )
-    monkeypatch.setattr(
-        su.shutil, "which", lambda name: "/usr/bin/sudo" if name == "sudo" else None
-    )
+def test_start_http_server_lazily_initializes_from_daemon(monkeypatch):
+    monkeypatch.setattr(su, "_is_cherrypy_engine_running", lambda: False)
+    started = []
 
-    calls = []
+    class FakeDaemon:
+        def __init__(self):
+            self.http_server = None
+            self.ensure_calls = 0
 
-    def _run(cmd, **kwargs):
-        calls.append(cmd)
-        if cmd[:3] == ["/usr/bin/sudo", "--non-interactive", "/bin/systemctl"] and cmd[3:5] == [
-            "is-active",
-            "--quiet",
-        ]:
-            return subprocess.CompletedProcess(args=cmd, returncode=1, stdout="", stderr="")
-        return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="ok", stderr="")
+        def ensure_http_server(self):
+            self.ensure_calls += 1
+            self.http_server = MagicMock()
+            self.http_server.start.side_effect = lambda: started.append(True)
+            return self.http_server
 
-    monkeypatch.setattr(su.subprocess, "run", _run)
-
-    ok, msg = su.ensure_plugin_manager_service()
+    daemon = FakeDaemon()
+    ok, msg = su.start_http_server(daemon)
     assert ok is True
-    assert msg == "Plugin-manager service is installed and active"
-    install_call = next(
-        call
-        for call in calls
-        if call[:3] == ["/usr/bin/sudo", "--non-interactive", "/usr/bin/install"]
-    )
-    assert install_call[:3] == ["/usr/bin/sudo", "--non-interactive", "/usr/bin/install"]
-    assert install_call[-1] == "/etc/systemd/system/openhop-plugin-manager.service"
-    assert calls[-1][:3] == ["/usr/bin/sudo", "--non-interactive", "/bin/systemctl"]
+    assert msg == "HTTP server started"
+    assert daemon.ensure_calls == 1
+    assert started == [True]
+
+
+def test_start_http_server_handles_lazy_init_failure_and_missing_hook(monkeypatch):
+    monkeypatch.setattr(su, "_is_cherrypy_engine_running", lambda: False)
+
+    stub = MagicMock(spec=["http_server"])
+    stub.http_server = None
+    ok, msg = su.start_http_server(stub)
+    assert ok is False
+    assert msg == "HTTP server not initialized"
+
+    failing = MagicMock()
+    failing.http_server = None
+    failing.ensure_http_server.side_effect = RuntimeError("init boom")
+    ok, msg = su.start_http_server(failing)
+    assert ok is False
+    assert "Failed to initialize HTTP server: init boom" in msg

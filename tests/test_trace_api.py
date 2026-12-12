@@ -1,3 +1,5 @@
+import asyncio
+import copy
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
@@ -133,3 +135,85 @@ async def test_overheard_intermediate_hop_does_not_complete_trace():
 
     assert not event.is_set()
     assert helper.pending_pings[tag]["result"] is None
+
+
+def _ping_api(monkeypatch, mode, respond):
+    identity = _Identity()
+    helper = TraceHelper(local_hash=0x42, local_identity=identity, repeater_handler=None)
+    observed = []
+
+    async def receive(packet, path):
+        received = copy.deepcopy(packet)
+        received.path = bytearray(path)
+        received.path_len = len(path)
+        received._rssi = -24
+        received._snr = 20
+        await helper.process_trace_packet(received)
+        observed.append(next(iter(helper.pending_pings.values()))["event"].is_set())
+
+    async def inject(packet):
+        # Another local radio hears our unmodified outgoing request.
+        await receive(packet, b"")
+        if respond:
+            wrong_route = copy.deepcopy(packet)
+            wrong_route.payload[-1] ^= 0xFF
+            await receive(wrong_route, b"\x14")
+            # The target returned the request with its SNR appended.
+            await receive(packet, b"\x14")
+        return True
+
+    def submit(coro, loop):
+        return SimpleNamespace(result=lambda timeout: asyncio.run(coro))
+
+    monkeypatch.setattr(asyncio, "run_coroutine_threadsafe", submit)
+    api = _make_api({"mesh": {"path_hash_mode": mode}})
+    api.event_loop = object()
+    api.daemon_instance = SimpleNamespace(
+        local_identity=identity,
+        trace_helper=helper,
+        router=SimpleNamespace(inject_packet=inject),
+    )
+    return api, helper, observed
+
+
+@pytest.mark.parametrize("mode,target", [(0, "c3"), (1, "c3d4")])
+def test_neighbor_ping_times_out_on_overheard_request(post_request, monkeypatch, mode, target):
+    post_request.json = {"target_id": target, "timeout": 1}
+    api, helper, observed = _ping_api(monkeypatch, mode, respond=False)
+
+    result = api.ping_neighbor()
+
+    assert result["success"] is False
+    assert "timeout" in result["error"].lower()
+    assert observed == [False]
+    assert helper.pending_pings == {}
+
+
+@pytest.mark.parametrize("mode,target,local", [(0, "c3", "42"), (1, "c3d4", "4200")])
+def test_neighbor_ping_accepts_only_matching_returned_trace(
+    post_request, monkeypatch, mode, target, local
+):
+    post_request.json = {"target_id": target, "timeout": 1}
+    api, helper, observed = _ping_api(monkeypatch, mode, respond=True)
+
+    result = api.ping_neighbor()
+
+    assert result["success"] is True
+    assert result["data"]["target_id"] == "0x" + target
+    assert result["data"]["path"] == ["0x" + target, "0x" + local]
+    assert observed == [False, False, True]
+    assert helper.pending_pings == {}
+
+
+def test_neighbor_ping_rejects_unsupported_three_byte_trace_without_sending(
+    post_request, monkeypatch
+):
+    post_request.json = {"target_id": "c3d4e5", "timeout": 1}
+    api, helper, observed = _ping_api(monkeypatch, 2, respond=True)
+
+    result = api.ping_neighbor()
+
+    assert result["success"] is False
+    assert "1- or 2-byte" in result["error"]
+    assert observed == []
+    assert helper.pending_pings == {}

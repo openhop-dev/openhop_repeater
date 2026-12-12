@@ -1,11 +1,11 @@
 import asyncio
+import copy
 import hashlib
 import json
 import logging
 import os
 import re
 import ssl
-import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -21,7 +21,9 @@ except ImportError:
     mqtt = None
 
 from repeater import __version__
+from repeater.config_manager import _CONFIG_WRITE_LOCK, ConfigManager
 from repeater.policy_engine import PolicyEngine, SUPPORTED_ACTIONS, default_policy_engine_config
+from repeater.radio_pending import RADIO_CONFIG_KEYS, pending_radio_configuration
 from repeater.service_utils import restart_service
 
 logger = logging.getLogger("GlassHandler")
@@ -281,8 +283,8 @@ class GlassHandler:
         uptime_seconds = int(stats.get("uptime_seconds", 0))
         if uptime_seconds <= 0:
             repeater_handler = getattr(self.daemon_instance, "repeater_handler", None)
-            if repeater_handler and getattr(repeater_handler, "start_time", None):
-                uptime_seconds = max(0, int(time.time() - repeater_handler.start_time))
+            if repeater_handler is not None:
+                uptime_seconds = max(0, int(getattr(repeater_handler, "uptime_seconds", 0)))
 
         tx_total = int(stats.get("sent_flood_count", 0)) + int(stats.get("sent_direct_count", 0))
         if tx_total <= 0:
@@ -682,17 +684,52 @@ class GlassHandler:
         sections = list(updates_to_apply.keys())
 
         if merge_mode == "replace":
+            if self.config_manager:
+                with _CONFIG_WRITE_LOCK:
+                    mgr_path = getattr(self.config_manager, "config_path", None)
+                    if (
+                        isinstance(mgr_path, (str, os.PathLike))
+                        and pending_radio_configuration(mgr_path) is not None
+                        and set(updates_to_apply).intersection(RADIO_CONFIG_KEYS)
+                    ):
+                        return False, "Apply or restore pending radio configuration first"
+                    previous = {
+                        section: copy.deepcopy(self.config[section])
+                        for section in updates_to_apply
+                        if section in self.config
+                    }
+                    missing = [
+                        section for section in updates_to_apply if section not in self.config
+                    ]
+                    for section, value in updates_to_apply.items():
+                        self.config[section] = copy.deepcopy(value)
+                    saved = False
+                    try:
+                        if isinstance(self.config_manager, ConfigManager):
+                            saved = bool(self.config_manager.save_to_file(sections=sections))
+                        else:
+                            saved = bool(self.config_manager.save_to_file())
+                    finally:
+                        if not saved:
+                            for section, value in previous.items():
+                                self.config[section] = value
+                            for section in missing:
+                                self.config.pop(section, None)
+                    if not saved:
+                        return False, "Failed to persist replace update"
+                    live_updated = self.config_manager.live_update_daemon(sections)
+                    if "glass" in sections:
+                        self._reload_runtime_settings()
+                        self._sync_mqtt_publisher()
+                    return (
+                        bool(live_updated),
+                        "Config replaced" if live_updated else "Failed to persist replace update",
+                    )
             for section, value in updates_to_apply.items():
                 self.config[section] = value
-            if self.config_manager:
-                saved = self.config_manager.save_to_file()
-                live_updated = self.config_manager.live_update_daemon(sections)
-                return (
-                    bool(saved and live_updated),
-                    "Config replaced"
-                    if saved and live_updated
-                    else "Failed to persist replace update",
-                )
+            if "glass" in sections:
+                self._reload_runtime_settings()
+                self._sync_mqtt_publisher()
             return True, "Config replaced"
 
         # patch mode

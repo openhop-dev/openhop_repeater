@@ -1,5 +1,8 @@
+import heapq
+import math
 import threading
 import time
+from itertools import islice
 from dataclasses import dataclass, field
 from typing import Iterable, Optional, Tuple
 
@@ -332,6 +335,78 @@ class NeighbourLinkTracker:
                 }
             )
         return entries
+
+    def get_monitoring_links(
+        self,
+        *,
+        active_within_seconds=90,
+        limit=50,
+        work_budget=4096,
+        max_radios=16,
+    ) -> dict:
+        """Bounded top-N cached observations, without expiry writes or reachability claims."""
+        limit = max(1, min(int(limit), 1000))
+        work_budget = max(1, min(int(work_budget), 4096))
+        max_radios = max(1, min(int(max_radios), 16))
+        active_window = float(active_within_seconds)
+        if not math.isfinite(active_window) or active_window < 0:
+            raise ValueError("invalid observation window")
+        now = time.monotonic()
+        fields = (
+            "sample_count",
+            "duplicate_sample_count",
+            "first_seen",
+            "last_seen",
+            "last_rssi",
+            "last_snr",
+            "last_score",
+            "ewma_rssi",
+            "ewma_snr",
+            "ewma_score",
+            "best_score",
+            "worst_score",
+        )
+
+        def observation(stats):
+            item = {}
+            for key in fields:
+                value = getattr(stats, key)
+                if type(value) in (int, float) and math.isfinite(value):
+                    item[key] = value
+            age = max(0.0, now - stats.last_seen_monotonic)
+            item.update(age_seconds=age, active=age <= active_window)
+            return item
+
+        if not self._neighbour_links_lock.acquire(timeout=0.05):
+            raise TimeoutError("neighbour cache busy")
+        try:
+            count = len(self._neighbour_links)
+            # nlargest uses O(limit) retained references, not a full sorted copy.
+            selected = heapq.nlargest(
+                limit,
+                islice(self._neighbour_links.values(), work_budget),
+                key=lambda link: (link.last_seen_monotonic, link.path_hash_size, link.peer_hash),
+            )
+            complete = count <= work_budget
+            truncated = not complete or count > limit
+            links = []
+            for link in selected:
+                if not isinstance(link.peer_hash, str) or len(link.peer_hash) > 64:
+                    truncated = True
+                    continue
+                item = observation(link)
+                item.update(peer_hash=link.peer_hash, path_hash_size=link.path_hash_size)
+                radios = []
+                for radio_id, stats in islice(link.radios.items(), max_radios):
+                    radio = observation(stats)
+                    radio["radio_id"] = str(radio_id)[:128]
+                    radios.append(radio)
+                truncated |= len(link.radios) > max_radios
+                item["radios"] = radios
+                links.append(item)
+        finally:
+            self._neighbour_links_lock.release()
+        return {"links": links, "selection_complete": complete, "truncated": truncated}
 
     def snapshot(
         self,

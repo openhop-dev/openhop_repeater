@@ -73,11 +73,18 @@ determine_package_source() {
 
 build_package_requirement() {
     local package_source=$1
+    # [hardware] also carries MCP for older WebUI updaters. The Linux base
+    # dependency already selects Core hardware, so omit extras for SDK-free use.
+    local suffix=""
+
+    if [[ "${OPENHOP_INSTALL_MCP:-1}" == "1" ]]; then
+        suffix="[hardware,mcp]"
+    fi
 
     if [[ "$package_source" == git+* ]]; then
-        printf '%s\n' "${PACKAGE_DIST_NAME}[hardware] @ ${package_source}"
+        printf '%s\n' "${PACKAGE_DIST_NAME}${suffix} @ ${package_source}"
     else
-        printf '%s\n' "${package_source}[hardware]"
+        printf '%s\n' "${package_source}${suffix}"
     fi
 }
 
@@ -205,6 +212,15 @@ migrate_legacy_paths() {
     migrate_one_path "$LEGACY_PYMC_LOG_DIR" "$LOG_DIR" "log"
     migrate_one_path "$LEGACY_PYMC_DATA_DIR" "$DATA_DIR" "data"
     migrate_one_path "$LEGACY_PYMC_INSTALL_DIR" "$INSTALL_DIR" "install"
+}
+
+ensure_service_account() {
+    if ! getent group "$SERVICE_USER" >/dev/null 2>&1; then
+        groupadd --system "$SERVICE_USER" || return 1
+    fi
+    if ! id "$SERVICE_USER" &>/dev/null; then
+        useradd --system --gid "$SERVICE_USER" --home "$DATA_DIR" --shell /sbin/nologin "$SERVICE_USER" || return 1
+    fi
 }
 
 ensure_service_user_home() {
@@ -629,9 +645,7 @@ install_repeater() {
     echo ""
     
     echo ">>> Creating service user..."
-    if ! id "$SERVICE_USER" &>/dev/null; then
-        useradd --system --home "$DATA_DIR" --shell /sbin/nologin "$SERVICE_USER"
-    fi
+    ensure_service_account || return 1
     ensure_service_user_home
 
     disable_legacy_services
@@ -865,7 +879,7 @@ fi
 if "$VENV_PYTHON" -I -m pip install \
     --upgrade \
     --no-cache-dir \
-    "openhop_repeater[hardware] @ git+https://github.com/openhop-dev/openhop_repeater.git@${CHANNEL}"; then
+    "openhop_repeater[hardware,mcp] @ git+https://github.com/openhop-dev/openhop_repeater.git@${CHANNEL}"; then
     # Use the just-installed distribution, never a caller checkout or cwd.
     PLUGIN_UNIT=$("$VENV_PYTHON" -I -c 'from importlib.metadata import distribution; print(distribution("openhop_repeater").locate_file("repeater/plugins/openhop-plugin-manager.service"))')
     if [[ -f "$PLUGIN_UNIT" ]]; then
@@ -1191,6 +1205,7 @@ upgrade_repeater() {
 
     echo "[2/9] Ensuring required directories..."
     mkdir -p "$INSTALL_DIR" "$CONFIG_DIR" "$LOG_DIR" "$DATA_DIR"
+    ensure_service_account || return 1
     ensure_service_user_home
 
     echo "[3/9] Backing up configuration..."
@@ -1415,7 +1430,7 @@ fi
 if "$VENV_PYTHON" -I -m pip install \
     --upgrade \
     --no-cache-dir \
-    "openhop_repeater[hardware] @ git+https://github.com/openhop-dev/openhop_repeater.git@${CHANNEL}"; then
+    "openhop_repeater[hardware,mcp] @ git+https://github.com/openhop-dev/openhop_repeater.git@${CHANNEL}"; then
     # Use the just-installed distribution, never a caller checkout or cwd.
     PLUGIN_UNIT=$("$VENV_PYTHON" -I -c 'from importlib.metadata import distribution; print(distribution("openhop_repeater").locate_file("repeater/plugins/openhop-plugin-manager.service"))')
     if [[ -f "$PLUGIN_UNIT" ]]; then

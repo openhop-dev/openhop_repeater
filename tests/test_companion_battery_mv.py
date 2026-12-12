@@ -15,6 +15,7 @@ from openhop_core.companion.constants import (
     RESP_CODE_BATT_AND_STORAGE,
 )
 
+from repeater.handler_helpers.protocol_request import ProtocolRequestHelper
 from repeater.main import RepeaterDaemon
 
 
@@ -54,6 +55,56 @@ def test_reads_battery_voltage_mv():
 def test_derives_millivolts_from_volts():
     daemon = _daemon([_reading("modem", {"battery_voltage_v": 3.72})])
     assert daemon._companion_battery_mv() == 3720
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "readings, expected_mv",
+    [
+        (
+            [
+                _reading("ina219", {"bus_voltage_v": 12.46}),
+                _reading("victron", {"battery_voltage_v": 13.1}),
+            ],
+            13100,
+        ),
+        ([_reading("ina219", {"bus_voltage_v": 12.46})], 12460),
+        ([_reading("modem", {"battery_voltage_mv": 4213})], 4213),
+        ([_reading("victron", {"battery_voltage_v": 3.72})], 3720),
+        (
+            [
+                _reading("invalid", {"battery_voltage_mv": float("nan")}),
+                _reading("ina219", {"bus_voltage_v": 12.46}),
+            ],
+            12460,
+        ),
+    ],
+    ids=["battery-before-earlier-bus", "bus-only", "millivolts", "volts", "invalid-battery"],
+)
+async def test_remote_and_companion_frames_choose_the_same_voltage(readings, expected_mv):
+    from openhop_core.protocol.cayenne_lpp import TELEM_CHANNEL_SELF, encode_voltage
+
+    from repeater.companion.frame_server import CompanionFrameServer
+
+    daemon = _daemon(readings)
+    helper = ProtocolRequestHelper(identity_manager=None, sensor_manager=daemon.sensor_manager)
+    remote_status = helper._handle_get_status(None, 0, b"")
+    assert struct.unpack_from("<H", remote_status)[0] == expected_mv
+
+    guest = SimpleNamespace(is_guest=lambda: True)
+    assert helper._handle_get_telemetry(guest, 0, b"") == encode_voltage(
+        TELEM_CHANNEL_SELF, expected_mv / 1000
+    )
+
+    server = CompanionFrameServer(
+        bridge=SimpleNamespace(), companion_hash="test", batt_getter=daemon._companion_battery_mv
+    )
+    server._write_frame = MagicMock()
+    await server._handle_cmd(bytes([CMD_GET_BATT_AND_STORAGE]))
+    assert struct.unpack_from("<BH", server._write_frame.call_args.args[0]) == (
+        RESP_CODE_BATT_AND_STORAGE,
+        expected_mv,
+    )
 
 
 def test_skips_failed_and_batteryless_readings():

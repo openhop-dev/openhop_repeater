@@ -9,6 +9,7 @@ airtime duty-cycle, TX mode (forward/monitor/no_tx), and config reloading.
 import asyncio
 import base64
 import logging
+import struct
 import time
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -135,6 +136,48 @@ def _make_handler_with_hash(local_hash_bytes: bytes):
 def handler():
     """Create a RepeaterHandler with mocked external dependencies."""
     return _make_handler_with_hash(bytes([LOCAL_HASH]))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("wall_start,wall_now", [(1000, 1_700_000_000), (1_700_000_000, 1000)])
+async def test_uptime_reports_elapsed_time_after_wall_clock_correction(
+    monkeypatch, wall_start, wall_now
+):
+    from repeater.companion.constants import STATS_TYPE_CORE
+    from repeater.data_acquisition.storage_collector import StorageCollector
+    from repeater.handler_helpers.protocol_request import ProtocolRequestHelper
+    from repeater.main import RepeaterDaemon
+
+    clock = {"wall": wall_start, "monotonic": 500.0}
+    monkeypatch.setattr(time, "time", lambda: clock["wall"])
+    monkeypatch.setattr(time, "monotonic", lambda: clock["monotonic"])
+    engine = _make_handler_with_hash(bytes([LOCAL_HASH]))
+    engine.storage = None
+    clock.update(wall=wall_now, monotonic=620.25)
+
+    assert engine.start_time == wall_start
+    assert engine.get_stats()["uptime_seconds"] == 120.25
+    assert engine.get_monitoring_status()["uptime_seconds"] == 120.25
+    daemon = RepeaterDaemon(engine.config, radio=engine.dispatcher.radio)
+    daemon.repeater_handler = engine
+    assert (await daemon._get_companion_stats(STATS_TYPE_CORE))["uptime_secs"] == 120
+
+    remote = ProtocolRequestHelper(identity_manager=None, engine=engine)
+    assert struct.unpack_from("<I", remote._handle_get_status(None, 0, b""), 20)[0] == 120
+
+    # Exercise the MQTT and WebSocket producers without constructing storage or threads.
+    collector = StorageCollector.__new__(StorageCollector)
+    collector.repeater_handler = engine
+    collector.config = engine.config
+    collector.modem_status_getter = None
+    collector._last_noise_floor_dbm = None
+    collector.advert_stats_getter = None
+    collector._stats_broadcast_seq = 1  # This beat does not run SQL aggregates.
+    collector.websocket_broadcast_stats = MagicMock()
+    assert collector._get_live_stats()["uptime_secs"] == 120
+    collector._broadcast_stats_once()
+    payload = collector.websocket_broadcast_stats.call_args.args[0]
+    assert payload["system_stats"]["uptime_seconds"] == 120.25
 
 
 def _make_flood_packet(
@@ -1416,6 +1459,31 @@ class TestAirtimeIntegration:
         long_ = handler.airtime_mgr.calculate_airtime(200)
         assert long_ > short
 
+    def test_airtime_chart_charges_a_stored_packet_its_whole_frame(self, handler, tmp_path):
+        """The chart must agree with the duty-cycle meter, which counts the path too."""
+        from repeater.data_acquisition.sqlite_handler import SQLiteHandler
+
+        pkt = _make_transport_flood_packet(payload=bytes(40), path=bytes(6))
+        record = handler._build_packet_record(
+            pkt, pkt.get_payload_type(), pkt.get_route_type(), -90, 7.5, [], 1, None, None, None
+        )
+        storage = SQLiteHandler(tmp_path)
+        storage.store_packet(record)
+
+        radio = handler.radio_config
+        chart = storage.get_airtime_buckets(
+            record["timestamp"] - 60,
+            record["timestamp"] + 60,
+            sf=radio["spreading_factor"],
+            bw_hz=radio["bandwidth"],
+            cr=radio["coding_rate"],
+            preamble=radio["preamble_length"],
+        )
+
+        assert chart["buckets"][0]["rx_ms"] == pytest.approx(
+            handler.airtime_mgr.calculate_airtime(pkt.get_raw_length())
+        )
+
 
 # ===================================================================
 # 11. Config reload
@@ -1538,6 +1606,23 @@ class TestTransportForwarding:
 
 class TestStatistics:
     """RX/TX/dropped counters and recent_packets list."""
+
+    @pytest.mark.parametrize("actual", [18, 0, None])
+    def test_stats_reports_modem_power_without_changing_config(self, handler, actual):
+        handler.config["radio"]["tx_power"] = 22
+        handler.dispatcher.radio.tx_power = 22
+        handler.dispatcher.radio.tx_power_actual = actual
+
+        with patch.object(handler, "storage", None):
+            radio = handler.get_stats()["config"]["radio"]
+
+        assert radio["tx_power"] == 22
+        if actual is not None:
+            assert radio["tx_power_actual"] == actual
+        else:
+            assert "tx_power_actual" not in radio
+        assert handler.config["radio"]["tx_power"] == 22
+        assert "tx_power_actual" not in handler.config["radio"]
 
     def test_initial_counters_zero(self, handler):
         assert handler.rx_count == 0
@@ -2828,8 +2913,8 @@ class TestEngineTransmissionAndBackgroundLifecycle:
         pkt.header = ROUTE_TYPE_FLOOD | (0x01 << PH_TYPE_SHIFT)
         handler.storage.record_packet.side_effect = RuntimeError("db down")
         handler.record_packet_only(pkt, {"rssi": -70, "snr": 2.0})
-        # Storage failure should not append to recent list.
-        assert len(handler.recent_packets) == n_before
+        # The in-memory original still anchors later duplicates if storage fails.
+        assert len(handler.recent_packets) == n_before + 1
 
     def test_log_trace_record_updates_counters_even_if_storage_fails(self, handler):
         base_rx = handler.rx_count
@@ -3042,6 +3127,38 @@ class TestEngineRecordAndCleanupHelpers:
         base_index = dict(handler._recent_hash_index)
         handler._append_recent_packet({"timestamp": time.time()})
         assert dict(handler._recent_hash_index) == base_index
+
+    @pytest.mark.asyncio
+    async def test_relayed_packet_is_charted_as_heard_on_a_single_radio(self, tmp_path):
+        """Core names no ingress radio on a plain radio; the charts need one to count the RX."""
+        from repeater.config import build_radio_profiles
+        from repeater.data_acquisition.sqlite_handler import SQLiteHandler
+        from repeater.engine import RepeaterHandler
+
+        config = _make_config(radio_type="sx1262", radio={"frequency": 869618000})
+        with (
+            patch("repeater.engine.StorageCollector"),
+            patch("repeater.engine.RepeaterHandler._start_background_tasks"),
+        ):
+            handler = RepeaterHandler(
+                config, _make_dispatcher(), LOCAL_HASH, local_hash_bytes=bytes([LOCAL_HASH])
+            )
+        storage = SQLiteHandler(tmp_path)
+
+        relayed = _make_flood_packet(payload=bytes(40), path=bytes(3))
+        originated = _make_flood_packet(payload=bytes(range(40)))
+        with patch("repeater.engine.asyncio.sleep", new_callable=AsyncMock):
+            await handler(relayed, {"snr": 7.5, "rssi": -90})
+            storage.store_packet(handler.storage.record_packet.call_args.args[0])
+            await handler(originated, {}, local_transmission=True)
+            storage.store_packet(handler.storage.record_packet.call_args.args[0])
+
+        chart = storage.get_airtime_buckets(
+            0, time.time() + 60, radio_profiles=build_radio_profiles(config)
+        )
+        # One reception and two transmissions: the relay was heard, then sent;
+        # the packet this node originated was only sent.
+        assert (chart["rx_total"], chart["tx_total"]) == (1, 2)
 
     def test_cleanup_handles_storage_close_exception(self, handler):
         fake_task = MagicMock()

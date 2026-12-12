@@ -440,3 +440,37 @@ def test_malformed_radios_reports_its_own_problem_not_a_radio_count(cherrypy_ctx
     assert result["success"] is False
     assert "radios must be a list or null" in result["error"]
     assert "two radios" not in result["error"]
+
+
+def test_config_import_waits_for_the_config_write_lock(cherrypy_ctx):
+    """Another writer holding the lock never sees a half-imported config."""
+    import threading
+
+    from repeater.config_manager import _CONFIG_WRITE_LOCK
+
+    request, _ = cherrypy_ctx
+    request.method = "POST"
+    request.user = {"username": "admin", "auth_type": "jwt"}
+    api = _make_api({"repeater": {"security": {"admin_password": "set"}}})
+    request.json = {"config": {"repeater": {"node_name": "imported"}}}
+
+    holding, release = threading.Event(), threading.Event()
+
+    def writer():
+        with _CONFIG_WRITE_LOCK:
+            holding.set()
+            release.wait(5)
+
+    t = threading.Thread(target=writer)
+    t.start()
+    holding.wait(5)
+    result = {}
+    importer = threading.Thread(target=lambda: result.update(api.config_import()))
+    importer.start()
+    importer.join(0.3)
+    assert "node_name" not in api.config["repeater"]  # not merged while held
+    release.set()
+    importer.join(5)
+    t.join(5)
+    assert result.get("success") is True
+    assert api.config["repeater"]["node_name"] == "imported"

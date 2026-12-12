@@ -39,6 +39,7 @@ from repeater.neighbors_publisher import (
     build_neighbors_payload,
     normalize_interval_hours,
 )
+from repeater.packet_router import PacketRouter
 
 
 # ====================================================================
@@ -484,7 +485,7 @@ async def test_sweep_rereads_live_config():
 # ====================================================================
 # Router integration
 # ====================================================================
-class _StubRouter:
+class _StubRouter(PacketRouter):
     """Exercises the real PacketRouter RESPONSE branch against a stub daemon."""
 
     def __init__(self, scope_helper):
@@ -496,7 +497,7 @@ class _StubRouter:
             repeater_handler=None,
         )
 
-    async def _fan_out_to_bridges(self, packet, bridges, context=""):
+    async def _fan_out_to_bridges(self, packet, bridges, context="", on_authenticated=None):
         self.fanned_out.append((packet, dict(bridges), context))
         return (bool(bridges), False)
 
@@ -508,9 +509,7 @@ class _StubRouter:
 
 
 async def _route_response(router_stub, packet):
-    from repeater.packet_router import PacketRouter
-
-    return await PacketRouter._route_packet(router_stub, packet)
+    return await router_stub._route_packet(packet)
 
 
 @pytest.mark.asyncio
@@ -1947,7 +1946,7 @@ def test_query_neighbor_scopes_endpoint_without_a_publisher(monkeypatch):
     assert "not available" in out["error"]
 
 
-@pytest.mark.parametrize("name", ["query_neighbor_scopes"])
+@pytest.mark.parametrize("name", ["query_neighbor_scopes", "db_purge"])
 def test_json_body_endpoints_enable_the_json_in_tool(name):
     """cherrypy.request.json only exists when json_in is on for the handler.
 
