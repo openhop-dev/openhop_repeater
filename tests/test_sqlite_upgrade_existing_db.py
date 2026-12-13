@@ -154,13 +154,17 @@ def test_repairs_legacy_public_transport_keys_once(tmp_path, caplog):
         conn.execute("DELETE FROM migrations WHERE migration_name = 'repair_legacy_transport_keys'")
         # Model a legacy table that can contain NULL region names.
         schema = conn.execute(
-            "SELECT sql FROM sqlite_master WHERE name = 'transport_keys'"
+            "SELECT sql FROM durable.sqlite_master WHERE name = 'transport_keys'"
         ).fetchone()[0]
-        conn.execute("DROP TABLE transport_keys")
-        conn.execute(schema.replace("name TEXT NOT NULL UNIQUE", "name TEXT UNIQUE"))
+        conn.execute("DROP TABLE durable.transport_keys")
+        conn.execute(
+            schema.replace("name TEXT NOT NULL UNIQUE", "name TEXT UNIQUE").replace(
+                "CREATE TABLE ", "CREATE TABLE durable.", 1
+            )
+        )
         conn.executemany(
             """
-            INSERT INTO transport_keys (name, flood_policy, transport_key, created_at, updated_at)
+            INSERT INTO durable.transport_keys (name, flood_policy, transport_key, created_at, updated_at)
             VALUES (?, 'allow', ?, 1, 1)
             """,
             [
