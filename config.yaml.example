@@ -405,6 +405,9 @@ identities:
   # Room Server Identities
   # Each room server acts as a separate logical node on the mesh
   room_servers:
+    # With an admin password and no guest password, anonymous users can log in and post.
+    # Set guest_password to close anonymous posting. Existing anonymous read-write
+    # grants last until the client is removed or the service restarts.
     # Example room server configuration (commented out by default)
     # - name: "TestBBS"
     #   identity_key: "your_room_identity_key_hex_here"

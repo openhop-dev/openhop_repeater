@@ -860,6 +860,8 @@ class ACL:
                 if client is None:
                     return False, 0
                 if is_room_server and open_guest:
+                    # As in firmware, this grant lasts until the client is removed
+                    # or the service restarts, even if a guest password is set later.
                     client.permissions = PERM_ACL_READ_WRITE
                     logger.info("Blank password, no room password set: allowing read-write access")
                 else:
