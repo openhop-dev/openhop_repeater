@@ -382,6 +382,23 @@ def load_config(config_path: Optional[str] = None) -> Dict[str, Any]:
     return config
 
 
+def strip_file_backed_secrets(config_data: dict[str, Any]) -> dict[str, Any]:
+    """Remove file-backed secrets from a private candidate before it is written.
+
+    ``load_config()`` keeps the key it reads from ``repeater.identity_file`` in
+    memory as ``repeater.identity_key``. That key belongs in the file alone, so
+    a save must not copy it into ``config.yaml``. Callers pass a private
+    candidate; the running configuration is never modified here.
+    """
+    if not isinstance(config_data, dict):
+        return config_data
+
+    repeater = config_data.get("repeater")
+    if isinstance(repeater, dict) and repeater.get("identity_file"):
+        repeater.pop("identity_key", None)
+    return config_data
+
+
 def save_config(config_data: Dict[str, Any], config_path: Optional[str] = None) -> bool:
     """
     Save configuration to YAML file.
@@ -400,7 +417,7 @@ def save_config(config_data: Dict[str, Any], config_path: Optional[str] = None) 
         )
 
     try:
-        config_data = normalize_modem_config(config_data)
+        config_data = strip_file_backed_secrets(normalize_modem_config(config_data))
         # Create backup of existing config
         config_file = Path(config_path)
         if config_file.exists():
