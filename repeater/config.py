@@ -3,6 +3,7 @@ import copy
 import inspect
 import logging
 import os
+import stat
 from functools import lru_cache
 from pathlib import Path
 from typing import Any, Dict, Optional, overload
@@ -362,14 +363,22 @@ def load_config(config_path: Optional[str] = None) -> Dict[str, Any]:
             "jwt_expiry_minutes": 60,
         }
 
-    # Only auto-generate identity_key if not provided under repeater section
-    if "identity_key" not in config["repeater"]:
-        # Check if identity_file is specified
-        identity_file = config["repeater"].get("identity_file")
-        if identity_file:
-            config["repeater"]["identity_key"] = _load_or_create_identity_key(path=identity_file)
-        else:
-            config["repeater"]["identity_key"] = _load_or_create_identity_key()
+    # With identity_file set, the file is the identity. A copy that an older save
+    # left in config.yaml must not take precedence over it, and config_for_disk()
+    # keeps it from being written back.
+    identity_file = config["repeater"].get("identity_file")
+    if identity_file:
+        embedded = config["repeater"].get("identity_key")
+        config["repeater"]["identity_key"] = _load_or_create_identity_key(path=identity_file)
+        if embedded is not None and embedded != config["repeater"]["identity_key"]:
+            logger.warning(
+                "repeater.identity_key in the config differs from identity_file %s: "
+                "the file is used",
+                identity_file,
+            )
+    elif "identity_key" not in config["repeater"]:
+        # Only auto-generate identity_key if not provided under repeater section
+        config["repeater"]["identity_key"] = _load_or_create_identity_key()
 
     env_log_level = os.getenv("OPENHOP_REPEATER_LOG_LEVEL", os.getenv("PYMC_REPEATER_LOG_LEVEL"))
     if env_log_level:
@@ -379,6 +388,20 @@ def load_config(config_path: Optional[str] = None) -> Dict[str, Any]:
 
     config = _load_policy_engine_config(config, config_path)
 
+    return config
+
+
+def config_for_disk(config: Dict[str, Any]) -> Dict[str, Any]:
+    """The config as it is written to config.yaml.
+
+    With ``repeater.identity_file`` set, the private key lives in that file only.
+    ``load_config`` keeps it in memory as ``identity_key``; writing that back would
+    put the key in config.yaml. The input is not changed.
+    """
+    repeater = config.get("repeater") if isinstance(config, dict) else None
+    if isinstance(repeater, dict) and repeater.get("identity_file") and "identity_key" in repeater:
+        config = dict(config)
+        config["repeater"] = {k: v for k, v in repeater.items() if k != "identity_key"}
     return config
 
 
@@ -400,16 +423,23 @@ def save_config(config_data: Dict[str, Any], config_path: Optional[str] = None) 
         )
 
     try:
-        config_data = normalize_modem_config(config_data)
+        config_data = config_for_disk(normalize_modem_config(config_data))
         # Create backup of existing config
         config_file = Path(config_path)
+        previous_mode = None
         if config_file.exists():
+            previous_mode = stat.S_IMODE(config_file.stat().st_mode)
             backup_path = config_file.with_suffix(".yaml.backup")
             config_file.rename(backup_path)
             logger.info(f"Created backup at {backup_path}")
 
         # Save new config (allow_unicode=True so emojis etc. are not escaped as \U0001F47E)
         with open(config_path, "w", encoding="utf-8") as f:
+            if previous_mode is not None:
+                # The rename took the old file's mode with it: restore it before
+                # anything is written, so a private config does not come back
+                # readable under the umask.
+                os.fchmod(f.fileno(), previous_mode)
             yaml.safe_dump(
                 config_data,
                 f,
