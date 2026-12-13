@@ -148,6 +148,21 @@ async def test_admin_is_role_three_not_the_0x02_bit():
 
 
 @pytest.mark.asyncio
+async def test_a_blank_login_to_an_open_room_replies_read_write():
+    """Firmware's room compares a blank login with an empty guest_password.
+
+    The match grants READ_WRITE before allow_read_only is consulted, so an open
+    room can be posted to. The reply byte is what the client's post path checks.
+    """
+    open_room = {"type": "room_server", "settings": {"admin_password": "room-admin"}}
+    acl = ACL(admin_password="unused", guest_password="unused", allow_read_only=True)
+    reply = await _login_reply(acl, "", room_config=open_room)
+
+    assert reply[6] == 0
+    assert reply[7] == 0x02
+
+
+@pytest.mark.asyncio
 async def test_repeater_and_room_guests_get_different_roles():
     """The split is observable on the wire, not just in our own vocabulary.
 

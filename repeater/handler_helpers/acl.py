@@ -842,25 +842,32 @@ class ACL:
             is_new = pub_key not in self.clients
             client = self.clients.get(pub_key)
             if client is None:
-                # Firmware simple_repeater compares the blank password with
-                # guest_password, so an empty guest password admits anyone as a
-                # guest. Room servers keep requiring allow_read_only.
-                open_guest = not is_room_server and not guest_pwd
+                # Firmware compares the blank password with guest_password, so an
+                # empty guest password always matches: simple_repeater admits the
+                # sender as a guest, and simple_room_server grants read-write
+                # before allow_read_only is consulted. An unset admin password is
+                # not mirrored: openHop treats it as no password (see
+                # password_matches), and a room must configure one or the other.
+                open_guest = not guest_pwd
                 if not (self.allow_read_only or open_guest):
                     logger.info("Blank password, sender not in ACL and read-only disabled")
                     return False, 0
-                # On a repeater this is firmware's guest-password match, a
-                # shared login; a room keeps its stricter allow_read_only.
+                # On a repeater this is firmware's guest-password match, a shared
+                # login; a room keeps firmware's room rules for its sessions.
                 client = self._put_client(
                     client_identity, evicted, shared=not is_room_server, keep_grants=True
                 )
                 if client is None:
                     return False, 0
-                client.permissions = PERM_ACL_GUEST
-                if self.allow_read_only:
-                    logger.info("Blank password, allowing read-only guest access")
+                if is_room_server and open_guest:
+                    client.permissions = PERM_ACL_READ_WRITE
+                    logger.info("Blank password, no room password set: allowing read-write access")
                 else:
-                    logger.info("Blank password, no guest password set: allowing guest access")
+                    client.permissions = PERM_ACL_GUEST
+                    if self.allow_read_only:
+                        logger.info("Blank password, allowing read-only guest access")
+                    else:
+                        logger.info("Blank password, no guest password set: allowing guest access")
             else:
                 # Firmware skips the replay check and the session touch on this
                 # path. We keep both: a replayed blank-password login from a
