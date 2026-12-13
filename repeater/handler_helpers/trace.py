@@ -410,7 +410,7 @@ class TraceHelper:
 
         # Inject packet into router for proper routing and transmission
         if self.packet_injector:
-            await self.packet_injector(packet, wait_for_ack=False)
+            await self.packet_injector(packet, wait_for_ack=False, relayed=True)
         else:
             logger.warning("No packet injector available - trace packet not forwarded")
 

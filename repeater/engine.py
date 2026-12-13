@@ -478,8 +478,11 @@ class RepeaterHandler(BaseHandler):
         if local_transmission and allow_local_tx:
             # Mark local packet as seen to prevent duplicate processing when received back
             self.mark_seen(packet, packet_hash=pkt_hash_full)
-            # Calculate transmission delay for local packets
-            delay = self._calculate_tx_delay(packet, snr)
+            # MeshCore's sendFlood/sendDirect/sendZeroHop default to zero delay.
+            # Firmware callers can supply a delay. The discovery helper waits
+            # before injecting its reply.
+            # A trace relay uses the direct retransmit window even via injection.
+            delay = self._calculate_tx_delay(packet, snr) if metadata.get("relayed") else 0.0
             result = (packet, delay)
             forwarded_path_hashes = packet.get_path_hashes_hex()
             if logger.isEnabledFor(logging.DEBUG):
@@ -1703,6 +1706,12 @@ class RepeaterHandler(BaseHandler):
         return packet_score(snr, spreading_factor, packet_len)
 
     def _calculate_tx_delay(self, packet: Packet, snr: float = 0.0) -> float:
+        """Choose a random delay using the packet's flood or direct relay factor.
+
+        MeshCore sends originated packets with no delay unless the caller passes
+        one (the discovery reply, for example). openHop's helpers apply those
+        delays themselves before injecting, so this window is only for relays.
+        """
 
         packet_len = packet.get_raw_length()
         airtime_ms = self.airtime_mgr.calculate_airtime(packet_len)

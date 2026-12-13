@@ -524,10 +524,9 @@ class DiscoveryHelper:
             tag: The tag for logging purposes
         """
         try:
-            # Randomized pre-send jitter so multiple repeaters answering the same
-            # zero-hop discovery broadcast don't transmit at the same engine-scheduled
-            # instant and collide (the engine's DIRECT delay is fixed, not random).
-            # Mirrors firmware MyMesh.cpp:797. Uses secrets like the engine's TX jitter.
+            # Apply randomised jitter before injection to spread out replies to
+            # the same zero-hop broadcast. Firmware passes an explicit discovery
+            # delay to sendZeroHop in MyMesh::onControlDataRecv.
             if self.response_jitter_ms > 0:
                 jitter_s = secrets.randbelow(self.response_jitter_ms + 1) / 1000.0
                 if jitter_s > 0:
