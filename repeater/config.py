@@ -243,7 +243,10 @@ def get_node_info(config: Dict[str, Any]) -> Dict[str, Any]:
     return {
         "node_name": node_name,
         "radio_config": radio_config_str,
-        "iata_code": mqtt_config.get("iata_code", "TEST"),
+        # "XXX" is the MC2MQTT broker's "not set" region, which it auto-rejects.
+        # Never fall back to "test": that region is treated leniently, so an
+        # unconfigured node could publish packets the broker would otherwise drop.
+        "iata_code": mqtt_config.get("iata_code", "XXX"),
         "status_interval": mqtt_config.get("status_interval", 60),
         "model": mqtt_config.get("model", "PyMC-Repeater"),
         "email": mqtt_config.get("email", ""),

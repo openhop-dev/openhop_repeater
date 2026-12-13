@@ -11,6 +11,7 @@ to end. paho-mqtt's network layer is mocked so no real broker is required.
 """
 
 import json
+import logging
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -297,3 +298,20 @@ def test_broker_counts_only_publishes_paho_accepted():
 
     assert len(payloads) == 2
     assert conn.sent == {"messages": 1, "payload_bytes": len(payloads[0].encode("utf-8"))}
+
+
+def test_missing_iata_code_defaults_to_xxx_and_warns(caplog):
+    """A config with no ``mqtt_brokers.iata_code`` must fall back to the
+    broker's "not set" region, not the special "test" region, and say so once.
+    """
+    config = _make_config()
+    del config["mqtt_brokers"]["iata_code"]
+    public_key_hex = "EF" * 32
+
+    with caplog.at_level(logging.WARNING, logger="MQTTHandler"):
+        pusher = MeshCoreToMqttPusher(local_identity=_FakeIdentity(public_key_hex), config=config)
+
+    assert pusher.iata_code == "XXX"
+    assert pusher.connections[0].base_topic == f"meshcore/XXX/{public_key_hex.upper()}"
+    iata_warnings = [r for r in caplog.records if "IATA" in r.getMessage()]
+    assert len(iata_warnings) == 1
