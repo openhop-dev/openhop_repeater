@@ -12,6 +12,8 @@ import cherrypy
 from ws4py.server.cherrypyserver import WebSocketPlugin, WebSocketTool
 from ws4py.websocket import WebSocket
 
+from repeater.web.auth.live import LiveAuthorization
+
 logger = logging.getLogger("WebSocket")
 
 # Suppress noisy ws4py error logs for normal disconnections (ConnectionResetError, etc.)
@@ -66,6 +68,7 @@ class PacketWebSocket(WebSocket):
                         self.close(code=1008, reason="unauthorized")
                         return
                     self.user = payload.get("sub")
+                    self._authorization = LiveAuthorization("jwt", token)
                     _connected_clients.add(self)
                     logger.info(
                         f"WebSocket connected ({self.user or 'unknown user'}). Total clients: {len(_connected_clients)}"
@@ -80,6 +83,7 @@ class PacketWebSocket(WebSocket):
                 token_info = token_manager.verify_token(api_token)
                 if token_info:
                     self.user = f"api_token:{token_info.get('name', 'unknown')}"
+                    self._authorization = LiveAuthorization("api_token", api_token)
                     _connected_clients.add(self)
                     logger.info(
                         f"WebSocket connected (API token: {token_info.get('name', 'unknown')}). Total clients: {len(_connected_clients)}"
@@ -101,6 +105,8 @@ class PacketWebSocket(WebSocket):
 
     def received_message(self, message):
         """Handle messages from client"""
+        if not self._authorized():
+            return
         try:
             data = json.loads(str(message))
             if data.get("type") == "ping":
@@ -110,6 +116,14 @@ class PacketWebSocket(WebSocket):
                 pass
         except Exception as exc:
             logger.debug(f"Ignoring malformed WebSocket message: {exc}")
+
+    def _authorized(self):
+        authorization = getattr(self, "_authorization", None)
+        if authorization is not None and authorization.valid():
+            return True
+        _connected_clients.discard(self)
+        self.close(code=1008, reason="unauthorized")
+        return False
 
 
 def broadcast_packet(packet_data: dict):
@@ -121,6 +135,8 @@ def broadcast_packet(packet_data: dict):
 
     for client in list(_connected_clients):
         try:
+            if not client._authorized():
+                continue
             client.send(message)
         except Exception as e:
             logger.error(f"WebSocket send error: {e}")
@@ -136,6 +152,8 @@ def broadcast_stats(stats_data: dict):
 
     for client in list(_connected_clients):
         try:
+            if not client._authorized():
+                continue
             client.send(message)
         except Exception as e:
             logger.error(f"WebSocket send error: {e}")
@@ -161,6 +179,8 @@ def _heartbeat_loop():
 
         for client in list(_connected_clients):
             try:
+                if not client._authorized():
+                    continue
                 client.send(ping_message)
             except Exception as e:
                 logger.debug(f"Heartbeat ping failed: {e}")
