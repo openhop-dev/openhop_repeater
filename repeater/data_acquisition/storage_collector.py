@@ -255,9 +255,10 @@ class StorageCollector:
         # millivolts, so only publish one when a sensor actually has a usable
         # reading -- a missing key beats a misleading 0 on a mains-powered node.
         battery_mv = 0
-        if self.battery_mv_getter:
+        getter = getattr(self, "battery_mv_getter", None)
+        if getter:
             try:
-                battery_mv = int(self.battery_mv_getter() or 0)
+                battery_mv = int(getter() or 0)
             except Exception as e:  # noqa: BLE001 - status must survive a bad lookup
                 logger.debug(f"Could not read battery voltage: {e}")
         if battery_mv > 0:
