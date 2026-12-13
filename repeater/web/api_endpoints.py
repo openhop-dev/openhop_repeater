@@ -6,6 +6,7 @@ import re
 import secrets
 import time
 from concurrent.futures import TimeoutError as FutureTimeoutError
+from contextlib import nullcontext
 from datetime import datetime, timezone
 from pathlib import Path
 from threading import RLock
@@ -9128,22 +9129,31 @@ class APIEndpoints:
             command = data.get("command", "").strip()
             if not command:
                 return self._error("Missing 'command' field")
-            if self._cli_sets_admin_password(command) and not is_owner_session():
-                # Otherwise an API key could set the password and log in as owner.
-                return self._owner_session_required("change the admin password")
+            password_change = self._cli_sets_admin_password(command)
+            with _CONFIG_WRITE_LOCK if password_change else nullcontext():
+                if password_change:
+                    # Middleware admission can predate a password rotation.
+                    # Recheck current authority and hold it through the save.
+                    handler = cherrypy.config.get("jwt_handler")
+                    if (
+                        not is_owner_session()
+                        or not handler
+                        or not handler.verify_jwt(cherrypy.request.headers["Authorization"][7:])
+                    ):
+                        return self._owner_session_required("change the admin password")
 
-            if not self.daemon_instance or not hasattr(self.daemon_instance, "text_helper"):
-                return self._error("Repeater not initialized")
-            text_helper = self.daemon_instance.text_helper
-            if not text_helper or not hasattr(text_helper, "cli") or not text_helper.cli:
-                return self._error("CLI handler not available")
+                if not self.daemon_instance or not hasattr(self.daemon_instance, "text_helper"):
+                    return self._error("Repeater not initialized")
+                text_helper = self.daemon_instance.text_helper
+                if not text_helper or not hasattr(text_helper, "cli") or not text_helper.cli:
+                    return self._error("CLI handler not available")
 
-            reply = text_helper.cli.handle_command(
-                sender_pubkey=b"api-cli",
-                command=command,
-                is_admin=True,
-                local=True,
-            )
+                reply = text_helper.cli.handle_command(
+                    sender_pubkey=b"api-cli",
+                    command=command,
+                    is_admin=True,
+                    local=True,
+                )
             return self._success({"reply": reply})
         except cherrypy.HTTPError:
             raise

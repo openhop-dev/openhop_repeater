@@ -21,7 +21,8 @@ from repeater.authentication import (
     LocalAuthentication,
     admin_credential_state,
 )
-from repeater.config_manager import ConfigManager
+from repeater.config_manager import ConfigManager, _CONFIG_WRITE_LOCK
+from repeater.handler_helpers.mesh_cli import MeshCLI
 from repeater.mcp.tokens import MCPTokenStore
 from repeater.web.api_endpoints import APIEndpoints
 from repeater.web.auth.jwt_handler import JWTHandler
@@ -512,10 +513,89 @@ def test_web_cli_keeps_other_commands_and_the_owner_password_change(api_call, se
     cli = SimpleNamespace(handle_command=Mock(return_value="OK"))
     api_call.api.daemon_instance = SimpleNamespace(text_helper=SimpleNamespace(cli=cli))
     chosen = OWNER if session == "owner" else NON_OWNERS[session]
+    if session == "owner":
+        chosen = {
+            **OWNER,
+            "headers": {
+                "Authorization": "Bearer " + api_call.env.handler.create_jwt("admin", "cli-test")
+            },
+        }
     response = api_call.call(chosen, method="POST", body={"command": command})
     result = APIEndpoints.cli.__wrapped__(api_call.api)
     assert response.status == 200 and result["success"] is True
     cli.handle_command.assert_called_once()
+
+
+@pytest.mark.parametrize("hashed", [False, True])
+@pytest.mark.parametrize("prefix", ["", "01|"])
+def test_queued_cli_password_change_cannot_overwrite_a_new_credential(
+    api_call, monkeypatch, hashed, prefix
+):
+    env = api_call.env
+    assert env.manager.update_nested("repeater.security.hash_passwords", hashed, False)["saved"]
+    cli = MeshCLI(str(env.path), env.config, env.manager)
+    api_call.api.daemon_instance = SimpleNamespace(text_helper=SimpleNamespace(cli=cli))
+    token = env.handler.create_jwt("admin", "queued-cli")
+    response = api_call.call(
+        {"headers": {"Authorization": "Bearer " + token}},
+        method="POST",
+        body={"command": prefix + "password queued-test"},
+    )
+    admitted = threading.Event()
+    verify = env.handler.verify_jwt
+
+    def observe_admission(value):
+        payload = verify(value)
+        if payload:
+            admitted.set()
+        return payload
+
+    monkeypatch.setattr(env.handler, "verify_jwt", observe_admission)
+    result, errors = [], []
+
+    def invoke():
+        try:
+            result.append(api_call.api.cli())
+        except BaseException as error:
+            errors.append(error)
+
+    thread = threading.Thread(target=invoke)
+    try:
+        with _CONFIG_WRITE_LOCK:
+            thread.start()
+            assert admitted.wait(5)
+            assert env.manager.update_nested("repeater.security.admin_password", NEW, False)[
+                "saved"
+            ]
+            committed = env.path.read_bytes()
+    finally:
+        thread.join(5)
+    assert not thread.is_alive() and not errors
+    assert response.status == 403 and result[0]["error_code"] == "owner_session_required"
+    assert env.path.read_bytes() == committed
+    assert LocalAuthentication(env.config).authenticate("admin", NEW, "cli-test").authenticated
+
+
+@pytest.mark.parametrize("hashed", [False, True])
+def test_current_owner_cli_password_change_still_commits(api_call, hashed):
+    env = api_call.env
+    assert env.manager.update_nested("repeater.security.hash_passwords", hashed, False)["saved"]
+    cli = MeshCLI(str(env.path), env.config, env.manager)
+    api_call.api.daemon_instance = SimpleNamespace(text_helper=SimpleNamespace(cli=cli))
+    token = env.handler.create_jwt("admin", "current-cli")
+    response = api_call.call(
+        {"headers": {"Authorization": "Bearer " + token}},
+        method="POST",
+        body={"command": "password current-test"},
+    )
+    result = api_call.api.cli()
+    assert response.status == 200 and result["success"]
+    assert env.handler.verify_jwt(token) is None
+    assert (
+        LocalAuthentication(env.saved())
+        .authenticate("admin", "current-test", "cli-test")
+        .authenticated
+    )
 
 
 def test_setup_wizard_password_write_rotates_the_epoch(api_call, monkeypatch):
