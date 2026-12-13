@@ -2192,8 +2192,7 @@ class RepeaterHandler(BaseHandler):
             )
         return records or None
 
-    @staticmethod
-    async def _await_egress_tx(tx_task, fwd_pkt: Packet) -> FanoutTxResult:
+    async def _await_egress_tx(self, tx_task, fwd_pkt: Packet) -> FanoutTxResult:
         """Await a task from ``_schedule_egress_tx`` as a ``FanoutTxResult``.
 
         A single-egress send error propagates, exactly as it did before fan-out.
@@ -2204,7 +2203,14 @@ class RepeaterHandler(BaseHandler):
         metadata = getattr(fwd_pkt, "_tx_metadata", None)
         metadata = metadata if isinstance(metadata, dict) else None
         radio_id = (metadata.get("radio_id") or metadata.get("tx_radio_id")) if metadata else None
-        return FanoutTxResult([RadioTxResult(radio_id, bool(outcome), metadata=metadata)])
+        sent = bool(outcome)
+        if sent and not radio_id and not self.airtime_budgets.multi:
+            _, fabric_radio_ids = self._fabric_endpoints()
+            if not fabric_radio_ids or len(fabric_radio_ids) == 1:
+                # A plain radio can report success without naming itself. Use
+                # the same metered radio id as the packet record's RX fallback.
+                radio_id = self.airtime_budgets.default_radio_id
+        return FanoutTxResult([RadioTxResult(radio_id, sent, metadata=metadata)])
 
     @staticmethod
     def _rx_radio_id_of(packet: Packet, metadata: Optional[dict]) -> Optional[str]:

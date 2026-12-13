@@ -14,6 +14,8 @@ from collections import OrderedDict
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from openhop_core.protocol import Packet
+from openhop_core.protocol.constants import PAYLOAD_TYPE_TXT_MSG, PH_TYPE_SHIFT, ROUTE_TYPE_FLOOD
 
 from repeater.data_acquisition.sqlite_handler import SQLiteHandler
 from repeater.engine import FanoutTxResult, RadioTxResult, RepeaterHandler
@@ -239,14 +241,18 @@ def _make_handler(radio_ids):
         "mesh": {"unscoped_flood_allow": True, "loop_detect": "off"},
         "delays": {"tx_delay_factor": 1.0, "direct_tx_delay_factor": 0.5},
         "duty_cycle": {"max_airtime_per_minute": 3600, "enforcement_enabled": True},
+        "radio_type": "sx1262",
         "radio": {
+            "frequency": 910100000,
             "spreading_factor": 7,
             "bandwidth": 62500,
             "coding_rate": 5,
             "preamble_length": 17,
         },
     }
-    radio = MagicMock()
+    if radio_ids:
+        config["radios"] = [{"id": radio_id} for radio_id in radio_ids]
+    radio = MagicMock(**config["radio"])
     radio.fabric = _Fabric(radio_ids) if radio_ids else None
     dispatcher = MagicMock()
     dispatcher.radio = radio
@@ -261,6 +267,38 @@ def _make_handler(radio_ids):
 
 def _fanout(*results) -> FanoutTxResult:
     return FanoutTxResult(list(results))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "radio_ids, sent, originated, expected_rx, expected_tx",
+    [
+        pytest.param([], True, False, "radio0", "radio0", id="legacy-forward"),
+        pytest.param([], True, True, None, "radio0", id="legacy-local"),
+        pytest.param([], False, False, "radio0", None, id="failed-forward"),
+        pytest.param(["local", "link"], True, False, "link", None, id="multi-radio"),
+    ],
+)
+async def test_packet_record_radio_attribution_without_tx_metadata(
+    radio_ids, sent, originated, expected_rx, expected_tx
+):
+    handler = _make_handler(radio_ids)
+    handler.dispatcher.send_packet.return_value = sent
+    handler._calculate_tx_delay = MagicMock(return_value=0.0)
+    packet = Packet()
+    packet.header = ROUTE_TYPE_FLOOD | (PAYLOAD_TYPE_TXT_MSG << PH_TYPE_SHIFT)
+    packet.payload = bytearray(b"\x10\x20\x30\x40")
+    packet.payload_len = len(packet.payload)
+    metadata = {"rx_radio_id": "link"} if radio_ids else {}
+
+    await handler(packet, metadata, local_transmission=originated)
+
+    handler.dispatcher.send_packet.assert_awaited_once()
+    record = handler.storage.record_packet.call_args.args[0]
+    assert record["transmitted"] is sent
+    assert record["rx_radio_id"] == expected_rx
+    assert record["tx_radio_id"] == expected_tx
+    assert record["tx_radio_ids"] == ([expected_tx] if expected_tx else None)
 
 
 def test_a_single_radio_node_writes_no_egress_rows():
