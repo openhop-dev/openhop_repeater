@@ -1708,9 +1708,9 @@ class RepeaterHandler(BaseHandler):
     def _calculate_tx_delay(self, packet: Packet, snr: float = 0.0) -> float:
         """Choose a random delay using the packet's flood or direct relay factor.
 
-        MeshCore defaults originated sends to zero delay. It can explicitly use
-        a retransmit window for an originated send, such as the discovery reply's
-        fourfold flood window. The discovery helper applies its jitter before injection.
+        MeshCore sends originated packets with no delay unless the caller passes
+        one (the discovery reply, for example). openHop's helpers apply those
+        delays themselves before injecting, so this window is only for relays.
         """
 
         packet_len = packet.get_raw_length()

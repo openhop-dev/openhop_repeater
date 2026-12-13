@@ -2922,6 +2922,8 @@ class TestEngineTransmissionAndBackgroundLifecycle:
         assert companion.args[0] is companion_packet
         assert companion.args[1] == 0.0
         random_window.assert_called_once_with(5001)
+        # Drop the storage handle so a later test's log capture doesn't see its cleanup.
+        handler.storage = None
 
     @pytest.mark.asyncio
     async def test_local_deferred_tx_failure_decrements_forwarded_counter(self, handler):
