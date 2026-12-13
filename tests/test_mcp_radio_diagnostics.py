@@ -240,7 +240,7 @@ def stored_daemon(tmp_path):
     store = SQLiteHandler(tmp_path)
     daemon = daemon_with_radios("alpha", "B")
     daemon.repeater_handler.storage = SimpleNamespace(sqlite_handler=store)
-    with sqlite3.connect(store.sqlite_path) as connection:
+    with sqlite3.connect(store.volatile_path) as connection:
         assert connection.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
         connection.executemany(
             "INSERT INTO packet_egress(packet_id,timestamp,radio_id,success,"
@@ -323,7 +323,7 @@ def test_single_radio_egress_distinguishes_missing_evidence_from_recorded_sends(
     # Rows from an earlier multi-radio configuration remain useful.
     result = take_snapshot(daemon)
     assert result["radios"][0]["egress"]["local_send_count"] == 2
-    with sqlite3.connect(store.sqlite_path) as connection:
+    with sqlite3.connect(store.volatile_path) as connection:
         connection.execute("DELETE FROM packet_egress WHERE radio_id='alpha'")
     result = take_snapshot(daemon)
     assert result["history"]["rows_considered"] == 0
@@ -455,7 +455,7 @@ def test_existing_read_owner_keeps_one_readonly_transaction_and_closes_connectio
     assert queries[-1] == "COMMIT"
     assert sum(query.startswith("SELECT ") for query in queries) == 1
     assert not any(query.startswith(("INSERT", "UPDATE", "DELETE", "CREATE")) for query in queries)
-    with connect(store.sqlite_path) as connection:
+    with connect(store.volatile_path) as connection:
         assert connection.execute("SELECT COUNT(*) FROM packet_egress").fetchone()[0] == 7
 
 
@@ -470,7 +470,7 @@ def test_configured_storage_failures_are_safe_errors_not_empty_success(
     elif failure == "missing-table":
         with sqlite3.connect(target) as connection:
             connection.execute("CREATE TABLE unrelated(value INTEGER)")
-    store.sqlite_path = target
+    store.volatile_path = target
     with pytest.raises(RuntimeReadError, match="^unavailable$") as error:
         take_snapshot(daemon)
     assert "private-marker" not in str(error.value)
@@ -486,7 +486,7 @@ def test_actual_sql_vm_cancellation_and_deadline_release_the_read_connection(
     from repeater.mcp.diagnostics import snapshot
 
     daemon, store = stored_daemon
-    with sqlite3.connect(store.sqlite_path) as connection:
+    with sqlite3.connect(store.volatile_path) as connection:
         connection.executemany(
             "INSERT INTO packet_egress(packet_id,timestamp,radio_id,success) VALUES (1,?,'B',0)",
             [(START + 5,)] * 2000,
@@ -526,7 +526,7 @@ def test_actual_sql_vm_cancellation_and_deadline_release_the_read_connection(
     assert interrupted
     assert closed == [True]
     # WAL remains usable after cancellation/rollback and reader closure.
-    with connect(store.sqlite_path) as connection:
+    with connect(store.volatile_path) as connection:
         connection.execute(
             "INSERT INTO packet_egress(packet_id,timestamp,radio_id,success) VALUES (1,?,'B',1)",
             (START + 6,),
@@ -577,7 +577,7 @@ def test_storage_owner_itself_rejects_unbounded_or_unencodable_queries(stored_da
 
 def test_no_named_egress_does_not_reattribute_packet_or_legacy_history(stored_daemon):
     daemon, store = stored_daemon
-    with sqlite3.connect(store.sqlite_path) as connection:
+    with sqlite3.connect(store.volatile_path) as connection:
         connection.execute("DELETE FROM packet_egress WHERE radio_id IN ('alpha','B')")
     store.store_packet(
         {"timestamp": START + 10, "type": 1, "route": 1, "length": 40, "transmitted": True}
@@ -621,7 +621,7 @@ def test_wal_commit_during_snapshot_cannot_mix_counts_and_last_outcome(stored_da
     def write():
         try:
             assert read_started.wait(3)
-            with connect(store.sqlite_path) as connection:
+            with connect(store.volatile_path) as connection:
                 connection.execute(
                     "INSERT INTO packet_egress(packet_id,timestamp,radio_id,success) "
                     "VALUES (1,?,'B',0)",
@@ -710,7 +710,7 @@ def test_unknown_fabric_layout_falls_back_to_boot_metadata_without_polling_prope
 
 def test_malformed_lbt_attempt_counts_remain_unknown_not_fractional_or_nonfinite(stored_daemon):
     daemon, store = stored_daemon
-    with sqlite3.connect(store.sqlite_path) as connection:
+    with sqlite3.connect(store.volatile_path) as connection:
         connection.execute("DELETE FROM packet_egress")
         connection.execute(
             "INSERT INTO packet_egress(packet_id,timestamp,radio_id,success,lbt_attempts,"

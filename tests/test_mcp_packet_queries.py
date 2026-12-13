@@ -136,7 +136,7 @@ def test_traffic_summary_reads_one_coherent_wal_snapshot(history, monkeypatch):
 
     def writer():
         try:
-            with real_connect(history.sqlite_path) as conn:
+            with real_connect(history.volatile_path) as conn:
                 conn.execute(
                     "INSERT INTO packets(timestamp,type,route,length,transmitted,is_duplicate) "
                     "VALUES (100.75,2,1,12,0,0)"
@@ -459,8 +459,8 @@ def test_real_recursive_sql_deadline_and_busy_lock_are_bounded(history, tmp_path
             ).fetchone()
     assert error.value.code == "timeout" and time.monotonic() - started < 0.3
     locked = SQLiteHandler.__new__(SQLiteHandler)
-    locked.sqlite_path = tmp_path / "synthetic-locked.db"
-    writer = sqlite3.connect(locked.sqlite_path)
+    locked.volatile_path = tmp_path / "synthetic-locked.db"
+    writer = sqlite3.connect(locked.volatile_path)
     writer.execute("CREATE TABLE packets(id INTEGER PRIMARY KEY, timestamp REAL)")
     writer.commit()
     writer.execute("BEGIN EXCLUSIVE")
@@ -492,7 +492,7 @@ async def test_missing_database_is_a_tool_error_not_created_or_confused_with_emp
         )
         assert empty["availability"] == "available" and empty["data"]["packets"] == []
         missing = tmp_path / "absent" / "do-not-create.db"
-        history.sqlite_path = missing
+        history.volatile_path = missing
         with pytest.raises(RuntimeReadError) as error:
             await runtime.call("query_packets", {})
         assert error.value.code == "unavailable"
@@ -517,7 +517,7 @@ async def test_packet_window_defaults_capture_now_once_without_persistent_writes
             return datetime.fromtimestamp(103.25, timezone.utc)
 
     monkeypatch.setattr(runtime_module, "datetime", FixedDateTime)
-    path = history.sqlite_path
+    path = history.volatile_path
     before = (path.read_bytes(), path.stat().st_mtime_ns, path.stat().st_size)
     count = history._connect().execute("SELECT COUNT(*) FROM packets").fetchone()[0]
     runtime = packet_runtime(history)

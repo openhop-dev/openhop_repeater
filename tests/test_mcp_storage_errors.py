@@ -38,7 +38,7 @@ async def test_operational_sql_failure_is_tool_error_but_disabled_subsystem_is_u
     elif backend == "corrupt":
         path.write_bytes(b"SYNTHETIC_NOT_A_SQLITE_DATABASE")
     handler = SQLiteHandler.__new__(SQLiteHandler)
-    handler.sqlite_path = path
+    handler.volatile_path = path
     collector = StorageCollector.__new__(StorageCollector)
     collector.sqlite_handler = handler
     daemon = SimpleNamespace(

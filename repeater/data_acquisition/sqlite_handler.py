@@ -905,7 +905,9 @@ class SQLiteHandler:
                 raise MonitoringStorageError("cancelled")
             if remaining <= 0:
                 raise MonitoringStorageError("timeout")
-            uri = Path(self.sqlite_path).resolve().as_uri() + "?mode=ro"
+            # Everything the monitoring tools read (packets, egress, network usage) is
+            # volatile, so only repeater-volatile.db is opened.
+            uri = Path(self.volatile_path).resolve().as_uri() + "?mode=ro"
             conn = sqlite3.connect(uri, uri=True, timeout=min(0.05, remaining))
             conn.row_factory = sqlite3.Row
             conn.set_progress_handler(
@@ -2322,7 +2324,7 @@ class SQLiteHandler:
             logger.error(f"Failed to run migrations: {e}")
 
     def _repair_legacy_transport_keys(self, conn: sqlite3.Connection) -> None:
-        rows = conn.execute("SELECT id, name, transport_key FROM transport_keys").fetchall()
+        rows = conn.execute("SELECT id, name, transport_key FROM durable.transport_keys").fetchall()
         for key_id, name, encoded_key in rows:
             if not isinstance(name, str):
                 logger.warning(
@@ -2345,7 +2347,7 @@ class SQLiteHandler:
                 continue
 
             conn.execute(
-                "UPDATE transport_keys SET transport_key = ?, updated_at = ? WHERE id = ?",
+                "UPDATE durable.transport_keys SET transport_key = ?, updated_at = ? WHERE id = ?",
                 (repaired, time.time(), key_id),
             )
 
@@ -4964,7 +4966,7 @@ class SQLiteHandler:
                     # Keep the name comparison and update in the same write transaction.
                     conn.execute("BEGIN IMMEDIATE")
                     current = conn.execute(
-                        "SELECT name FROM transport_keys WHERE id = ?", (key_id,)
+                        "SELECT name FROM durable.transport_keys WHERE id = ?", (key_id,)
                     ).fetchone()
                     if current is None:
                         return False
