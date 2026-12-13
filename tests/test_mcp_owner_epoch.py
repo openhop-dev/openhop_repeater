@@ -43,6 +43,7 @@ def owner(rotation, monkeypatch):
         path_info="/api/mcp/create_token",
         params={},
         headers={"Authorization": "Bearer " + token},
+        hooks=cherrypy._cprequest.HookMap(["before_finalize"]),
     )
     monkeypatch.setattr(cherrypy, "request", request)
     yield SimpleNamespace(

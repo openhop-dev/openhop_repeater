@@ -65,6 +65,7 @@ dev = [
     "pytest>=7.4.0",
     "pytest-asyncio>=0.21.0",
     "ruff>=0.15.14",
+    "bandit>=1.9.4,<2",
     "mypy>=1.7.0",
     # The wheel build test imports it; Python 3.12+ no longer bundles it.
     "setuptools>=61.0",
