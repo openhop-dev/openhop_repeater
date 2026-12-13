@@ -8,9 +8,8 @@ logger = logging.getLogger("HTTPServer")
 
 
 def _protect_live_response(kind, token):
-    cherrypy.request.hooks.attach(
-        "before_finalize", protect_stream, authorization=LiveAuthorization(kind, token)
-    )
+    # Authentication runs before CherryPy's encoding tool (priority 70).
+    protect_stream(LiveAuthorization(kind, token))
 
 
 def check_auth():

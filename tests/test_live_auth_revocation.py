@@ -170,6 +170,7 @@ def test_idle_companion_rechecks_after_a_read_timeout(authorization, companion):
 def test_streaming_http_response_stops_after_revocation(authorization):
     register_require_auth_tool()
     closed = []
+    bodies = []
 
     class Root:
         @cherrypy.expose
@@ -183,7 +184,9 @@ def test_streaming_http_response_stops_after_revocation(authorization):
                 finally:
                     closed.append(True)
 
-            return body()
+            iterator = body()
+            bodies.append(iterator)  # Cleanup must not depend on garbage collection.
+            return iterator
 
     app = cherrypy.Application(Root(), config={"/": {"tools.require_auth.on": True}})
     environ = {}
@@ -205,3 +208,41 @@ def test_streaming_http_response_stops_after_revocation(authorization):
         assert closed == [True]
     finally:
         stream.close()
+
+
+def test_streaming_http_response_closes_source_on_disconnect(authorization):
+    register_require_auth_tool()
+    closed, bodies = [], []
+
+    class Root:
+        @cherrypy.expose
+        def events(self):
+            cherrypy.response.stream = True
+
+            def body():
+                try:
+                    yield b"before"
+                    yield b"after"
+                finally:
+                    closed.append(True)
+
+            iterator = body()
+            bodies.append(iterator)
+            return iterator
+
+    app = cherrypy.Application(Root(), config={"/": {"tools.require_auth.on": True}})
+    environ = {}
+    setup_testing_defaults(environ)
+    environ.update(
+        PATH_INFO="/events",
+        QUERY_STRING="" if authorization.api_key else "token=" + authorization.token,
+        **{"wsgi.input": io.BytesIO()},
+    )
+    if authorization.api_key:
+        environ["HTTP_X_API_KEY"] = authorization.token
+    stream = app(environ, lambda status, headers, exc_info=None: None)
+    try:
+        assert next(stream) == b"before"
+    finally:
+        stream.close()
+    assert closed == [True]

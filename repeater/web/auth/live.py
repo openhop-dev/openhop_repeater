@@ -3,6 +3,7 @@
 from dataclasses import dataclass, field
 
 import cherrypy
+from cherrypy.lib.encoding import prepare_iter
 
 
 @dataclass(frozen=True)
@@ -25,20 +26,40 @@ class LiveAuthorization:
 
 
 def protect_stream(authorization):
-    """CherryPy finalization hook; capture state before request teardown."""
-    if not cherrypy.response.stream:
+    """Wrap the source before CherryPy adds its response encoding generator."""
+    handler = getattr(cherrypy.request, "handler", None)
+    if handler is None:
         return
-    body = cherrypy.response.body
 
-    def generate():
-        try:
-            for chunk in body:
-                if not authorization.valid():
-                    return
-                yield chunk
-        finally:
+    def protected_handler(*args, **kwargs):
+        body = handler(*args, **kwargs)
+        if not cherrypy.response.stream:
+            return body
+        body = prepare_iter(body)
+        closed = False
+
+        def cleanup():
+            nonlocal closed
+            if closed:
+                return
+            closed = True
             close = getattr(body, "close", None)
             if close:
                 close()
 
-    cherrypy.response.body = generate()
+        # Encoding wrappers need not forward close() to their source. Also
+        # release it explicitly when the WSGI server closes a disconnected client.
+        cherrypy.request.hooks.attach("on_end_request", cleanup)
+
+        def generate():
+            try:
+                for chunk in body:
+                    if not authorization.valid():
+                        return
+                    yield chunk
+            finally:
+                cleanup()
+
+        return generate()
+
+    cherrypy.request.handler = protected_handler
