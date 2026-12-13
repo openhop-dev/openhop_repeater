@@ -122,6 +122,11 @@ repeater:
   # Login security for the repeater identity. Each room server has its own
   # passwords and max_clients in its identity's settings (default 50).
   security:
+    # New installs hash locally verified admin/guest/read-only and room passwords.
+    # Existing configs must explicitly opt in. Plaintext passwords: max 15 UTF-8 bytes.
+    hash_passwords: true
+    # Optional separate credential store (0600), relative to this config directory.
+    # credentials_file: passwords.yaml
     # Maximum ACL entries for the repeater (firmware MAX_CLIENTS is 32).
     # Admins are kept across restarts, and only a new admin login or
     # setperm evicts one (the least recently seen), so a small table fills
@@ -420,8 +425,8 @@ identities:
     #     longitude: 0.0
     #     flood_advert_interval_hours: 6
     #     direct_advert_interval_hours: 2
-    #     admin_password: "room_admin_password"
-    #     guest_password: "room_guest_password"
+    #     admin_password: "room-admin-pw"
+    #     guest_password: "room-guest-pw"
     # Add more room servers as needed
     # - name: "SocialHub"
     #   identity_key: "another_identity_key_hex_here"

@@ -212,6 +212,10 @@ The main configuration file is created during installation:
 The web-based setup flow guides you through repeater identity, hardware
 selection, radio presets, and login setup.
 
+New installs hash local login passwords with Argon2id. Existing installs explicitly opt in;
+see [password storage and recovery](docs/password-storage.md) for the 15-byte wire limit,
+optional separate credentials file, and upgrade/rollback guidance.
+
 <details>
 <summary>View the setup wizard and radio configuration screens</summary>
 

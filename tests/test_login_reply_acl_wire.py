@@ -69,13 +69,16 @@ def _build_login_packet(
     return pkt
 
 
-async def _login_reply(acl: ACL, password: str, *, room_config: dict = None) -> bytes:
+async def _login_reply(
+    acl: ACL, password: str, *, room_config: dict = None, async_check=False
+) -> bytes:
     """Run a real login through the ACL + handler and return the 13 reply bytes."""
     server = LocalIdentity()
     client = LocalIdentity()
 
     def authenticate(client_identity, shared_secret, password_, timestamp, sync_since=None):
-        return acl.authenticate_client(
+        authenticate = acl.authenticate_client_async if async_check else acl.authenticate_client
+        return authenticate(
             client_identity=client_identity,
             shared_secret=shared_secret,
             password=password_,
@@ -145,6 +148,41 @@ async def test_admin_is_role_three_not_the_0x02_bit():
 
     assert reply[7] & 0x03 == 3
     assert reply[7] != 0x02
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("password,role", [("rpt-admin", 3), ("rpt-ro", 1), ("rpt-guest", 0)])
+async def test_hashed_credentials_keep_the_actual_meshcore_wire_roles(password, role):
+    from repeater.passwords import hash_password
+
+    acl = ACL(
+        admin_password=hash_password("rpt-admin"),
+        guest_password=hash_password("rpt-guest"),
+        ro_password=hash_password("rpt-ro"),
+    )
+    reply = await _login_reply(acl, password, async_check=True)
+    assert reply[7] == role
+    assert reply[6] == (1 if role == 3 else 0)
+
+
+@pytest.mark.asyncio
+async def test_hashed_room_guest_is_not_shadowed_by_an_unused_readonly_password():
+    from repeater.passwords import hash_password
+
+    room_config = {
+        "type": "room_server",
+        "settings": {
+            "admin_password": hash_password("room-admin"),
+            "guest_password": hash_password("room-guest"),
+        },
+    }
+    reply = await _login_reply(
+        ACL(ro_password=hash_password("room-guest")),
+        "room-guest",
+        room_config=room_config,
+        async_check=True,
+    )
+    assert reply[7] == 2 and reply[6] == 0
 
 
 @pytest.mark.asyncio

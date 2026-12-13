@@ -44,7 +44,7 @@ def admin_http(tmp_path, monkeypatch):
         "setup_completed": True,
         "repeater": {
             "node_name": "MCP management fixture",
-            "security": {"admin_password": "synthetic-only-password"},
+            "security": {"admin_password": "synthetic-pw"},
         },
         "storage": {"storage_dir": str(tmp_path / "state")},
         "mcp": {"enabled": False},
@@ -775,7 +775,7 @@ def test_owner_session_stops_at_the_mcp_boundary_once_the_password_changes(admin
     session = handler.create_jwt("admin", "synthetic-owner")
     assert admin_http.request(auth=session)[0] == 200
 
-    for password in ("synthetic-rotated-password", "synthetic-only-password"):
+    for password in ("rotated-pw", "synthetic-pw"):
         security["admin_password"] = password
         assert admin_http.api.config_manager.save_to_file()
         # Neither the change nor the change back leaves the old session usable.

@@ -34,6 +34,7 @@ from repeater.data_acquisition.glass_handler import GlassHandler
 from repeater.data_acquisition.gps_service import GPSService
 from repeater.engine import RepeaterHandler
 from repeater.exceptions import ConfigurationError
+from repeater.credential_store import PasswordStorageError
 from repeater.handler_helpers import (
     AdvertHelper,
     DiscoveryHelper,
@@ -1608,6 +1609,9 @@ class RepeaterDaemon:
         if self.sensor_manager:
             stats["sensors"] = self.sensor_manager.get_summary()
 
+        from repeater.password_diagnostics import password_storage_status
+
+        stats["password_storage"] = password_storage_status(self.config)
         stats["radio_status"] = self.radio_status
         stats["mcp"] = self.mcp_service.health(details=True)
         stats["modem_disconnected"] = disconnected_modems(self.config, self.radio)
@@ -2280,6 +2284,9 @@ class RepeaterDaemon:
             logger.debug(f"CH341 reset skipped/failed: {e}")
 
         # Do not force-stop the event loop here; asyncio.run() owns loop lifecycle.
+        from repeater.passwords import close_password_worker
+
+        await self._shutdown_step("password worker", close_password_worker())
         logger.info("Shutdown: services stopped")
         self._report_lingering_threads()
         self._arm_exit_watchdog()
@@ -2526,6 +2533,10 @@ def main():
         asyncio.run(daemon.run())
     except KeyboardInterrupt:
         logger.info("Repeater stopped")
+    except PasswordStorageError as e:
+        from repeater.password_recovery import serve_recovery
+
+        serve_recovery(getattr(e, "recovery_http", {}), e)
     except ConfigurationError as e:
         # An actionable config problem, not a crash: report just the message.
         logger.error("Configuration error: %s", e)

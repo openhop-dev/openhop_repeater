@@ -30,7 +30,7 @@ from repeater.web.auth_endpoints import AuthEndpoints, _LoginThrottle
 
 SECRET = "synthetic-jwt-secret-with-32-bytes!!"
 RESOURCE = "http://192.168.1.10:8001/mcp"
-OLD, NEW = "synthetic-old-password", "synthetic-new-password"
+OLD, NEW = "synthetic-old", "synthetic-new"
 
 
 def _config(password=OLD):
@@ -335,6 +335,23 @@ def _set_password(env, password):
     assert env.manager.save_to_file()
 
 
+def test_hashed_password_changes_and_reversion_invalidate_sessions_and_agent_tokens(env):
+    env.config["repeater"]["security"]["hash_passwords"] = True
+    assert env.manager.save_to_file()
+    session = env.handler.create_jwt("admin", "hashed-client")
+    store = _store(env)
+    try:
+        token = store.issue("Agent", RESOURCE, access="read_write")["token"]
+        assert env.handler.verify_jwt(session) and store.verify(token, RESOURCE)
+        _set_password(env, NEW)
+        _set_password(env, OLD)
+        assert env.handler.verify_jwt(session) is None
+        assert store.verify(token, RESOURCE) is None
+        assert LocalAuthentication(env.config).authenticate("admin", OLD, "test-peer").authenticated
+    finally:
+        store.close()
+
+
 def test_tokens_issued_before_the_epoch_existed_survive_the_upgrade(env):
     # The previous revision was derived from the bare password alone.
     legacy = MCPTokenStore(env.path.parent / "mcp", lambda: OLD)
@@ -514,11 +531,13 @@ def test_setup_wizard_password_write_rotates_the_epoch(api_call, monkeypatch):
             "node_name": "provisioned-node",
             "hardware_key": "kiss",
             "radio_preset": {"frequency": 869.618, "bandwidth": 62.5},
-            "admin_password": "wizard-set-password",
+            "admin_password": "wizard-set-pw",
         },
     )
     result = api_call.api.setup_wizard()
     assert result["success"] is True and response.status == 200
     security = env.saved()["repeater"]["security"]
-    assert security["admin_password"] == "wizard-set-password"
+    from repeater.passwords import password_matches
+
+    assert password_matches("wizard-set-pw", security["admin_password"])
     assert type(security[CREDENTIAL_EPOCH_KEY]) is str and len(security[CREDENTIAL_EPOCH_KEY]) == 64

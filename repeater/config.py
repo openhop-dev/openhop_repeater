@@ -318,10 +318,19 @@ def load_config(config_path: Optional[str] = None) -> Dict[str, Any]:
     try:
         with open(config_path) as f:
             config = yaml.safe_load(f) or {}
-            config = normalize_modem_config(config)
             logger.info(f"Loaded config from {config_path}")
     except Exception as e:
         raise ConfigurationError(f"Failed to load configuration from {config_path}: {e}") from e
+
+    from repeater.credential_store import PasswordStorageError, prepare_startup
+
+    try:
+        prepare_startup(config, str(config_path))
+    except PasswordStorageError as exc:
+        # Retain only the existing HTTP bind settings for restricted recovery.
+        exc.recovery_http = dict(config.get("http") or {})
+        raise
+    config = normalize_modem_config(config)
 
     _warn_conflicting_enable_pins("sx1262", config.get("sx1262"))
     radios = config.get("radios")

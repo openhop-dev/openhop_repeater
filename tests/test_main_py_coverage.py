@@ -561,7 +561,10 @@ def test_lingering_non_daemon_threads_are_named():
     victim = _threading.Thread(target=release.wait, name="stuck-nondaemon", daemon=False)
     victim.start()
     try:
-        with patch("repeater.main.logger") as log:
+        with (
+            patch("repeater.main.logger") as log,
+            patch("repeater.main.threading.enumerate", return_value=[victim]),
+        ):
             RepeaterDaemon._report_lingering_threads()
         warned = " ".join(str(c) for c in log.warning.call_args_list)
         assert "stuck-nondaemon" in warned
@@ -587,7 +590,10 @@ def test_asyncio_executor_threads_are_not_reported_as_blockers():
     worker = _threading.Thread(target=release.wait, name="asyncio_0", daemon=False)
     worker.start()
     try:
-        with patch("repeater.main.logger") as log:
+        with (
+            patch("repeater.main.logger") as log,
+            patch("repeater.main.threading.enumerate", return_value=[worker]),
+        ):
             RepeaterDaemon._report_lingering_threads()
         log.warning.assert_not_called()
         assert "asyncio_0" in " ".join(str(c) for c in log.debug.call_args_list)

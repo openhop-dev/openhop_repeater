@@ -16,7 +16,7 @@ from repeater.config_manager import ConfigManager
 from repeater.web.api_endpoints import APIEndpoints
 
 
-def make_config(password="custom-test-password", node_name="mesh-repeater-01", radio=None):
+def make_config(password="custom-test-pw", node_name="mesh-repeater-01", radio=None):
     return {
         "repeater": {"node_name": node_name, "security": {"admin_password": password}},
         "radio_type": radio,
@@ -66,7 +66,7 @@ def test_anonymous_mutation_denied_from_persisted_custom_password(api_env, endpo
     before = path.read_bytes()
     # Persisted credentials take precedence over stale startup defaults.
     api.config["repeater"]["security"]["admin_password"] = "admin123"
-    cherrypy.request.json = {"config": make_config(password="replacement-password")}
+    cherrypy.request.json = {"config": make_config(password="replacement-pw")}
     result = getattr(api, endpoint)()
     assert cherrypy.response.status == 403
     assert result["success"] is False
@@ -243,7 +243,9 @@ def test_concurrent_anonymous_provisioning_has_only_one_winner(
     assert outcomes["second"][1] == 403
     assert outcomes["second"][0]["success"] is False
     persisted = yaml.safe_load(path.read_text())
-    assert persisted["repeater"]["security"]["admin_password"] == "first-password"
+    from repeater.passwords import password_matches
+
+    assert password_matches("first-password", persisted["repeater"]["security"]["admin_password"])
     assert persisted["setup_completed"] is True
     api.config_manager.live_update_daemon.assert_not_called()
 

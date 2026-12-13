@@ -6,7 +6,7 @@ from typing import Callable, Dict, List, Optional
 from openhop_core.protocol import Identity
 from openhop_core.protocol.constants import PUB_KEY_SIZE
 
-from repeater.passwords import password_matches
+from repeater.passwords import password_matches, is_password_hash, run_password_job, PasswordBusy
 
 # ACL roles come from openhop_core, which mirrors firmware
 # ``src/helpers/ClientACL.h``: the role is the LOW TWO BITS of the permissions
@@ -172,6 +172,8 @@ def _wire_password(value: Optional[str]) -> str:
     15 bytes, so a longer configured value only ever matches its first 15
     bytes. Cut at a codepoint boundary.
     """
+    if is_password_hash(value):
+        return value
     return str(value or "").encode("utf-8")[:15].decode("utf-8", errors="ignore")
 
 
@@ -761,6 +763,55 @@ class ACL:
             client.sync_since = sync_since
             logger.debug(f"Stored sync_since={sync_since} for client")
 
+    def _login_passwords(self, target_identity_config):
+        config = target_identity_config or {}
+        settings = config.get("settings") if config.get("type") == "room_server" else None
+        if settings is not None:
+            return (
+                settings.get("admin_password") or "",
+                settings.get("guest_password") or "",
+                self.ro_password,
+                self.allow_read_only,
+            )
+        return self.admin_password, self.guest_password, self.ro_password, self.allow_read_only
+
+    async def authenticate_client_async(
+        self, client_identity, shared_secret, password, timestamp, **kwargs
+    ):
+        """Verify outside the radio loop and ACL lock; commit only unchanged authority."""
+        target_config = kwargs.get("target_identity_config")
+        with self._lock:
+            snapshot = self._login_passwords(target_config)
+
+        def verify():
+            admin, guest, readonly, _ = snapshot
+            admin_ok = password_matches(password, admin)
+            ro_ok = (
+                not admin_ok
+                and (target_config or {}).get("type") != "room_server"
+                and password_matches(password, readonly)
+            )
+            guest_ok = not admin_ok and not ro_ok and password_matches(password, guest)
+            return admin_ok, ro_ok, guest_ok
+
+        try:
+            matches = await run_password_job(verify)
+        except PasswordBusy:
+            return False, 0
+        with self._lock:
+            if snapshot != self._login_passwords(target_config):
+                return False, 0
+            self._retry_failed_load_locked()
+            kwargs.pop("target_identity_hash", None)
+            return self._authenticate_client_locked(
+                client_identity,
+                shared_secret,
+                password,
+                timestamp,
+                _verified_matches=matches,
+                **kwargs,
+            )
+
     def authenticate_client(
         self,
         client_identity: Identity,
@@ -793,6 +844,7 @@ class ACL:
         sync_since: int = None,
         target_identity_name: str = None,
         target_identity_config: dict = None,
+        _verified_matches=None,
     ) -> tuple[bool, int]:
 
         target_identity_config = target_identity_config or {}
@@ -891,14 +943,26 @@ class ACL:
         logger.debug(
             f"Admin pwd len={len(admin_pwd) if admin_pwd else 0}, Guest pwd len={len(guest_pwd) if guest_pwd else 0}"
         )
-        if password_matches(password, admin_pwd):
+        if (
+            _verified_matches[0]
+            if _verified_matches is not None
+            else password_matches(password, admin_pwd)
+        ):
             permissions = PERM_ACL_ADMIN
             logger.info(f"Admin password validated for '{target_identity_name or 'unknown'}'")
-        elif not is_room_server and password_matches(password, self.ro_password):
+        elif not is_room_server and (
+            _verified_matches[1]
+            if _verified_matches is not None
+            else password_matches(password, self.ro_password)
+        ):
             # MeshCore 1.19 repeater: admin, then read-only, then guest.
             permissions = PERM_ACL_READ_ONLY
             logger.info(f"Read-only password validated for '{target_identity_name or 'unknown'}'")
-        elif password_matches(password, guest_pwd):
+        elif (
+            _verified_matches[2]
+            if _verified_matches is not None
+            else password_matches(password, guest_pwd)
+        ):
             # Firmware splits the guest password by server type. simple_repeater
             # grants GUEST (may fetch base telemetry, may not change settings);
             # simple_room_server grants READ_WRITE (may post and read messages).

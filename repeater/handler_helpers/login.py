@@ -6,11 +6,13 @@ This module processes login requests and manages authentication for all identiti
 
 import asyncio
 import logging
+import inspect
 import time
 
 from openhop_core.node.handlers.anon_request import AnonRateLimiter, AnonRequestHandler
 from openhop_core.node.handlers.login_server import LoginServerHandler
 from openhop_core.protocol.constants import PAYLOAD_TYPE_ANON_REQ
+from repeater.passwords import is_password_hash
 
 logger = logging.getLogger("LoginHelper")
 
@@ -207,7 +209,17 @@ class LoginHelper:
                 # An ACL login preserves the room cursor. Keep the ACL's replay
                 # validation even though firmware skips it on this path.
                 sync_since = None
-            success, permissions = identity_acl.authenticate_client(
+            check = identity_acl.authenticate_client
+            if any(
+                is_password_hash(value)
+                for value in (
+                    identity_acl.admin_password,
+                    identity_acl.guest_password,
+                    identity_acl.ro_password,
+                )
+            ):
+                check = identity_acl.authenticate_client_async
+            authentication = check(
                 client_identity=client_identity,
                 shared_secret=shared_secret,
                 password=password,
@@ -219,15 +231,26 @@ class LoginHelper:
                 # "type" key must not authenticate as a repeater.
                 target_identity_config={"type": identity_type},
             )
-            if success and identity_type == "room_server" and self.room_server_lookup:
-                room = self.room_server_lookup(hash_byte)
-                if room is not None and room.acl is identity_acl:
-                    room.defer_push_after_login()
-                    if already_active:
-                        room.refresh_login_activity(pubkey)
-                    else:
-                        room.reset_login_sync(pubkey, sync_since)
-            return success, permissions
+
+            def finish(result):
+                success, permissions = result
+                if success and identity_type == "room_server" and self.room_server_lookup:
+                    room = self.room_server_lookup(hash_byte)
+                    if room is not None and room.acl is identity_acl:
+                        room.defer_push_after_login()
+                        if already_active:
+                            room.refresh_login_activity(pubkey)
+                        else:
+                            room.reset_login_sync(pubkey, sync_since)
+                return success, permissions
+
+            if inspect.isawaitable(authentication):
+
+                async def complete():
+                    return finish(await authentication)
+
+                return complete()
+            return finish(authentication)
 
         # The client's route as this identity knows it, from its PATH packets.
         # A direct login is answered along it, and a flood login forgets it, as

@@ -640,19 +640,33 @@ class ConfigManager:
                 return False
 
     def _persist_config(
-        self, config: dict, *, normalize_modem: bool = True, preserve_pending_radio: bool = True
+        self,
+        config: dict,
+        *,
+        normalize_modem: bool = True,
+        preserve_pending_radio: bool = True,
+        credential_migration: bool = False,
     ) -> bool:
         """Write a private candidate; the atomic replace is the commit point."""
         temporary_path = None
         try:
             from repeater.config import strip_file_backed_secrets
+            from repeater.credential_store import (
+                disk_config,
+                prepare_credentials,
+                write_store,
+                sync_directory,
+            )
 
-            config = strip_file_backed_secrets(config)
+            staged_credentials = prepare_credentials(config, self.config_path)
             self._stamp_credential_epoch(config)
-            if normalize_modem:
+            if normalize_modem and not credential_migration:
                 normalize_modem_config_in_place(config)
-            if preserve_pending_radio:
+            if preserve_pending_radio and not credential_migration:
                 config = protect_pending_radio_configuration(config, self.config_path)
+            persisted = disk_config(config)
+            if not credential_migration:
+                persisted = strip_file_backed_secrets(persisted)
             # Follow existing symlinks rather than replacing the link itself.
             path = os.path.realpath(self.config_path)
             directory = os.path.dirname(path)
@@ -665,8 +679,11 @@ class ConfigManager:
                 mode="w", encoding="utf-8", dir=directory, prefix=".config-", delete=False
             ) as f:
                 temporary_path = f.name
+                from repeater.file_permissions import copy_file_acl
+
+                copy_file_acl(None, f.fileno())
                 yaml.safe_dump(
-                    config,
+                    persisted,
                     f,
                     default_flow_style=False,
                     indent=2,
@@ -702,13 +719,32 @@ class ConfigManager:
                     # any unreadable/unwritable attribute aborts the replacement.
                     for name in attributes:
                         os.setxattr(f.fileno(), name, os.getxattr(path, name))
+                    copy_file_acl(path, f.fileno())
                 os.fsync(f.fileno())
+            write_store(staged_credentials)
             os.replace(temporary_path, path)
             temporary_path = None
+            try:
+                sync_directory(directory)
+            except OSError:
+                # The replace already committed; do not publish stale credentials.
+                logger.warning("Could not sync config directory after committed replacement")
+            from repeater.password_diagnostics import clear_storage_error
+
+            clear_storage_error(self.config)
             logger.info("Configuration saved to %s", self.config_path)
             return True
-        except Exception:
-            logger.exception("Failed to save config to %s", self.config_path)
+        except Exception as exc:
+            from repeater.credential_store import PasswordStorageError
+            from repeater.password_diagnostics import set_storage_error
+
+            error = (
+                exc
+                if isinstance(exc, PasswordStorageError)
+                else PasswordStorageError("config_write_failed")
+            )
+            set_storage_error(self.config, error)
+            logger.error("%s", error)
             return False
         finally:
             if temporary_path is not None:
@@ -728,8 +764,9 @@ class ConfigManager:
         if security is None:
             return
         try:
-            with open(self.config_path, encoding="utf-8") as source:
-                saved = _security_section(yaml.safe_load(source)) or {}
+            from repeater.credential_store import saved_credentials
+
+            saved = _security_section(saved_credentials(self.config_path)) or {}
         except Exception:
             # Unreadable previous state is treated as a change, never as a match.
             saved = {}
@@ -746,6 +783,9 @@ class ConfigManager:
         security = _security_section(self.config)
         if security is None:
             return
+        from repeater.credential_store import publish_credentials
+
+        publish_credentials(self.config, persisted)
         epoch = (_security_section(persisted) or {}).get(CREDENTIAL_EPOCH_KEY)
         if epoch is None:
             security.pop(CREDENTIAL_EPOCH_KEY, None)
@@ -755,7 +795,9 @@ class ConfigManager:
     @staticmethod
     def _apply_updates(config: dict, updates: dict) -> None:
         for section, values in updates.items():
-            if section == "sx1262" and isinstance(values, dict):
+            if section == "radios" and (values is None or values == []):
+                config.pop("radios", None)
+            elif section == "sx1262" and isinstance(values, dict):
                 hardware = config.setdefault(section, {})
                 hardware.update(values)
                 clear_other_enable_pin(hardware, values)
@@ -1064,35 +1106,31 @@ class ConfigManager:
         Returns:
             Result dict from update_and_save
         """
-        parts = path.split(".")
+        with _CONFIG_WRITE_LOCK:
+            parts = path.split(".")
 
-        if len(parts) == 1:
-            # Top-level key
-            updates = {parts[0]: value}
-        elif len(parts) == 2:
-            # Nested one level (most common case)
-            updates = {parts[0]: {parts[1]: value}}
-        else:
-            # Build nested dict for deeper paths
-            updates = {}
-            current = updates
-            for i, part in enumerate(parts[:-1]):
-                if i == 0:
-                    current[part] = {}
-                    current = current[part]
-                else:
-                    current[part] = {}
-                    current = current[part]
-            current[parts[-1]] = value
+            if len(parts) == 1:
+                # Top-level key
+                updates = {parts[0]: value}
+            elif len(parts) == 2:
+                # Nested one level (most common case)
+                updates = {parts[0]: {parts[1]: value}}
+            else:
+                # Retain sibling credentials when editing one security field.
+                updates = {parts[0]: copy.deepcopy(self.config.get(parts[0], {}))}
+                current = updates
+                for part in parts[:-1]:
+                    current = current.setdefault(part, {})
+                current[parts[-1]] = value
 
-        # Determine which section to live update
-        section = parts[0]
+            # Determine which section to live update
+            section = parts[0]
 
-        return self.update_and_save(
-            updates=updates,
-            live_update=live_update,
-            live_update_sections=[section] if live_update else None,
-        )
+            return self.update_and_save(
+                updates=updates,
+                live_update=live_update,
+                live_update_sections=[section] if live_update else None,
+            )
 
     def get_status(self) -> Dict[str, Any]:
         """
