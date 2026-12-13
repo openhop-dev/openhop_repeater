@@ -967,7 +967,12 @@ def test_a_room_config_without_a_type_still_authenticates_as_a_room(db):
     helper.register_identity("room-a", local, identity_type="room_server", config=config)
     authenticate = helper.handlers[local.get_public_key()[0]].login_handler.authenticate
 
-    assert authenticate(Identity(client.get_public_key()), b"s" * 32, "", 1) == (False, 0)
+    # A blank login follows the room rule (an empty guest password grants
+    # read-write), not the repeater's guest rule: the registered type decides.
+    assert authenticate(Identity(client.get_public_key()), b"s" * 32, "", 1) == (
+        True,
+        PERM_ACL_READ_WRITE,
+    )
     assert "type" not in config
 
 
