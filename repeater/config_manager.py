@@ -644,6 +644,9 @@ class ConfigManager:
         """Write a private candidate; the atomic replace is the commit point."""
         temporary_path = None
         try:
+            from repeater.config import strip_file_backed_secrets
+
+            config = strip_file_backed_secrets(config)
             self._stamp_credential_epoch(config)
             if normalize_modem:
                 normalize_modem_config_in_place(config)

@@ -1,3 +1,4 @@
+import base64
 import copy
 import ctypes
 import ctypes.util
@@ -11,6 +12,7 @@ from unittest.mock import Mock
 import pytest
 import yaml
 
+from repeater.config import load_config, save_config
 from repeater.config_manager import ConfigManager
 
 
@@ -290,3 +292,77 @@ def test_concurrent_managers_serialize_staging_and_saving(tmp_path, monkeypatch)
         assert b.result()["saved"]
     assert config["repeater"] == {"node_name": "before", "first": True, "second": True}
     assert yaml.safe_load(path.read_text()) == config
+
+
+def test_save_to_file_omits_file_backed_identity_key(tmp_path):
+    path = tmp_path / "config.yaml"
+    identity_file = tmp_path / "identity.key"
+    key = bytes(range(32))
+    config = {
+        "repeater": {
+            "node_name": "before",
+            "identity_file": str(identity_file),
+            "identity_key": key,
+        }
+    }
+    manager = ConfigManager(str(path), config)
+    assert manager.save_to_file()
+    saved = yaml.safe_load(path.read_text())
+    assert "identity_key" not in saved["repeater"]
+    assert saved["repeater"]["identity_file"] == str(identity_file)
+    assert config["repeater"]["identity_key"] == key
+
+
+def test_save_config_omits_file_backed_identity_key(tmp_path):
+    path = tmp_path / "config.yaml"
+    identity_file = tmp_path / "identity.key"
+    key = bytes(range(32))
+    config = {
+        "repeater": {
+            "node_name": "before",
+            "identity_file": str(identity_file),
+            "identity_key": key,
+        }
+    }
+    assert save_config(config, str(path))
+    saved = yaml.safe_load(path.read_text())
+    assert "identity_key" not in saved["repeater"]
+    assert saved["repeater"]["identity_file"] == str(identity_file)
+    assert config["repeater"]["identity_key"] == key
+
+
+def test_save_config_writes_identity_key_without_identity_file(tmp_path):
+    path = tmp_path / "config.yaml"
+    key = bytes(range(32))
+    config = {"repeater": {"node_name": "before", "identity_key": key}}
+    assert save_config(config, str(path))
+    saved = yaml.safe_load(path.read_text())
+    assert saved["repeater"]["identity_key"] == key
+    assert config["repeater"]["identity_key"] == key
+
+
+def test_loaded_config_with_both_keys_keeps_runtime_key_and_file_stays_clean(tmp_path):
+    path = tmp_path / "config.yaml"
+    identity_file = tmp_path / "identity.key"
+    file_key = bytes(range(32, 64))
+    embedded_key = bytes(range(32))
+    identity_file.write_bytes(base64.b64encode(file_key))
+    path.write_text(
+        yaml.safe_dump(
+            {
+                "repeater": {
+                    "identity_file": str(identity_file),
+                    "identity_key": embedded_key,
+                }
+            }
+        )
+    )
+
+    config = load_config(str(path))
+    assert config["repeater"]["identity_key"] == embedded_key
+
+    assert save_config(config, str(path))
+    assert "identity_key" not in yaml.safe_load(path.read_text())["repeater"]
+    assert config["repeater"]["identity_key"] == embedded_key
+
+    assert load_config(str(path))["repeater"]["identity_key"] == file_key
