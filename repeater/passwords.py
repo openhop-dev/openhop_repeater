@@ -14,7 +14,12 @@ PASSWORD_MAX_BYTES = 15
 _HASHER = PasswordHasher(
     time_cost=2, memory_cost=19456, parallelism=1, hash_len=32, salt_len=16, type=Type.ID
 )
-_PHC = re.compile(r"\$argon2id\$v=19\$m=19456,t=2,p=1\$[A-Za-z0-9+/]{22}\$[A-Za-z0-9+/]{43}\Z")
+# Canonical unpadded Base64: the 16-byte salt and 32-byte checksum must
+# have zero unused trailing bits, otherwise libargon2 rejects the verifier.
+_PHC = re.compile(
+    r"\$argon2id\$v=19\$m=19456,t=2,p=1\$[A-Za-z0-9+/]{21}[AQgw]"
+    r"\$[A-Za-z0-9+/]{42}[AEIMQUYcgkosw048]\Z"
+)
 _MEMORY_SLOT = threading.BoundedSemaphore(1)
 _WORK_SLOT = threading.BoundedSemaphore(1)
 _WORKER = None
