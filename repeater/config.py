@@ -1,8 +1,10 @@
 import base64
+import binascii
 import copy
 import inspect
 import logging
 import os
+import stat
 from functools import lru_cache
 from pathlib import Path
 from typing import Any, Dict, Optional, overload
@@ -397,9 +399,50 @@ def strip_file_backed_secrets(config_data: dict[str, Any]) -> dict[str, Any]:
         return config_data
 
     repeater = config_data.get("repeater")
-    if isinstance(repeater, dict) and repeater.get("identity_file"):
+    if not isinstance(repeater, dict) or not repeater.get("identity_file"):
+        return config_data
+    if "identity_key" not in repeater:
+        return config_data
+
+    # Only drop the key when the file really holds it. If the file is missing,
+    # unreadable or holds a different key, config.yaml may be the only copy, and
+    # dropping it would make the next start generate a new identity.
+    if _identity_file_holds_key(repeater["identity_file"], repeater["identity_key"]):
         repeater.pop("identity_key", None)
+    else:
+        logger.warning(
+            "Keeping identity_key in the config: %s does not hold the same key",
+            repeater["identity_file"],
+        )
     return config_data
+
+
+def _identity_key_bytes(key: Any) -> list[bytes]:
+    """Return the byte forms an identity_key value may stand for."""
+    if isinstance(key, (bytes, bytearray)):
+        return [bytes(key)]
+    if not isinstance(key, str):
+        return []
+    text = key.strip()
+    forms: list[bytes] = []
+    try:
+        forms.append(bytes.fromhex(text))
+    except ValueError:
+        pass
+    try:
+        forms.append(base64.b64decode(text, validate=True))
+    except (ValueError, binascii.Error):
+        pass
+    return [form for form in forms if form]
+
+
+def _identity_file_holds_key(path: Any, key: Any) -> bool:
+    """True when ``path`` holds the same identity key as ``key``."""
+    try:
+        stored = base64.b64decode(Path(str(path)).expanduser().read_bytes().strip(), validate=True)
+    except (OSError, ValueError, binascii.Error):
+        return False
+    return bool(stored) and stored in _identity_key_bytes(key)
 
 
 def save_config(config_data: Dict[str, Any], config_path: Optional[str] = None) -> bool:
@@ -423,7 +466,9 @@ def save_config(config_data: Dict[str, Any], config_path: Optional[str] = None) 
         config_data = strip_file_backed_secrets(normalize_modem_config(config_data))
         # Create backup of existing config
         config_file = Path(config_path)
+        previous_mode = None
         if config_file.exists():
+            previous_mode = stat.S_IMODE(config_file.stat().st_mode)
             backup_path = config_file.with_suffix(".yaml.backup")
             config_file.rename(backup_path)
             logger.info(f"Created backup at {backup_path}")
@@ -438,6 +483,10 @@ def save_config(config_data: Dict[str, Any], config_path: Optional[str] = None) 
                 allow_unicode=True,
                 width=1000000,
             )
+        if previous_mode is not None:
+            # Keep a private config private: the new file would otherwise get
+            # the umask default (often 0644) instead of the original mode.
+            os.chmod(config_path, previous_mode)
 
         logger.info(f"Saved configuration to {config_path}")
         return True
