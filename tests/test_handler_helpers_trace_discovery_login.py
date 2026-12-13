@@ -546,6 +546,38 @@ def test_login_register_identity_room_server_requires_passwords():
     assert 0x51 not in helper.handlers
 
 
+@pytest.mark.parametrize(
+    ("identity_type", "guest_settings", "expected_warning"),
+    [
+        ("room_server", {}, True),
+        ("room_server", {"guest_password": ""}, True),
+        ("room_server", {"guest_password": "guest"}, False),
+        ("repeater", {}, False),
+    ],
+)
+def test_login_register_identity_warns_about_anonymous_room_posting(
+    caplog, identity_type, guest_settings, expected_warning
+):
+    helper = LoginHelper(identity_manager=MagicMock(), packet_injector=AsyncMock())
+    identity = FakeIdentity(0x51)
+    settings = {"admin_password": "admin", **guest_settings}
+    config = {"settings": settings, "repeater": {"security": settings}}
+
+    helper.register_identity("test-node", identity, identity_type=identity_type, config=config)
+
+    assert 0x51 in helper.handlers
+    warnings = [
+        record.getMessage()
+        for record in caplog.records
+        if record.name == "LoginHelper" and record.levelname == "WARNING"
+    ]
+    assert len(warnings) == int(expected_warning)
+    if expected_warning:
+        assert "'test-node'" in warnings[0]
+        assert "Anonymous users can log in and post" in warnings[0]
+        assert "Set a guest password (settings.guest_password)" in warnings[0]
+
+
 def test_login_register_identity_repeater_creates_acl_and_handler():
     helper = LoginHelper(identity_manager=MagicMock(), packet_injector=AsyncMock())
     identity = FakeIdentity(0x52)

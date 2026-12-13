@@ -87,6 +87,13 @@ class LoginHelper:
                 )
                 return
 
+            if not guest_password:
+                logger.warning(
+                    "Room server %r has no guest password. Anonymous users can log in and post. "
+                    "Set a guest password (settings.guest_password) to close anonymous posting.",
+                    name,
+                )
+
             # Use configured passwords from settings
             final_security = {
                 # Above firmware's 32: room servers store admins only, so their

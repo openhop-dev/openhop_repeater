@@ -197,6 +197,8 @@ async def test_blank_room_login_preserves_acl_cursor(tmp_path, monkeypatch, rest
     clock += 1
     assert await login.process_login_packet(_build_login_packet(client, identity, "", room=True))
     assert room.next_push_time == clock + 2
+    # A known member's blank login only refreshes activity: it keeps its role.
+    assert login.get_acl_for_identity(hash_byte).get_client(client.get_public_key()).is_admin()
     await room.get_unsynced_count(client.get_public_key())
     state = db.get_client_sync(room_hash, pubkey)
     assert state["sync_since"] == 10
