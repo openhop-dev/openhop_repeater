@@ -812,7 +812,10 @@ storage:
 
 
 mqtt_brokers:
-  iata_code: "Test"  # e.g., "SFO", "LHR", "Test"
+  # IATA code for the region this observer reports. Set it before enabling a
+  # broker. "XXX" is the MC2MQTT "not set" code: the broker auto-rejects that
+  # region, which keeps an unconfigured node out of the lenient "test" region.
+  iata_code: "XXX"  # e.g., "SFO", "LHR"
   status_interval: 300 # How often a status message is sent (in seconds)
   owner: ""
   email: ""
