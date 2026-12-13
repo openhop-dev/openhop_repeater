@@ -253,6 +253,89 @@ def test_publish_status_still_defaults_the_fields_a_provider_omits():
     assert status["stats"]["queue_len"] == 0
 
 
+def _node_battery_getter(readings):
+    """The daemon's node battery lookup over canned sensor readings."""
+    from repeater.main import RepeaterDaemon
+
+    daemon = RepeaterDaemon(
+        {"repeater": {"node_name": "test-node", "mode": "forward"}}, radio=object()
+    )
+    daemon.sensor_manager = (
+        None if readings is None else SimpleNamespace(get_summary=lambda: {"readings": readings})
+    )
+    return daemon._node_battery_mv
+
+
+def _reading(name, data, ok=True):
+    return {"name": name, "type": name, "ok": ok, "timestamp": "t", "data": data}
+
+
+def test_status_reports_the_battery_in_millivolts():
+    # Other MeshCore senders publish ``battery_mv`` as an integer, so an
+    # observer reading this node's status sees the same units.
+    collector = _make_collector()
+    collector.repeater_handler = _handler()
+    collector.battery_mv_getter = _node_battery_getter(
+        [_reading("victron", {"battery_voltage_v": 3.72})]
+    )
+
+    status = _publish_status(collector._get_live_stats)
+
+    assert status["stats"]["battery_mv"] == 3720
+    assert isinstance(status["stats"]["battery_mv"], int)
+
+
+def test_status_uses_bus_voltage_when_only_the_hat_reports_one():
+    collector = _make_collector()
+    collector.repeater_handler = _handler()
+    collector.battery_mv_getter = _node_battery_getter(
+        [_reading("ina219", {"bus_voltage_v": 12.46})]
+    )
+
+    status = _publish_status(collector._get_live_stats)
+
+    assert status["stats"]["battery_mv"] == 12460
+
+
+def test_status_omits_the_battery_when_no_sensor_has_a_reading():
+    collector = _make_collector()
+    collector.repeater_handler = _handler()
+    collector.battery_mv_getter = _node_battery_getter(None)
+
+    status = _publish_status(collector._get_live_stats)
+
+    assert "battery_mv" not in status["stats"]
+
+
+def test_status_omits_unusable_battery_readings():
+    for data in (
+        {"battery_voltage_mv": 0},
+        {"battery_voltage_mv": -4100},
+        {"battery_voltage_mv": float("nan")},
+        {"battery_voltage_v": float("inf")},
+        {"battery_voltage_v": "n/a"},
+    ):
+        collector = _make_collector()
+        collector.repeater_handler = _handler()
+        collector.battery_mv_getter = _node_battery_getter([_reading("modem", data)])
+
+        assert "battery_mv" not in _publish_status(collector._get_live_stats)["stats"]
+
+
+def test_status_survives_a_broken_battery_lookup():
+    def boom():
+        raise RuntimeError("sensor manager exploded")
+
+    collector = _make_collector()
+    collector.repeater_handler = _handler()
+    collector.battery_mv_getter = boom
+
+    status = _publish_status(collector._get_live_stats)
+
+    assert "battery_mv" not in status["stats"]
+    assert status["stats"]["uptime_secs"] == 60
+
+
 PER_RADIO_AIRTIME = [
     {
         "radio_id": "local",

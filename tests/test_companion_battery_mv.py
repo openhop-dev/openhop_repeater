@@ -44,17 +44,17 @@ def _reading(name, data, ok=True):
 
 
 def test_returns_zero_without_a_sensor_manager():
-    assert _daemon()._companion_battery_mv() == 0
+    assert _daemon()._node_battery_mv() == 0
 
 
 def test_reads_battery_voltage_mv():
     daemon = _daemon([_reading("modem", {"battery_voltage_mv": 4213})])
-    assert daemon._companion_battery_mv() == 4213
+    assert daemon._node_battery_mv() == 4213
 
 
 def test_derives_millivolts_from_volts():
     daemon = _daemon([_reading("modem", {"battery_voltage_v": 3.72})])
-    assert daemon._companion_battery_mv() == 3720
+    assert daemon._node_battery_mv() == 3720
 
 
 @pytest.mark.asyncio
@@ -97,7 +97,7 @@ async def test_remote_and_companion_frames_choose_the_same_voltage(readings, exp
     )
 
     server = CompanionFrameServer(
-        bridge=SimpleNamespace(), companion_hash="test", batt_getter=daemon._companion_battery_mv
+        bridge=SimpleNamespace(), companion_hash="test", batt_getter=daemon._node_battery_mv
     )
     server._write_frame = MagicMock()
     await server._handle_cmd(bytes([CMD_GET_BATT_AND_STORAGE]))
@@ -115,7 +115,7 @@ def test_skips_failed_and_batteryless_readings():
             _reading("modem", {"battery_voltage_mv": 3980}),
         ]
     )
-    assert daemon._companion_battery_mv() == 3980
+    assert daemon._node_battery_mv() == 3980
 
 
 def test_ignores_out_of_range_and_unparseable_values():
@@ -128,7 +128,7 @@ def test_ignores_out_of_range_and_unparseable_values():
         {"battery_voltage_mv": float("inf")},
         {"battery_voltage_v": float("-inf")},
     ):
-        assert _daemon([_reading("modem", data)])._companion_battery_mv() == 0
+        assert _daemon([_reading("modem", data)])._node_battery_mv() == 0
 
 
 def test_never_raises_when_the_sensor_manager_misbehaves():
@@ -137,7 +137,7 @@ def test_never_raises_when_the_sensor_manager_misbehaves():
 
     daemon = RepeaterDaemon(_base_config(), radio=object())
     daemon.sensor_manager = SimpleNamespace(get_summary=boom)
-    assert daemon._companion_battery_mv() == 0
+    assert daemon._node_battery_mv() == 0
 
 
 def test_companion_storage_dir_uses_default_path():

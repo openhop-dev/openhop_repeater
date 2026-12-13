@@ -677,6 +677,11 @@ class RepeaterDaemon:
             else:
                 logger.info("No configured sensors loaded")
 
+            # MQTT /status reports the node battery from the same sensor
+            # readings the companion stats do, so both agree on the voltage.
+            if self.repeater_handler and self.repeater_handler.storage:
+                self.repeater_handler.storage.battery_mv_getter = self._node_battery_mv
+
             self.gps_service = GPSService(
                 self.config,
                 location_update_callback=self._update_repeater_location_from_gps,
@@ -1053,7 +1058,7 @@ class RepeaterDaemon:
                     sqlite_handler=sqlite_handler,
                     local_hash=self.local_hash,
                     stats_getter=self._get_companion_stats,
-                    batt_getter=self._companion_battery_mv,
+                    batt_getter=self._node_battery_mv,
                     storage_dir=self._companion_storage_dir(),
                     control_handler=(
                         self.discovery_helper.control_handler if self.discovery_helper else None
@@ -1332,7 +1337,7 @@ class RepeaterDaemon:
             sqlite_handler=sqlite_handler,
             local_hash=self.local_hash,
             stats_getter=self._get_companion_stats,
-            batt_getter=self._companion_battery_mv,
+            batt_getter=self._node_battery_mv,
             storage_dir=self._companion_storage_dir(),
             control_handler=(
                 self.discovery_helper.control_handler if self.discovery_helper else None
@@ -1623,14 +1628,15 @@ class RepeaterDaemon:
         except Exception:  # pragma: no cover - defensive
             return None
 
-    def _companion_battery_mv(self) -> int:
-        """Battery voltage in mV for the companion core-stats frame.
+    def _node_battery_mv(self) -> int:
+        """Battery voltage in mV for anything that reports the node's battery.
 
-        MeshCore companion clients show the battery of the device they are
-        connected to. A Python repeater has no battery of its own, but a sensor
-        plug-in often reports one -- an attached UPS HAT, or the battery of an
-        openHop modem the repeater is driving. Prefer a usable battery reading,
-        then fall back to a sensor's bus voltage, as remote status does.
+        MeshCore companion clients and MQTT observers both show the battery of
+        the device they are connected to. A Python repeater has no battery of
+        its own, but a sensor plug-in often reports one -- an attached UPS HAT,
+        or the battery of an openHop modem the repeater is driving. Prefer a
+        usable battery reading, then fall back to a sensor's bus voltage, as
+        remote status does.
 
         Returns 0 when nothing is available, which is what clients already
         expect for a mains-powered node.
@@ -1640,7 +1646,7 @@ class RepeaterDaemon:
         try:
             readings = (self.sensor_manager.get_summary() or {}).get("readings") or []
         except Exception:  # pragma: no cover - defensive; stats must never raise
-            logger.debug("companion battery lookup failed", exc_info=True)
+            logger.debug("battery voltage lookup failed", exc_info=True)
             return 0
 
         return battery_voltage_mv(readings)
@@ -1673,7 +1679,7 @@ class RepeaterDaemon:
             queue_len += getattr(getattr(bridge, "message_queue", None), "count", 0) or 0
         if stats_type == STATS_TYPE_CORE:
             return {
-                "battery_mv": self._companion_battery_mv(),
+                "battery_mv": self._node_battery_mv(),
                 "uptime_secs": uptime_secs,
                 "errors": 0,
                 "queue_len": min(255, queue_len),

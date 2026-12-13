@@ -127,6 +127,9 @@ class StorageCollector:
         # rate-limit stats dict the sidebar's advert tier reads.
         self.advert_stats_getter = None
         self.modem_status_getter: Callable[[], list[str]] | None = None
+        # Wired by the daemon once the sensor manager exists; returns the
+        # node's battery voltage in millivolts, or 0 when it has none.
+        self.battery_mv_getter: Callable[[], int] | None = None
         self._last_noise_floor_dbm: Optional[float] = None
         self._stats_broadcast_seq = 0
         self._ws_stats_broadcast_interval_sec: float = 5.0
@@ -247,6 +250,19 @@ class StorageCollector:
         # Add noise floor if available
         if noise_floor is not None:
             stats["noise_floor"] = noise_floor
+
+        # Battery voltage: other MeshCore MQTT senders report it as integer
+        # millivolts, so only publish one when a sensor actually has a usable
+        # reading -- a missing key beats a misleading 0 on a mains-powered node.
+        battery_mv = 0
+        getter = getattr(self, "battery_mv_getter", None)
+        if getter:
+            try:
+                battery_mv = int(getter() or 0)
+            except Exception as e:  # noqa: BLE001 - status must survive a bad lookup
+                logger.debug(f"Could not read battery voltage: {e}")
+        if battery_mv > 0:
+            stats["battery_mv"] = battery_mv
 
         return stats
 
