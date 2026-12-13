@@ -5961,7 +5961,7 @@ class APIEndpoints:
 
                 # Keep region table compatible with firmware "region default": if non-null
                 # and missing, auto-create region and ensure flood allow.
-                if default_region:
+                if default_region and default_region != "*":
                     storage = self._get_storage()
                     records = storage.get_transport_keys() or []
 

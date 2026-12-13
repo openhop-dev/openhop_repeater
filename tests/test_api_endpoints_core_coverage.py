@@ -2908,6 +2908,12 @@ def test_transport_keys_and_transport_key_and_unscoped_policy(cherrypy_ctx):
     assert got_default_after["data"]["default_region"] == "alpha"
 
     request.method = "POST"
+    storage.create_transport_key.reset_mock()
+    request.json = {"default_region": "*"}
+    assert api.default_region()["success"] is True
+    assert api.config["mesh"]["default_region"] == "*"
+    storage.create_transport_key.assert_not_called()
+
     request.json = {"default_region": None}
     clear_default = api.default_region()
     assert clear_default["success"] is True

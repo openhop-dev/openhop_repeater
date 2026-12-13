@@ -1,6 +1,5 @@
 import base64
-import sys
-import types
+import hashlib
 from pathlib import Path
 
 import pytest
@@ -64,34 +63,37 @@ def test_transport_key_crud_cycle(tmp_path):
     assert h.delete_transport_key(key_id) is False
 
 
-def test_generate_transport_key_uses_implicit_hashtag_region(tmp_path, monkeypatch):
+@pytest.mark.parametrize("name", ["test", "#test"])
+def test_generate_transport_key_derives_public_key(tmp_path, name):
     h = _make_handler(tmp_path)
+    assert base64.b64decode(h.generate_transport_key(name)).hex() == (
+        "9cd8fcf22a47333b591d96a2b848b73f"
+    )
 
-    captured = {}
-    fake_transport_keys = types.ModuleType("openhop_core.protocol.transport_keys")
 
-    def _fake_get_auto_key_for(name: str) -> bytes:
-        captured["name"] = name
-        return b"0123456789abcdef"
+def test_generate_transport_key_accepts_firmware_name_bytes(tmp_path):
+    h = _make_handler(tmp_path)
+    # The firmware's byte rule includes '_' and multibyte UTF-8.
+    expected = hashlib.sha256(b"#Qu\xc3\xa9bec_1").digest()[:16]
+    assert base64.b64decode(h.generate_transport_key("Québec_1")) == expected
 
-    fake_transport_keys.get_auto_key_for = _fake_get_auto_key_for
 
-    fake_protocol = types.ModuleType("openhop_core.protocol")
-    fake_protocol.transport_keys = fake_transport_keys
+def test_generate_transport_key_uses_16_random_bytes_for_private_region(tmp_path, monkeypatch):
+    h = _make_handler(tmp_path)
+    monkeypatch.setattr("repeater.data_acquisition.sqlite_handler.secrets.token_bytes", bytes)
+    assert base64.b64decode(h.generate_transport_key("$private")) == bytes(16)
 
-    fake_core = types.ModuleType("openhop_core")
-    fake_core.protocol = fake_protocol
 
-    monkeypatch.setitem(sys.modules, "openhop_core", fake_core)
-    monkeypatch.setitem(sys.modules, "openhop_core.protocol", fake_protocol)
-    monkeypatch.setitem(sys.modules, "openhop_core.protocol.transport_keys", fake_transport_keys)
-
-    generated = h.generate_transport_key("eu")
-    generated_bytes = base64.b64decode(generated)
-
-    assert captured["name"] == "eu"
-    assert generated_bytes == b"0123456789abcdef"
-    assert len(generated_bytes) == 16
+@pytest.mark.parametrize("name", ["bad name", "eu/west", "eu:west", "*", "eu\0west"])
+def test_rejects_invalid_transport_region_names(tmp_path, name):
+    h = _make_handler(tmp_path)
+    with pytest.raises(ValueError, match="characters MeshCore disallows"):
+        h.generate_transport_key(name)
+    with pytest.raises(ValueError, match="characters MeshCore disallows"):
+        h.create_transport_key(name, "allow", transport_key=base64.b64encode(bytes(16)).decode())
+    with pytest.raises(ValueError, match="characters MeshCore disallows"):
+        h.sync_transport_keys([{"node_id": "1", "name": name, "flood_policy": "allow"}])
+    assert h.get_transport_keys() == []
 
 
 def test_room_messages_and_sync_flow(tmp_path):
