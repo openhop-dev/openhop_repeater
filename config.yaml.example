@@ -18,7 +18,9 @@ repeater:
 
   # Identity key (alternative to identity_file)
   # Store the private key directly in config as binary (set by convert_firmware_key.sh)
-  # If both identity_file and identity_key are set, identity_key takes precedence
+  # If both identity_file and identity_key are set, identity_key takes precedence.
+  # Saving the config only drops identity_key when identity_file already holds
+  # the same key, so config.yaml is never left without the node's only copy.
   # identity_key: null
 
   # Owner information (shown to clients requesting owner info)
@@ -725,7 +727,9 @@ sx1262:
   txen_pin: -1
   rxen_pin: -1
 
-  # Optional radio power-enable pin(s) driven HIGH during init
+  # Optional radio power-enable pin(s) driven HIGH during init. Use one or the
+  # other: a non-empty en_pins list wins over en_pin, and the setup script,
+  # wizard and config import keep only the one they write.
   en_pin: -1
   # en_pins: [26, 23]
 
