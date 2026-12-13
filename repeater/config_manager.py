@@ -10,6 +10,7 @@ from typing import Any, Dict, List, Optional
 import yaml
 
 from repeater.authentication import CREDENTIAL_EPOCH_KEY, new_credential_epoch
+from repeater.config import clear_other_enable_pin, normalize_radio_entry_enable_pins
 from repeater.logging_utils import normalize_log_level
 from repeater.mcp.config import ConfigError as MCPConfigError, parse_settings as parse_mcp_settings
 from repeater.modem_config import normalize_modem_config_in_place
@@ -751,7 +752,14 @@ class ConfigManager:
     @staticmethod
     def _apply_updates(config: dict, updates: dict) -> None:
         for section, values in updates.items():
-            if (
+            if section == "sx1262" and isinstance(values, dict):
+                hardware = config.setdefault(section, {})
+                hardware.update(values)
+                clear_other_enable_pin(hardware, values)
+            elif section == "radios" and isinstance(values, list):
+                normalize_radio_entry_enable_pins(values)
+                config[section] = values
+            elif (
                 section == "mcp"
                 and isinstance(values, dict)
                 and not isinstance(config.get(section), dict)
@@ -808,7 +816,9 @@ class ConfigManager:
                         daemon_config[section] = {}
 
                     # Deep copy the section to avoid reference issues
-                    if isinstance(self.config[section], dict):
+                    if section == "sx1262":
+                        daemon_config[section] = copy.deepcopy(self.config[section])
+                    elif isinstance(self.config[section], dict):
                         daemon_config[section].update(self.config[section])
                     else:
                         daemon_config[section] = self.config[section]

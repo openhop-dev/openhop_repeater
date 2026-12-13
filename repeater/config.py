@@ -251,6 +251,43 @@ def get_node_info(config: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
+def clear_other_enable_pin(section: dict, updates: dict) -> None:
+    """Keep one enable-pin spelling after an explicit SX1262 update."""
+    if "en_pins" in updates:
+        section.pop("en_pin", None)
+    elif "en_pin" in updates:
+        section.pop("en_pins", None)
+
+
+def normalize_radio_entry_enable_pins(radios: list) -> None:
+    for entry in radios:
+        hardware = entry.get("sx1262") if isinstance(entry, dict) else None
+        if isinstance(hardware, dict):
+            clear_other_enable_pin(hardware, hardware)
+
+
+def _warn_conflicting_enable_pins(section: str, hardware: Any) -> None:
+    if not isinstance(hardware, dict):
+        return
+    en_pin = hardware.get("en_pin")
+    en_pins = hardware.get("en_pins")
+    # Only a real disagreement is worth a warning: en_pin unset (-1) beside an
+    # en_pins list is the normal shape for boards that use the list.
+    if not en_pins or en_pin in (None, -1, "-1"):
+        return
+    try:
+        if int(en_pin) in [int(p) for p in en_pins]:
+            return
+    except (TypeError, ValueError):
+        pass
+    logger.warning(
+        "%s has both en_pin=%r and en_pins=%r; en_pins will be used.",
+        section,
+        hardware["en_pin"],
+        hardware["en_pins"],
+    )
+
+
 def load_config(config_path: Optional[str] = None) -> Dict[str, Any]:
     if config_path is None:
         config_path = os.getenv(
@@ -275,6 +312,17 @@ def load_config(config_path: Optional[str] = None) -> Dict[str, Any]:
             logger.info(f"Loaded config from {config_path}")
     except Exception as e:
         raise ConfigurationError(f"Failed to load configuration from {config_path}: {e}") from e
+
+    _warn_conflicting_enable_pins("sx1262", config.get("sx1262"))
+    radios = config.get("radios")
+    if isinstance(radios, list):
+        for index, entry in enumerate(radios):
+            if isinstance(entry, dict):
+                radio_id = entry.get("id") or entry.get("radio_id")
+                section = f"radios[{index}].sx1262"
+                if radio_id is not None:
+                    section += f" (radio {radio_id!r})"
+                _warn_conflicting_enable_pins(section, entry.get("sx1262"))
 
     storage_dir = resolve_storage_dir(config, config_path=config_path)
     if "storage" not in config or not isinstance(config.get("storage"), dict):

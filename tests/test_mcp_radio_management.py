@@ -50,6 +50,34 @@ async def apply_changes(session, operations):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("settings", "expected"),
+    [
+        ({"en_pin": 26}, {"en_pin": 26}),
+        ({"en_pins": [0]}, {"en_pins": [0]}),
+        ({"en_pin": 26, "en_pins": [0]}, {"en_pins": [0]}),
+    ],
+)
+async def test_add_sx1262_radio_writes_one_enable_pin_setting(controls, settings, expected):
+    async with controls.client() as session:
+        result = await apply_changes(
+            session,
+            [
+                {
+                    "action": "add",
+                    "id": "second",
+                    "radio_type": "sx1262",
+                    "sx1262": {"cs_id": 1, **settings},
+                },
+            ],
+        )
+        assert result["saved"] is True
+
+    saved = yaml.safe_load(controls.path.read_text())
+    assert saved["radios"][1]["sx1262"] == {"cs_id": 1, **expected}
+
+
+@pytest.mark.asyncio
 async def test_read_only_inspects_saved_and_loaded_radios_without_secrets(controls):
     before = controls.path.read_bytes()
     async with controls.client("read_only") as session:

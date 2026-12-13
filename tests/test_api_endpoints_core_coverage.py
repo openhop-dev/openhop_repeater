@@ -836,6 +836,49 @@ def test_config_import_rejects_missing_config_object(cherrypy_ctx):
     assert "Missing or invalid 'config' object" in result["error"]
 
 
+@pytest.mark.parametrize("transactional", [False, True], ids=["legacy", "owner-transaction"])
+@pytest.mark.parametrize(
+    ("patch", "expected"),
+    [
+        ({"en_pin": 25}, {"en_pin": 25}),
+        ({"en_pins": [12]}, {"en_pins": [12]}),
+        ({"irq_pin": 16}, {"en_pin": 26, "en_pins": [0], "irq_pin": 16}),
+    ],
+)
+def test_config_import_updates_sx1262_enable_pins(
+    cherrypy_ctx, monkeypatch, tmp_path, transactional, patch, expected
+):
+    request, _ = cherrypy_ctx
+    request.method = "POST"
+    request.user = {"username": "admin", "auth_type": "jwt"}
+    monkeypatch.setattr("repeater.web.api_endpoints.is_owner_session", lambda: True)
+    api = _make_api({"sx1262": {"en_pin": 26, "en_pins": [0]}})
+    path = tmp_path / "config.yaml"
+    api._config_path = str(path)
+    api.config_manager = ConfigManager(str(path), api.config)
+    request.json = {
+        "config": {
+            "sx1262": patch,
+            "radios": [
+                {"id": "single", "sx1262": {"en_pin": 25}},
+                {"id": "list", "sx1262": {"en_pins": [12]}},
+                {"id": "both", "sx1262": {"en_pin": 25, "en_pins": [12]}},
+            ],
+        }
+    }
+    if transactional:
+        request.json["config"]["mcp"] = {"enabled": False}
+
+    assert api.config_import()["success"] is True
+    saved = yaml.safe_load(path.read_text())
+    assert api.config["sx1262"] == saved["sx1262"] == expected
+    assert [entry["sx1262"] for entry in saved["radios"]] == [
+        {"en_pin": 25},
+        {"en_pins": [12]},
+        {"en_pins": [12]},
+    ]
+
+
 def test_config_import_updates_sections_and_preserves_redacted(cherrypy_ctx):
     request, _ = cherrypy_ctx
     request.method = "POST"
