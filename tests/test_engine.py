@@ -2824,6 +2824,8 @@ class TestEngineTransmissionAndBackgroundLifecycle:
         handler.airtime_mgr.calculate_airtime = MagicMock(return_value=120.0)
         handler.airtime_mgr.can_transmit = MagicMock(return_value=(False, 2.0))
 
+        # The relay window is patched to a non-zero value to prove the local path
+        # never consults it: only the duty-cycle wait moves the send.
         with patch.object(handler, "_calculate_tx_delay", return_value=0.5):
             loop = asyncio.get_running_loop()
             completed = loop.create_future()
@@ -2846,11 +2848,49 @@ class TestEngineTransmissionAndBackgroundLifecycle:
         handler.schedule_retransmit.assert_awaited_once()
         args = handler.schedule_retransmit.await_args.args
         assert args[0] is pkt
-        assert args[1] == pytest.approx(2.5)  # original delay + duty-cycle wait
+        assert args[1] == pytest.approx(2.0)  # duty-cycle wait only, no relay delay
         assert args[2] == 120.0
         assert handler.forwarded_count == 1
         assert handler.dropped_count == 0
         assert handler.recent_packets[-1]["lbt_attempts"] == 2
+
+    @pytest.mark.asyncio
+    async def test_local_tx_skips_the_relay_delay_that_relays_still_take(self, handler):
+        """An originated packet goes out at once; a relay still waits its turn.
+
+        MeshCore's sendFlood/sendDirect/sendZeroHop default delay_millis to 0 and
+        the companion's own sends pass no delay, so the random window
+        (getRetransmitDelay) sizes relays only.
+        """
+        handler.airtime_mgr.calculate_airtime = MagicMock(return_value=20.0)
+        handler.airtime_mgr.can_transmit = MagicMock(return_value=(True, 0.0))
+        handler.airtime_mgr.record_tx = MagicMock()
+        handler.airtime_mgr.record_rx = MagicMock()
+        handler.dispatcher.send_packet = AsyncMock(return_value=True)
+
+        loop = asyncio.get_running_loop()
+        completed = loop.create_future()
+        completed.set_result(True)
+        handler.schedule_retransmit = AsyncMock(return_value=completed)
+
+        with (
+            patch.object(handler, "_calculate_tx_delay", return_value=1.5),
+            patch("repeater.engine.asyncio.sleep", new_callable=AsyncMock),
+        ):
+            await handler(
+                _make_flood_packet(payload=b"\x61\x62"),
+                {"snr": 0.0, "rssi": -50},
+                local_transmission=True,
+            )
+            await handler(
+                _make_flood_packet(payload=b"\x63\x64", path=b"\x11"),
+                {"snr": 0.0, "rssi": -50},
+                local_transmission=False,
+            )
+
+        originated, relayed = handler.schedule_retransmit.await_args_list
+        assert originated.args[1] == 0.0
+        assert relayed.args[1] == pytest.approx(1.5)
 
     @pytest.mark.asyncio
     async def test_local_deferred_tx_failure_decrements_forwarded_counter(self, handler):

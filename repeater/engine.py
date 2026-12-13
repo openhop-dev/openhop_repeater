@@ -478,8 +478,12 @@ class RepeaterHandler(BaseHandler):
         if local_transmission and allow_local_tx:
             # Mark local packet as seen to prevent duplicate processing when received back
             self.mark_seen(packet, packet_hash=pkt_hash_full)
-            # Calculate transmission delay for local packets
-            delay = self._calculate_tx_delay(packet, snr)
+            # A packet this node originates has no competing repeater to defer to,
+            # so it goes out at once. MeshCore's sendFlood/sendDirect/sendZeroHop
+            # default delay_millis to 0 and the companion's own sends pass no
+            # delay; the random window belongs to relays (getRetransmitDelay).
+            # Duty cycle, LBT and the TX queue still apply below.
+            delay = 0.0
             result = (packet, delay)
             forwarded_path_hashes = packet.get_path_hashes_hex()
             if logger.isEnabledFor(logging.DEBUG):
@@ -1703,6 +1707,11 @@ class RepeaterHandler(BaseHandler):
         return packet_score(snr, spreading_factor, packet_len)
 
     def _calculate_tx_delay(self, packet: Packet, snr: float = 0.0) -> float:
+        """Random relay window for a packet heard on RF and being repeated.
+
+        Mirrors MeshCore's getRetransmitDelay/getDirectRetransmitDelay, which
+        only ever size a relay. A packet this node originates is not delayed.
+        """
 
         packet_len = packet.get_raw_length()
         airtime_ms = self.airtime_mgr.calculate_airtime(packet_len)
