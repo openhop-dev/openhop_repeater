@@ -333,6 +333,20 @@ sensors:
     #     heater_temp_c: 320
     #     heater_ms: 150
 
+    # Example Ecowitt / Fine Offset weather-station gateway over its local HTTP
+    # API (GW1000/GW1100/GW2000/GW3000 class). No cloud account is needed: the
+    # gateway serves JSON at /get_livedata_info?cmd=get_livedata_info on its web
+    # port. Readings become telemetry on the node's channel map (temperature,
+    # humidity, pressure, wind direction, supply voltage, illuminance).
+    # - type: ecowitt
+    #   name: backyard-weather
+    #   enabled: true
+    #   settings:
+    #     host: 192.168.1.50      # gateway address (hostname or IP, IPv6 ok)
+    #     port: 80
+    #     poll_interval_seconds: 60.0
+    #     timeout_seconds: 5.0
+
     # Example Waveshare UPS D Hat 
     # - type: waveshare_ups_d
     #   name: battery
