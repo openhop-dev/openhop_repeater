@@ -37,7 +37,7 @@ dependencies = [
     "cherrypy-cors==1.7.0",
     "psutil>=5.9.0",
     "pyserial>=3.5",
-    "pyjwt>=2.8.0",
+    "pyjwt>=2.15.1,<3",
     "ws4py>=0.6.0",
 ]
 
