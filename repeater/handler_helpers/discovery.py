@@ -129,6 +129,7 @@ class DiscoveryHelper:
         local_identity,
         packet_injector=None,
         node_type: int = 2,
+        config=None,
         log_fn=None,
         debug_log_fn=None,
         response_jitter_ms: int = DEFAULT_DISCOVERY_RESPONSE_JITTER_MS,
@@ -140,6 +141,7 @@ class DiscoveryHelper:
             local_identity: The LocalIdentity instance for this repeater
             packet_injector: Callable to inject new packets into the router for sending
             node_type: Node type identifier (2 = Repeater)
+            config: Full repeater config, read per request so live mode edits apply
             log_fn: Optional logging function for ControlHandler
             debug_log_fn: Optional logging for verbose ControlHandler messages (e.g. callback
                 presence). Pass logger.debug to avoid INFO noise when forwarding to companions.
@@ -150,6 +152,7 @@ class DiscoveryHelper:
         self.local_identity = local_identity
         self.packet_injector = packet_injector  # Function to inject packets into router
         self.node_type = node_type
+        self.config = config if isinstance(config, dict) else {}
         self.response_jitter_ms = max(0, int(response_jitter_ms))
 
         # Create ControlHandler internally as a parsing utility
@@ -423,6 +426,17 @@ class DiscoveryHelper:
 
         task.add_done_callback(_on_done)
 
+    def _repeat_enabled(self) -> bool:
+        """Firmware gates the discovery reply on ``!_prefs.disable_fwd``
+        (MyMesh.cpp:926-928), so a repeater that is not forwarding
+        (monitor / no_tx mode) must stay silent. Read per request so a live
+        mode change takes effect without a restart.
+        """
+        mode = self.config.get("repeater", {}).get("mode", "forward")
+        if mode not in ("forward", "monitor", "no_tx"):
+            mode = "forward"
+        return mode == "forward"
+
     def _on_discovery_request(self, request_data: dict) -> None:
         """
         Handle incoming discovery request.
@@ -430,6 +444,10 @@ class DiscoveryHelper:
         Args:
             request_data: Dictionary containing the parsed discovery request
         """
+        if not self._repeat_enabled():
+            logger.debug("Repeat disabled; ignoring discovery request")
+            return
+
         try:
             tag = request_data.get("tag", 0)
             filter_byte = request_data.get("filter", 0)

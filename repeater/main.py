@@ -619,6 +619,7 @@ class RepeaterDaemon:
                     local_identity=self.local_identity,
                     packet_injector=self.router.inject_packet,
                     node_type=2,
+                    config=self.config,
                     log_fn=logger.info,
                     debug_log_fn=logger.debug,
                 )
