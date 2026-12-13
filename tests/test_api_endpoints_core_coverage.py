@@ -2876,6 +2876,25 @@ def test_advert_contact_and_rate_limit_stats_endpoints(cherrypy_ctx):
     assert ok == {"success": True, "data": {"tier": "normal"}}
 
 
+def test_transport_key_put_surfaces_invalid_region_name(cherrypy_ctx, tmp_path):
+    request, _ = cherrypy_ctx
+    api = _make_api({"mesh": {}})
+    storage = SQLiteHandler(tmp_path)
+    key_id = storage.create_transport_key("original", "allow")
+    _attach_storage(api, storage)
+
+    request.method = "PUT"
+    request.json = {"name": "eu west"}
+    response = api.transport_key(str(key_id))
+
+    assert response["success"] is False
+    assert (
+        response["error"]
+        == "Transport region name 'eu west' contains characters MeshCore disallows"
+    )
+    assert api.transport_key("x")["error"] == "Invalid key_id format"
+
+
 def test_transport_keys_and_transport_key_and_unscoped_policy(cherrypy_ctx):
     request, _ = cherrypy_ctx
     api = _make_api({"mesh": {}})
@@ -2951,6 +2970,12 @@ def test_transport_keys_and_transport_key_and_unscoped_policy(cherrypy_ctx):
     assert got_default_after["data"]["default_region"] == "alpha"
 
     request.method = "POST"
+    storage.create_transport_key.reset_mock()
+    request.json = {"default_region": "*"}
+    assert api.default_region()["success"] is True
+    assert api.config["mesh"]["default_region"] == "*"
+    storage.create_transport_key.assert_not_called()
+
     request.json = {"default_region": None}
     clear_default = api.default_region()
     assert clear_default["success"] is True

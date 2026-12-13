@@ -781,7 +781,11 @@ class GlassHandler:
         }
         if isinstance(payload_hash, str) and payload_hash.strip():
             details["payload_hash"] = payload_hash
-        return True, f"Applied transport key sync ({details['applied_nodes']} nodes)", details
+        summary = f"{details['applied_nodes']} nodes"
+        if skipped := result.get("skipped_nodes"):
+            details["skipped_nodes"] = skipped
+            summary += f", skipped {len(skipped)} with invalid names"
+        return True, f"Applied transport key sync ({summary})", details
 
     def _apply_policy_sync(
         self,

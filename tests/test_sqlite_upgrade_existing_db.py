@@ -17,6 +17,7 @@ These tests build a database with the *old* packets schema and assert that a
 handler opens it, ends up with both columns and the index, and can insert.
 """
 
+import base64
 import os
 import shutil
 import sqlite3
@@ -143,6 +144,68 @@ def test_schema_init_runs_to_completion(legacy_db):
         assert late in tables, (
             "%s is missing: _init_database did not run to completion on an existing database" % late
         )
+
+
+def test_repairs_legacy_public_transport_keys_once(tmp_path, caplog):
+    handler = SQLiteHandler(tmp_path)
+    oversized = base64.b64encode(bytes(range(32))).decode("ascii")
+    valid = base64.b64encode(bytes(range(16))).decode("ascii")
+    with handler._connect() as conn:
+        conn.execute("DELETE FROM migrations WHERE migration_name = 'repair_legacy_transport_keys'")
+        # Model a legacy table that can contain NULL region names.
+        schema = conn.execute(
+            "SELECT sql FROM sqlite_master WHERE name = 'transport_keys'"
+        ).fetchone()[0]
+        conn.execute("DROP TABLE transport_keys")
+        conn.execute(schema.replace("name TEXT NOT NULL UNIQUE", "name TEXT UNIQUE"))
+        conn.executemany(
+            """
+            INSERT INTO transport_keys (name, flood_policy, transport_key, created_at, updated_at)
+            VALUES (?, 'allow', ?, 1, 1)
+            """,
+            [
+                (b"legacy-blob", oversized),
+                (None, oversized),
+                ("test", oversized),
+                ("#test", oversized),
+                ("$private", oversized),
+                ("*", oversized),
+                ("#custom", valid),
+            ],
+        )
+
+    upgraded = SQLiteHandler(tmp_path)
+    rows = {row["name"]: row for row in upgraded.get_transport_keys()}
+    for name in ("test", "#test"):
+        row = rows[name]
+        assert base64.b64decode(row["transport_key"]).hex() == "9cd8fcf22a47333b591d96a2b848b73f"
+        assert row["created_at"] == 1
+        assert row["flood_policy"] == "allow"
+    for name, expected in (
+        ("$private", oversized),
+        ("*", oversized),
+        ("#custom", valid),
+        (b"legacy-blob", oversized),
+        (None, oversized),
+    ):
+        assert rows[name]["transport_key"] == expected
+        assert rows[name]["updated_at"] == 1
+    assert "region '$private'" in caplog.text
+    assert "region '*'" in caplog.text
+    assert "region b'legacy-blob' (name is not text)" in caplog.text
+    assert "region None (name is not text)" in caplog.text
+
+    caplog.clear()
+    restarted = SQLiteHandler(tmp_path)
+    assert restarted.get_transport_keys() == list(rows.values())
+    with restarted._connect() as conn:
+        assert (
+            conn.execute(
+                "SELECT COUNT(*) FROM migrations WHERE migration_name = 'repair_legacy_transport_keys'"
+            ).fetchone()[0]
+            == 1
+        )
+    assert "Cannot repair legacy transport key" not in caplog.text
 
 
 def test_recording_works_after_upgrade(legacy_db):

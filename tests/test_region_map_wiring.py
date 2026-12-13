@@ -202,8 +202,8 @@ def test_private_region_without_key_matches_nothing():
             ]
         ),
     )
-    # No usable key for a "$" region -> never matches (core never name-hashes it).
-    assert rm.find_match(_scoped_flood(get_auto_key_for("$vip")), mask=REGION_DENY_FLOOD) is None
+    # A packet scoped to the old implicit-hashtag derivation cannot match $vip.
+    assert rm.find_match(_scoped_flood(get_auto_key_for("#$vip")), mask=REGION_DENY_FLOOD) is None
 
 
 def test_public_region_with_custom_key_carries_private_key():

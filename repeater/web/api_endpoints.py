@@ -5794,6 +5794,9 @@ class APIEndpoints:
         elif cherrypy.request.method == "PUT":
             try:
                 key_id = int(key_id)
+            except ValueError:
+                return self._error("Invalid key_id format")
+            try:
                 data = cherrypy.request.json or {}
 
                 name = data.get("name")
@@ -5825,8 +5828,6 @@ class APIEndpoints:
                     )
                 else:
                     return self._error("Failed to update transport key or key not found")
-            except ValueError:
-                return self._error("Invalid key_id format")
             except Exception as e:
                 logger.error(f"Error updating transport key: {e}")
                 return self._error(e)
@@ -5967,7 +5968,7 @@ class APIEndpoints:
 
                 # Keep region table compatible with firmware "region default": if non-null
                 # and missing, auto-create region and ensure flood allow.
-                if default_region:
+                if default_region and default_region != "*":
                     storage = self._get_storage()
                     records = storage.get_transport_keys() or []
 
