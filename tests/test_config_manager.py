@@ -1,9 +1,55 @@
 import math
+from types import SimpleNamespace
 
 import pytest
+import yaml
 
 from repeater.airtime import AirtimeBudgets, AirtimeManager
 from repeater.config_manager import ConfigManager
+
+
+@pytest.mark.parametrize(
+    ("patch", "expected"),
+    [
+        ({"en_pin": 25}, {"en_pin": 25}),
+        ({"en_pins": [12]}, {"en_pins": [12]}),
+        ({"en_pin": 25, "en_pins": [12]}, {"en_pins": [12]}),
+        ({"en_pin": 25, "en_pins": []}, {"en_pin": 25}),
+        ({"en_pins": []}, {"en_pin": 26}),
+        ({"en_pins": None}, {"en_pin": 26}),
+        ({"irq_pin": 16}, {"en_pin": 26, "en_pins": [0], "irq_pin": 16}),
+    ],
+)
+def test_update_and_save_sx1262_enable_pin(tmp_path, patch, expected):
+    path = tmp_path / "config.yaml"
+    config = {"sx1262": {"en_pin": 26, "en_pins": [0]}}
+    daemon = SimpleNamespace(config={"sx1262": dict(config["sx1262"])})
+    manager = ConfigManager(str(path), config, daemon)
+
+    assert manager.update_and_save({"sx1262": patch})["saved"] is True
+    assert yaml.safe_load(path.read_text())["sx1262"] == expected
+    assert config["sx1262"] == daemon.config["sx1262"] == expected
+
+
+@pytest.mark.parametrize("en_pins", [[], None, [12]])
+def test_update_and_save_normalizes_enable_pins_in_replacement_radios(tmp_path, en_pins):
+    path = tmp_path / "config.yaml"
+    config = {"sx1262": {"en_pin": 26, "en_pins": [0]}}
+    manager = ConfigManager(str(path), config)
+    radios = [
+        {"id": "single", "sx1262": {"en_pin": 25}},
+        {"id": "list", "sx1262": {"en_pins": [12]}},
+        {"id": "both", "sx1262": {"en_pin": 25, "en_pins": en_pins}},
+        {"id": "neither", "sx1262": {"irq_pin": 16}},
+    ]
+
+    assert manager.update_and_save({"radios": radios}, live_update=False)["saved"] is True
+    saved = yaml.safe_load(path.read_text())
+    assert saved["sx1262"] == {"en_pin": 26, "en_pins": [0]}
+    expected_pins = {"en_pins": en_pins} if en_pins else {"en_pin": 25}
+    assert saved["radios"] == [*radios[:2], {**radios[2], "sx1262": expected_pins}, radios[3]]
+    assert config["radios"] == saved["radios"]
+    assert radios[2]["sx1262"] == {"en_pin": 25, "en_pins": en_pins}
 
 
 @pytest.mark.parametrize(

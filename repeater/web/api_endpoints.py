@@ -30,7 +30,12 @@ from repeater.companion.utils import (
     trim_companion_contacts_to_fit,
     validate_companion_config_capacity,
 )
-from repeater.config import resolve_storage_dir, validate_fabric_config
+from repeater.config import (
+    clear_other_enable_pin,
+    normalize_radio_entry_enable_pins,
+    resolve_storage_dir,
+    validate_fabric_config,
+)
 from repeater.config_manager import _CONFIG_WRITE_LOCK
 from repeater.data_acquisition.gps_service import public_gps_source
 from repeater.handler_helpers.acl import role_name as acl_role_name
@@ -1833,6 +1838,7 @@ class APIEndpoints:
                     config_yaml["sx1262"]["en_pin"] = hw_config.get("en_pin", -1)
                 if "en_pins" in hw_config:
                     config_yaml["sx1262"]["en_pins"] = hw_config.get("en_pins", [])
+                clear_other_enable_pin(config_yaml["sx1262"], hw_config)
                 if "cs_pin" in hw_config:
                     config_yaml["sx1262"]["cs_pin"] = hw_config.get("cs_pin", -1)
                 if "txled_pin" in hw_config:
@@ -5788,6 +5794,9 @@ class APIEndpoints:
         elif cherrypy.request.method == "PUT":
             try:
                 key_id = int(key_id)
+            except ValueError:
+                return self._error("Invalid key_id format")
+            try:
                 data = cherrypy.request.json or {}
 
                 name = data.get("name")
@@ -5819,8 +5828,6 @@ class APIEndpoints:
                     )
                 else:
                     return self._error("Failed to update transport key or key not found")
-            except ValueError:
-                return self._error("Invalid key_id format")
             except Exception as e:
                 logger.error(f"Error updating transport key: {e}")
                 return self._error(e)
@@ -5961,7 +5968,7 @@ class APIEndpoints:
 
                 # Keep region table compatible with firmware "region default": if non-null
                 # and missing, auto-create region and ensure flood allow.
-                if default_region:
+                if default_region and default_region != "*":
                     storage = self._get_storage()
                     records = storage.get_transport_keys() or []
 
@@ -9510,6 +9517,7 @@ class APIEndpoints:
                         if value is None:
                             import_target.pop("radios", None)
                         elif isinstance(value, list):
+                            normalize_radio_entry_enable_pins(value)
                             import_target[section] = value
                         else:
                             return self._error("radios must be a list or null")
@@ -9520,6 +9528,8 @@ class APIEndpoints:
                             import_target[section].update(value)
                         else:
                             import_target[section] = value
+                        if section == "sx1262" and isinstance(value, dict):
+                            clear_other_enable_pin(import_target[section], value)
 
                     updated_sections.append(section)
 
@@ -9537,6 +9547,9 @@ class APIEndpoints:
                     # One real ConfigManager transaction: failures leave both disk
                     # and shared credentials/settings untouched, and never live apply.
                     updates = {section: import_target.get(section) for section in updated_sections}
+                    if "sx1262" in updates:
+                        # Only explicitly imported pin keys can displace a spelling.
+                        updates["sx1262"] = imported_config["sx1262"]
                     if "setup_completed" in import_target:
                         updates["setup_completed"] = import_target["setup_completed"]
                     result = self.config_manager.update_and_save(

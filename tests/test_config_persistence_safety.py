@@ -1,3 +1,4 @@
+import base64
 import copy
 import ctypes
 import ctypes.util
@@ -11,6 +12,7 @@ from unittest.mock import Mock
 import pytest
 import yaml
 
+from repeater.config import load_config, save_config
 from repeater.config_manager import ConfigManager
 
 
@@ -290,3 +292,122 @@ def test_concurrent_managers_serialize_staging_and_saving(tmp_path, monkeypatch)
         assert b.result()["saved"]
     assert config["repeater"] == {"node_name": "before", "first": True, "second": True}
     assert yaml.safe_load(path.read_text()) == config
+
+
+def _identity_config(identity_file, key):
+    return {
+        "repeater": {
+            "node_name": "before",
+            "identity_file": str(identity_file),
+            "identity_key": key,
+        }
+    }
+
+
+def _save_with_manager(path, config):
+    return ConfigManager(str(path), config).save_to_file()
+
+
+def _save_with_save_config(path, config):
+    return save_config(config, str(path))
+
+
+SAVERS = pytest.mark.parametrize(
+    "save", [_save_with_manager, _save_with_save_config], ids=["config_manager", "save_config"]
+)
+
+
+@SAVERS
+def test_save_omits_identity_key_the_file_already_holds(tmp_path, save):
+    path = tmp_path / "config.yaml"
+    identity_file = tmp_path / "identity.key"
+    key = bytes(range(32))
+    identity_file.write_bytes(base64.b64encode(key))
+    config = _identity_config(identity_file, key)
+
+    assert save(path, config)
+    saved = yaml.safe_load(path.read_text())
+    assert "identity_key" not in saved["repeater"]
+    assert saved["repeater"]["identity_file"] == str(identity_file)
+    assert config["repeater"]["identity_key"] == key
+    assert load_config(str(path))["repeater"]["identity_key"] == key
+
+
+@SAVERS
+@pytest.mark.parametrize("file_state", ["missing", "empty", "garbage", "different"])
+def test_save_keeps_identity_key_the_file_does_not_hold(tmp_path, save, file_state):
+    # Dropping the key here would change the node's identity at the next start:
+    # a new key for an unusable file, or the file's key when it holds another.
+    path = tmp_path / "config.yaml"
+    identity_file = tmp_path / "identity.key"
+    key = bytes(range(32))
+    if file_state == "empty":
+        identity_file.write_bytes(b"")
+    elif file_state == "garbage":
+        identity_file.write_bytes(b"not base64 at all!")
+    elif file_state == "different":
+        identity_file.write_bytes(base64.b64encode(bytes(range(32, 64))))
+    config = _identity_config(identity_file, key)
+
+    assert save(path, config)
+    saved = yaml.safe_load(path.read_text())
+    assert saved["repeater"]["identity_key"] == key
+    assert load_config(str(path))["repeater"]["identity_key"] == key
+
+
+def test_save_config_writes_identity_key_without_identity_file(tmp_path):
+    path = tmp_path / "config.yaml"
+    key = bytes(range(32))
+    config = {"repeater": {"node_name": "before", "identity_key": key}}
+    assert save_config(config, str(path))
+    saved = yaml.safe_load(path.read_text())
+    assert saved["repeater"]["identity_key"] == key
+    assert config["repeater"]["identity_key"] == key
+
+
+def test_adding_identity_file_beside_an_embedded_key_keeps_the_identity(tmp_path):
+    # The documented move to a key file: identity_file is added while the
+    # embedded key is still present, and the file holds some other key.
+    path = tmp_path / "config.yaml"
+    identity_file = tmp_path / "identity.key"
+    file_key = bytes(range(32, 64))
+    embedded_key = bytes(range(32))
+    identity_file.write_bytes(base64.b64encode(file_key))
+    path.write_text(
+        yaml.safe_dump(
+            {
+                "repeater": {
+                    "identity_file": str(identity_file),
+                    "identity_key": embedded_key,
+                }
+            }
+        )
+    )
+
+    config = load_config(str(path))
+    assert config["repeater"]["identity_key"] == embedded_key
+
+    assert save_config(config, str(path))
+    assert yaml.safe_load(path.read_text())["repeater"]["identity_key"] == embedded_key
+    assert load_config(str(path))["repeater"]["identity_key"] == embedded_key
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX file modes")
+def test_save_config_keeps_a_private_file_private(tmp_path):
+    path = tmp_path / "config.yaml"
+    path.write_text("repeater: {}\n")
+    os.chmod(path, 0o600)
+    assert save_config({"repeater": {"node_name": "x"}}, str(path))
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+
+
+def test_save_keeps_identity_key_when_the_path_needs_tilde_expansion(tmp_path, monkeypatch):
+    # The loader doesn't expand "~", so a key in $HOME does not count as held.
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.chdir(tmp_path / "..")
+    key = bytes(range(32))
+    (tmp_path / "identity.key").write_bytes(base64.b64encode(key))
+    path = tmp_path / "config.yaml"
+    config = _identity_config("~/identity.key", key)
+    assert save_config(config, str(path))
+    assert yaml.safe_load(path.read_text())["repeater"]["identity_key"] == key

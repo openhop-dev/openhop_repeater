@@ -6,6 +6,8 @@ from pathlib import Path
 import pytest
 import yaml
 
+from repeater.data_acquisition.sqlite_handler import SQLiteHandler
+
 _MODULE_PATH = (
     Path(__file__).resolve().parents[1] / "repeater" / "data_acquisition" / "glass_handler.py"
 )
@@ -294,6 +296,32 @@ def test_execute_set_mode_command_updates_config():
     assert details is None
     assert manager.calls
     assert manager.calls[-1]["updates"]["repeater"]["mode"] == "monitor"
+
+
+def test_execute_transport_keys_sync_reports_skipped_nodes(tmp_path, monkeypatch):
+    sqlite_handler = SQLiteHandler(tmp_path)
+    handler = GlassHandler(config=_make_config(), daemon_instance=_DummyDaemon())
+    monkeypatch.setattr(handler, "_get_sqlite_handler", lambda: sqlite_handler)
+
+    ok, message, details = asyncio.run(
+        handler._execute_command_action(
+            "transport_keys_sync",
+            {
+                "payload_hash": "sync-hash",
+                "transport_keys": [
+                    {"node_id": "1", "name": "eu west", "flood_policy": "allow"},
+                    {"node_id": "2", "name": "eu-west", "flood_policy": "allow"},
+                ],
+            },
+        )
+    )
+
+    assert ok is True
+    assert "skipped 1" in message
+    assert details["applied_nodes"] == 1
+    assert details["payload_hash"] == "sync-hash"
+    assert details["skipped_nodes"][0]["name"] == "eu west"
+    assert [row["name"] for row in sqlite_handler.get_transport_keys()] == ["eu-west"]
 
 
 def test_execute_policy_sync_validate_only_does_not_write_or_apply_runtime(tmp_path):

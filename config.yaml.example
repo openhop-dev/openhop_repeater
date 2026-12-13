@@ -405,6 +405,9 @@ identities:
   # Room Server Identities
   # Each room server acts as a separate logical node on the mesh
   room_servers:
+    # With an admin password and no guest password, anonymous users can log in and post.
+    # Set guest_password to close anonymous posting. Existing anonymous read-write
+    # grants last until the client is removed or the service restarts.
     # Example room server configuration (commented out by default)
     # - name: "TestBBS"
     #   identity_key: "your_room_identity_key_hex_here"
@@ -812,7 +815,10 @@ storage:
 
 
 mqtt_brokers:
-  iata_code: "Test"  # e.g., "SFO", "LHR", "Test"
+  # IATA code for the region this observer reports. Set it before enabling a
+  # broker. "XXX" is the MC2MQTT "not set" code: the broker auto-rejects that
+  # region, which keeps an unconfigured node out of the lenient "test" region.
+  iata_code: "XXX"  # e.g., "SFO", "LHR"
   status_interval: 300 # How often a status message is sent (in seconds)
   owner: ""
   email: ""

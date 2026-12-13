@@ -692,6 +692,13 @@ class MeshCoreToMqttPusher:
         node_info = get_node_info(config)
 
         self.iata_code = node_info["iata_code"]
+        if str(self.iata_code or "").strip().upper() in ("", "XXX"):
+            logger.warning(
+                "MQTT observer IATA code is unset (iata_code=%r). Set "
+                "mqtt_brokers.iata_code in config.yaml; the MC2MQTT broker "
+                "auto-rejects the XXX region.",
+                self.iata_code,
+            )
         self.email = node_info.get("email", "")
         self.owner = node_info.get("owner", "")
         self.status_interval = node_info["status_interval"]

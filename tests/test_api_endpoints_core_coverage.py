@@ -836,6 +836,49 @@ def test_config_import_rejects_missing_config_object(cherrypy_ctx):
     assert "Missing or invalid 'config' object" in result["error"]
 
 
+@pytest.mark.parametrize("transactional", [False, True], ids=["legacy", "owner-transaction"])
+@pytest.mark.parametrize(
+    ("patch", "expected"),
+    [
+        ({"en_pin": 25}, {"en_pin": 25}),
+        ({"en_pins": [12]}, {"en_pins": [12]}),
+        ({"irq_pin": 16}, {"en_pin": 26, "en_pins": [0], "irq_pin": 16}),
+    ],
+)
+def test_config_import_updates_sx1262_enable_pins(
+    cherrypy_ctx, monkeypatch, tmp_path, transactional, patch, expected
+):
+    request, _ = cherrypy_ctx
+    request.method = "POST"
+    request.user = {"username": "admin", "auth_type": "jwt"}
+    monkeypatch.setattr("repeater.web.api_endpoints.is_owner_session", lambda: True)
+    api = _make_api({"sx1262": {"en_pin": 26, "en_pins": [0]}})
+    path = tmp_path / "config.yaml"
+    api._config_path = str(path)
+    api.config_manager = ConfigManager(str(path), api.config)
+    request.json = {
+        "config": {
+            "sx1262": patch,
+            "radios": [
+                {"id": "single", "sx1262": {"en_pin": 25}},
+                {"id": "list", "sx1262": {"en_pins": [12]}},
+                {"id": "both", "sx1262": {"en_pin": 25, "en_pins": [12]}},
+            ],
+        }
+    }
+    if transactional:
+        request.json["config"]["mcp"] = {"enabled": False}
+
+    assert api.config_import()["success"] is True
+    saved = yaml.safe_load(path.read_text())
+    assert api.config["sx1262"] == saved["sx1262"] == expected
+    assert [entry["sx1262"] for entry in saved["radios"]] == [
+        {"en_pin": 25},
+        {"en_pins": [12]},
+        {"en_pins": [12]},
+    ]
+
+
 def test_config_import_updates_sections_and_preserves_redacted(cherrypy_ctx):
     request, _ = cherrypy_ctx
     request.method = "POST"
@@ -2833,6 +2876,25 @@ def test_advert_contact_and_rate_limit_stats_endpoints(cherrypy_ctx):
     assert ok == {"success": True, "data": {"tier": "normal"}}
 
 
+def test_transport_key_put_surfaces_invalid_region_name(cherrypy_ctx, tmp_path):
+    request, _ = cherrypy_ctx
+    api = _make_api({"mesh": {}})
+    storage = SQLiteHandler(tmp_path)
+    key_id = storage.create_transport_key("original", "allow")
+    _attach_storage(api, storage)
+
+    request.method = "PUT"
+    request.json = {"name": "eu west"}
+    response = api.transport_key(str(key_id))
+
+    assert response["success"] is False
+    assert (
+        response["error"]
+        == "Transport region name 'eu west' contains characters MeshCore disallows"
+    )
+    assert api.transport_key("x")["error"] == "Invalid key_id format"
+
+
 def test_transport_keys_and_transport_key_and_unscoped_policy(cherrypy_ctx):
     request, _ = cherrypy_ctx
     api = _make_api({"mesh": {}})
@@ -2908,6 +2970,12 @@ def test_transport_keys_and_transport_key_and_unscoped_policy(cherrypy_ctx):
     assert got_default_after["data"]["default_region"] == "alpha"
 
     request.method = "POST"
+    storage.create_transport_key.reset_mock()
+    request.json = {"default_region": "*"}
+    assert api.default_region()["success"] is True
+    assert api.config["mesh"]["default_region"] == "*"
+    storage.create_transport_key.assert_not_called()
+
     request.json = {"default_region": None}
     clear_default = api.default_region()
     assert clear_default["success"] is True

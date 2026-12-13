@@ -297,6 +297,50 @@ def test_discovery_request_filter_match_and_mismatch():
     helper._send_discovery_response.assert_called_once_with(2, 2, 2.3, True)
 
 
+def test_discovery_request_ignored_when_repeat_disabled():
+    # Firmware gates the discovery reply on !_prefs.disable_fwd (MyMesh.cpp:926-928),
+    # so a listener / no-repeat repeater must not answer.
+    for mode in ("monitor", "no_tx"):
+        helper = DiscoveryHelper(
+            local_identity=FakeIdentity(0x42),
+            packet_injector=AsyncMock(),
+            node_type=2,
+            config={"repeater": {"mode": mode}},
+        )
+        helper._send_discovery_response = MagicMock()
+
+        helper._on_discovery_request(
+            {"tag": 3, "filter": 0x04, "prefix_only": False, "snr": 1.0, "rssi": -75}
+        )
+
+        helper._send_discovery_response.assert_not_called()
+
+
+def test_discovery_request_answered_when_repeat_enabled():
+    config = {"repeater": {"mode": "forward"}}
+    helper = DiscoveryHelper(
+        local_identity=FakeIdentity(0x42),
+        packet_injector=AsyncMock(),
+        node_type=2,
+        config=config,
+    )
+    helper._send_discovery_response = MagicMock()
+
+    helper._on_discovery_request(
+        {"tag": 4, "filter": 0x04, "prefix_only": False, "snr": 2.0, "rssi": -70}
+    )
+    helper._send_discovery_response.assert_called_once_with(4, 2, 2.0, False)
+
+    # The mode is re-read per request, so disabling repeat silences the reply
+    # without rebuilding the helper.
+    helper._send_discovery_response.reset_mock()
+    config["repeater"]["mode"] = "monitor"
+    helper._on_discovery_request(
+        {"tag": 5, "filter": 0x04, "prefix_only": False, "snr": 2.0, "rssi": -70}
+    )
+    helper._send_discovery_response.assert_not_called()
+
+
 def test_discovery_request_without_identity_does_not_send():
     helper = DiscoveryHelper(local_identity=None, packet_injector=AsyncMock(), node_type=2)
     helper._send_discovery_response = MagicMock()
@@ -500,6 +544,38 @@ def test_login_register_identity_room_server_requires_passwords():
     acl_cls.assert_not_called()
     handler_cls.assert_not_called()
     assert 0x51 not in helper.handlers
+
+
+@pytest.mark.parametrize(
+    ("identity_type", "guest_settings", "expected_warning"),
+    [
+        ("room_server", {}, True),
+        ("room_server", {"guest_password": ""}, True),
+        ("room_server", {"guest_password": "guest"}, False),
+        ("repeater", {}, False),
+    ],
+)
+def test_login_register_identity_warns_about_anonymous_room_posting(
+    caplog, identity_type, guest_settings, expected_warning
+):
+    helper = LoginHelper(identity_manager=MagicMock(), packet_injector=AsyncMock())
+    identity = FakeIdentity(0x51)
+    settings = {"admin_password": "admin", **guest_settings}
+    config = {"settings": settings, "repeater": {"security": settings}}
+
+    helper.register_identity("test-node", identity, identity_type=identity_type, config=config)
+
+    assert 0x51 in helper.handlers
+    warnings = [
+        record.getMessage()
+        for record in caplog.records
+        if record.name == "LoginHelper" and record.levelname == "WARNING"
+    ]
+    assert len(warnings) == int(expected_warning)
+    if expected_warning:
+        assert "'test-node'" in warnings[0]
+        assert "Anonymous users can log in and post" in warnings[0]
+        assert "Set a guest password (settings.guest_password)" in warnings[0]
 
 
 def test_login_register_identity_repeater_creates_acl_and_handler():

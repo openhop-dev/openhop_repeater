@@ -1,8 +1,10 @@
 import base64
+import binascii
 import copy
 import inspect
 import logging
 import os
+import stat
 from functools import lru_cache
 from pathlib import Path
 from typing import Any, Dict, Optional, overload
@@ -243,12 +245,52 @@ def get_node_info(config: Dict[str, Any]) -> Dict[str, Any]:
     return {
         "node_name": node_name,
         "radio_config": radio_config_str,
-        "iata_code": mqtt_config.get("iata_code", "TEST"),
+        # "XXX" is the MC2MQTT broker's "not set" region, which it auto-rejects.
+        # Never fall back to "test": that region is treated leniently, so an
+        # unconfigured node could publish packets the broker would otherwise drop.
+        "iata_code": mqtt_config.get("iata_code", "XXX"),
         "status_interval": mqtt_config.get("status_interval", 60),
         "model": mqtt_config.get("model", "PyMC-Repeater"),
         "email": mqtt_config.get("email", ""),
         "owner": mqtt_config.get("owner", ""),
     }
+
+
+def clear_other_enable_pin(section: dict, updates: dict) -> None:
+    """Keep one enable-pin spelling after an explicit SX1262 update."""
+    if updates.get("en_pins"):
+        section.pop("en_pin", None)
+    elif "en_pin" in updates or "en_pins" in updates:
+        section.pop("en_pins", None)
+
+
+def normalize_radio_entry_enable_pins(radios: list) -> None:
+    for entry in radios:
+        hardware = entry.get("sx1262") if isinstance(entry, dict) else None
+        if isinstance(hardware, dict):
+            clear_other_enable_pin(hardware, hardware)
+
+
+def _warn_conflicting_enable_pins(section: str, hardware: Any) -> None:
+    if not isinstance(hardware, dict):
+        return
+    en_pin = hardware.get("en_pin")
+    en_pins = hardware.get("en_pins")
+    # Only a real disagreement is worth a warning: en_pin unset (-1) beside an
+    # en_pins list is the normal shape for boards that use the list.
+    if not en_pins or en_pin in (None, -1, "-1"):
+        return
+    try:
+        if int(en_pin) in [int(p) for p in en_pins]:
+            return
+    except (TypeError, ValueError):
+        pass
+    logger.warning(
+        "%s has both en_pin=%r and en_pins=%r; en_pins will be used.",
+        section,
+        hardware["en_pin"],
+        hardware["en_pins"],
+    )
 
 
 def load_config(config_path: Optional[str] = None) -> Dict[str, Any]:
@@ -275,6 +317,17 @@ def load_config(config_path: Optional[str] = None) -> Dict[str, Any]:
             logger.info(f"Loaded config from {config_path}")
     except Exception as e:
         raise ConfigurationError(f"Failed to load configuration from {config_path}: {e}") from e
+
+    _warn_conflicting_enable_pins("sx1262", config.get("sx1262"))
+    radios = config.get("radios")
+    if isinstance(radios, list):
+        for index, entry in enumerate(radios):
+            if isinstance(entry, dict):
+                radio_id = entry.get("id") or entry.get("radio_id")
+                section = f"radios[{index}].sx1262"
+                if radio_id is not None:
+                    section += f" (radio {radio_id!r})"
+                _warn_conflicting_enable_pins(section, entry.get("sx1262"))
 
     storage_dir = resolve_storage_dir(config, config_path=config_path)
     if "storage" not in config or not isinstance(config.get("storage"), dict):
@@ -382,6 +435,66 @@ def load_config(config_path: Optional[str] = None) -> Dict[str, Any]:
     return config
 
 
+def strip_file_backed_secrets(config_data: dict[str, Any]) -> dict[str, Any]:
+    """Remove file-backed secrets from a private candidate before it is written.
+
+    ``load_config()`` keeps the key it reads from ``repeater.identity_file`` in
+    memory as ``repeater.identity_key``. That key belongs in the file alone, so
+    a save must not copy it into ``config.yaml``. Callers pass a private
+    candidate; the running configuration is never modified here.
+    """
+    if not isinstance(config_data, dict):
+        return config_data
+
+    repeater = config_data.get("repeater")
+    if not isinstance(repeater, dict) or not repeater.get("identity_file"):
+        return config_data
+    if "identity_key" not in repeater:
+        return config_data
+
+    # Only drop the key when the file really holds it. If the file is missing,
+    # unreadable or holds a different key, config.yaml may be the only copy, and
+    # dropping it would make the next start generate a new identity.
+    if _identity_file_holds_key(repeater["identity_file"], repeater["identity_key"]):
+        repeater.pop("identity_key", None)
+    else:
+        logger.warning(
+            "Keeping identity_key in the config: %s does not hold the same key",
+            repeater["identity_file"],
+        )
+    return config_data
+
+
+def _identity_key_bytes(key: Any) -> list[bytes]:
+    """Return the byte forms an identity_key value may stand for."""
+    if isinstance(key, (bytes, bytearray)):
+        return [bytes(key)]
+    if not isinstance(key, str):
+        return []
+    text = key.strip()
+    forms: list[bytes] = []
+    try:
+        forms.append(bytes.fromhex(text))
+    except ValueError:
+        pass
+    try:
+        forms.append(base64.b64decode(text, validate=True))
+    except (ValueError, binascii.Error):
+        pass
+    return [form for form in forms if form]
+
+
+def _identity_file_holds_key(path: Any, key: Any) -> bool:
+    """True when ``path`` holds the same identity key as ``key``."""
+    # Read the file exactly as _load_or_create_identity_key does (no ~ expansion,
+    # lenient base64), so "holds the key" means "the loader would get this key".
+    try:
+        stored = base64.b64decode(Path(path).read_bytes())
+    except (OSError, TypeError, ValueError, binascii.Error):
+        return False
+    return bool(stored) and stored in _identity_key_bytes(key)
+
+
 def save_config(config_data: Dict[str, Any], config_path: Optional[str] = None) -> bool:
     """
     Save configuration to YAML file.
@@ -400,10 +513,12 @@ def save_config(config_data: Dict[str, Any], config_path: Optional[str] = None) 
         )
 
     try:
-        config_data = normalize_modem_config(config_data)
+        config_data = strip_file_backed_secrets(normalize_modem_config(config_data))
         # Create backup of existing config
         config_file = Path(config_path)
+        previous_mode = None
         if config_file.exists():
+            previous_mode = stat.S_IMODE(config_file.stat().st_mode)
             backup_path = config_file.with_suffix(".yaml.backup")
             config_file.rename(backup_path)
             logger.info(f"Created backup at {backup_path}")
@@ -418,6 +533,10 @@ def save_config(config_data: Dict[str, Any], config_path: Optional[str] = None) 
                 allow_unicode=True,
                 width=1000000,
             )
+        if previous_mode is not None:
+            # Keep a private config private: the new file would otherwise get
+            # the umask default (often 0644) instead of the original mode.
+            os.chmod(config_path, previous_mode)
 
         logger.info(f"Saved configuration to {config_path}")
         return True

@@ -14,6 +14,15 @@ from openhop_core.protocol.packet_utils import calculate_lora_airtime_ms
 
 logger = logging.getLogger("SQLiteHandler")
 
+
+def _validate_transport_region_name(name: str) -> None:
+    if not isinstance(name, str) or not name:
+        raise ValueError("Transport region name must be a non-empty string")
+    # MeshCore RegionMap::is_name_char checks unsigned bytes, including UTF-8.
+    if any(byte not in b"-$#0123456789" and byte < ord("A") for byte in name.encode("utf-8")):
+        raise ValueError(f"Transport region name {name!r} contains characters MeshCore disallows")
+
+
 _room_push_state_resets: set[tuple[Path, str]] = set()
 _room_push_state_reset_lock = threading.Lock()
 
@@ -2172,10 +2181,53 @@ class SQLiteHandler:
                     )
                     logger.info(f"Migration '{migration_name}' applied successfully")
 
+                # Migration 22: Replace unusable legacy public transport keys.
+                migration_name = "repair_legacy_transport_keys"
+                existing = conn.execute(
+                    "SELECT migration_name FROM migrations WHERE migration_name = ?",
+                    (migration_name,),
+                ).fetchone()
+                if not existing:
+                    claimed = conn.execute(
+                        "INSERT OR IGNORE INTO migrations (migration_name, applied_at) VALUES (?, ?)",
+                        (migration_name, time.time()),
+                    )
+                    if claimed.rowcount:
+                        self._repair_legacy_transport_keys(conn)
+                        logger.info(f"Migration '{migration_name}' applied successfully")
+
                 conn.commit()
 
         except Exception as e:
             logger.error(f"Failed to run migrations: {e}")
+
+    def _repair_legacy_transport_keys(self, conn: sqlite3.Connection) -> None:
+        rows = conn.execute("SELECT id, name, transport_key FROM transport_keys").fetchall()
+        for key_id, name, encoded_key in rows:
+            if not isinstance(name, str):
+                logger.warning(
+                    "Cannot repair legacy transport key for region %r (name is not text)", name
+                )
+                continue
+            try:
+                key = base64.b64decode(encoded_key)
+            except (TypeError, ValueError):
+                key = b""
+            if len(key) == 16:
+                continue
+
+            try:
+                if name.startswith("$"):
+                    raise ValueError("private regions require a shared key")
+                repaired = self.generate_transport_key(name)
+            except ValueError as exc:
+                logger.warning("Cannot repair legacy transport key for region %r (%s)", name, exc)
+                continue
+
+            conn.execute(
+                "UPDATE transport_keys SET transport_key = ?, updated_at = ? WHERE id = ?",
+                (repaired, time.time(), key_id),
+            )
 
     # Neighbour scope methods
     def get_neighbor_scopes(self) -> dict:
@@ -4581,44 +4633,13 @@ class SQLiteHandler:
             logger.error(f"Failed to get adverts count for contact_type '{contact_type}': {e}")
             return 0
 
-    def generate_transport_key(self, name: str, key_length_bytes: int = 16) -> str:
-        """
-        Generate a transport key using MeshCore-compatible key derivation.
+    def generate_transport_key(self, name: str) -> str:
+        """Return a base64-encoded key for a MeshCore region."""
+        from openhop_core.protocol.transport_keys import get_auto_key_for
 
-        Args:
-            name: The key name to derive the key from
-            key_length_bytes: Fallback random key length in bytes (default: 16)
-
-        Returns:
-            A base64-encoded transport key derived from the name
-        """
-        try:
-            from openhop_core.protocol.transport_keys import get_auto_key_for
-
-            key_bytes = get_auto_key_for(name)
-
-            # Encode to base64 for safe storage and transmission
-            key = base64.b64encode(key_bytes).decode("utf-8")
-
-            logger.debug(
-                f"Generated transport key for '{name}' with {len(key_bytes)} bytes ({len(key)} base64 chars)"
-            )
-            return key
-
-        except Exception as e:
-            logger.error(f"Failed to generate transport key using get_auto_key_for: {e}")
-            # Fallback to a transport-compatible random key if derivation fails.
-            try:
-                fallback_length = max(1, int(key_length_bytes))
-                random_bytes = secrets.token_bytes(fallback_length)
-                key = base64.b64encode(random_bytes).decode("utf-8")
-                logger.warning(
-                    f"Using fallback random key generation for '{name}' with {fallback_length} bytes"
-                )
-                return key
-            except Exception as fallback_e:
-                logger.error(f"Fallback key generation also failed: {fallback_e}")
-                raise
+        _validate_transport_region_name(name)
+        key = secrets.token_bytes(16) if name.startswith("$") else get_auto_key_for(name)
+        return base64.b64encode(key).decode("ascii")
 
     def create_transport_key(
         self,
@@ -4628,11 +4649,12 @@ class SQLiteHandler:
         parent_id: Optional[int] = None,
         last_used: Optional[float] = None,
     ) -> Optional[int]:
-        try:
-            # Generate key if not provided
-            if transport_key is None:
-                transport_key = self.generate_transport_key(name)
+        if transport_key is None:
+            transport_key = self.generate_transport_key(name)
+        else:
+            _validate_transport_region_name(name)
 
+        try:
             current_time = time.time()
             with self._connect() as conn:
                 cursor = conn.execute(
@@ -4757,6 +4779,16 @@ class SQLiteHandler:
             )
 
             with self._connect() as conn:
+                if has_name:
+                    # Keep the name comparison and update in the same write transaction.
+                    conn.execute("BEGIN IMMEDIATE")
+                    current = conn.execute(
+                        "SELECT name FROM transport_keys WHERE id = ?", (key_id,)
+                    ).fetchone()
+                    if current is None:
+                        return False
+                    if name != current[0]:
+                        _validate_transport_region_name(name)
                 cursor = conn.execute(
                     """
                     UPDATE transport_keys
@@ -4775,6 +4807,8 @@ class SQLiteHandler:
             if changed:
                 self._notify_transport_keys_changed()
             return changed
+        except ValueError:
+            raise
         except Exception as e:
             logger.error(f"Failed to update transport key: {e}")
             return False
@@ -4791,7 +4825,7 @@ class SQLiteHandler:
             logger.error(f"Failed to delete transport key: {e}")
             return False
 
-    def sync_transport_keys(self, entries: List[Dict[str, Any]]) -> Dict[str, int]:
+    def sync_transport_keys(self, entries: List[Dict[str, Any]]) -> Dict[str, Any]:
         """
         Replace transport key tree from a canonical Glass payload.
 
@@ -4804,27 +4838,39 @@ class SQLiteHandler:
                 - parent_node_id: optional parent node reference
 
         Returns:
-            Dict containing applied node count and generated key count.
+            Applied node and generated key counts, plus details of any skipped nodes.
         """
         if not isinstance(entries, list):
             raise ValueError("transport_keys payload must be a list")
 
         normalized: Dict[str, Dict[str, Any]] = {}
+        skipped: Dict[str, Dict[str, str]] = {}
         used_names: set[str] = set()
         for raw in entries:
             if not isinstance(raw, dict):
                 raise ValueError("Each transport key entry must be an object")
             node_id = str(raw.get("node_id", "")).strip()
-            name = str(raw.get("name", "")).strip()
+            raw_name = raw.get("name", "")
+            name = raw_name.strip() if isinstance(raw_name, str) else raw_name
             flood_policy = str(raw.get("flood_policy", "")).strip().lower()
             parent_node_id = raw.get("parent_node_id")
             transport_key = raw.get("transport_key")
             if not node_id:
                 raise ValueError("transport key entry is missing node_id")
-            if node_id in normalized:
+            if node_id in normalized or node_id in skipped:
                 raise ValueError(f"Duplicate node_id in payload: {node_id}")
-            if not name:
-                raise ValueError(f"transport key entry '{node_id}' is missing name")
+            try:
+                _validate_transport_region_name(name)
+            except ValueError as exc:
+                logger.warning(
+                    "Skipping transport key node %r with name %r: %s", node_id, name, exc
+                )
+                skipped[node_id] = {
+                    "node_id": node_id,
+                    "name": name if isinstance(name, str) else repr(name),
+                    "reason": str(exc),
+                }
+                continue
             if name in used_names:
                 raise ValueError(f"Duplicate transport key name in payload: {name}")
             if flood_policy not in {"allow", "deny"}:
@@ -4842,10 +4888,20 @@ class SQLiteHandler:
 
         for node in normalized.values():
             parent_node_id = node.get("parent_node_id")
-            if parent_node_id and parent_node_id not in normalized:
+            if parent_node_id in skipped:
+                # Keep valid children when their parent has an invalid name.
+                node["parent_node_id"] = None
+            elif parent_node_id and parent_node_id not in normalized:
                 raise ValueError(
                     f"Parent node '{parent_node_id}' does not exist for '{node['node_id']}'"
                 )
+
+        result: Dict[str, Any] = {"applied_nodes": len(normalized), "generated_keys": 0}
+        if skipped:
+            result["skipped_nodes"] = list(skipped.values())
+            if not normalized:
+                # Only an explicitly empty payload should clear the entire tree.
+                return result
 
         ordered: List[Dict[str, Any]] = []
         pending = dict(normalized)
@@ -4904,7 +4960,8 @@ class SQLiteHandler:
             conn.commit()
 
         self._notify_transport_keys_changed()
-        return {"applied_nodes": len(ordered), "generated_keys": generated_keys}
+        result["generated_keys"] = generated_keys
+        return result
 
     def delete_advert(self, advert_id: int) -> bool:
         try:
