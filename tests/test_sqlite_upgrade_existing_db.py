@@ -152,12 +152,20 @@ def test_repairs_legacy_public_transport_keys_once(tmp_path, caplog):
     valid = base64.b64encode(bytes(range(16))).decode("ascii")
     with handler._connect() as conn:
         conn.execute("DELETE FROM migrations WHERE migration_name = 'repair_legacy_transport_keys'")
+        # Model a legacy table that can contain NULL region names.
+        schema = conn.execute(
+            "SELECT sql FROM sqlite_master WHERE name = 'transport_keys'"
+        ).fetchone()[0]
+        conn.execute("DROP TABLE transport_keys")
+        conn.execute(schema.replace("name TEXT NOT NULL UNIQUE", "name TEXT UNIQUE"))
         conn.executemany(
             """
             INSERT INTO transport_keys (name, flood_policy, transport_key, created_at, updated_at)
             VALUES (?, 'allow', ?, 1, 1)
             """,
             [
+                (b"legacy-blob", oversized),
+                (None, oversized),
                 ("test", oversized),
                 ("#test", oversized),
                 ("$private", oversized),
@@ -173,14 +181,30 @@ def test_repairs_legacy_public_transport_keys_once(tmp_path, caplog):
         assert base64.b64decode(row["transport_key"]).hex() == "9cd8fcf22a47333b591d96a2b848b73f"
         assert row["created_at"] == 1
         assert row["flood_policy"] == "allow"
-    for name, expected in (("$private", oversized), ("*", oversized), ("#custom", valid)):
+    for name, expected in (
+        ("$private", oversized),
+        ("*", oversized),
+        ("#custom", valid),
+        (b"legacy-blob", oversized),
+        (None, oversized),
+    ):
         assert rows[name]["transport_key"] == expected
         assert rows[name]["updated_at"] == 1
     assert "region '$private'" in caplog.text
     assert "region '*'" in caplog.text
+    assert "region b'legacy-blob' (name is not text)" in caplog.text
+    assert "region None (name is not text)" in caplog.text
 
     caplog.clear()
-    assert SQLiteHandler(tmp_path).get_transport_keys() == list(rows.values())
+    restarted = SQLiteHandler(tmp_path)
+    assert restarted.get_transport_keys() == list(rows.values())
+    with restarted._connect() as conn:
+        assert (
+            conn.execute(
+                "SELECT COUNT(*) FROM migrations WHERE migration_name = 'repair_legacy_transport_keys'"
+            ).fetchone()[0]
+            == 1
+        )
     assert "Cannot repair legacy transport key" not in caplog.text
 
 

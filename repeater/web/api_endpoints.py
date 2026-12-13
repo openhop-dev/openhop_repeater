@@ -5788,6 +5788,9 @@ class APIEndpoints:
         elif cherrypy.request.method == "PUT":
             try:
                 key_id = int(key_id)
+            except ValueError:
+                return self._error("Invalid key_id format")
+            try:
                 data = cherrypy.request.json or {}
 
                 name = data.get("name")
@@ -5819,8 +5822,6 @@ class APIEndpoints:
                     )
                 else:
                     return self._error("Failed to update transport key or key not found")
-            except ValueError:
-                return self._error("Invalid key_id format")
             except Exception as e:
                 logger.error(f"Error updating transport key: {e}")
                 return self._error(e)
