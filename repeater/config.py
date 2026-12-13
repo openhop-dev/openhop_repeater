@@ -370,7 +370,7 @@ def load_config(config_path: Optional[str] = None) -> Dict[str, Any]:
             "inform_interval_seconds": 30,
             "request_timeout_seconds": 10,
             "verify_tls": True,
-            "api_token": None,
+            "api_token": None,  # nosec B105 # unset credential
             "cert_store_dir": "/etc/openhop_repeater/glass",
         }
 
@@ -390,7 +390,7 @@ def load_config(config_path: Optional[str] = None) -> Dict[str, Any]:
             "endpoint": "/api/stats",
             "scheme": "http",
             "username": "admin",
-            "password": None,
+            "password": None,  # nosec B105 # unset credential
             "stale_after_seconds": 10.0,
             "retain_sentences": 25,
             "validate_checksum": True,
@@ -421,11 +421,11 @@ def load_config(config_path: Optional[str] = None) -> Dict[str, Any]:
         )
         config["repeater"]["security"] = {
             "max_clients": 32,  # firmware MAX_CLIENTS
-            "admin_password": None,
-            "guest_password": None,
-            "ro_password": None,
+            "admin_password": None,  # nosec B105 # unset credential
+            "guest_password": None,  # nosec B105 # unset credential
+            "ro_password": None,  # nosec B105 # unset credential
             "allow_read_only": False,
-            "jwt_secret": None,
+            "jwt_secret": None,  # nosec B105 # unset credential
             "jwt_expiry_minutes": 60,
         }
 

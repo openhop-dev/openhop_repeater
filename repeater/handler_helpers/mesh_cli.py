@@ -566,7 +566,7 @@ class MeshCLI:
             "http start": "Start the HTTP server.",
             "http stop": "Stop the HTTP server.",
             "ver": "Show repeater version and identity type.",
-            "password": "password <new_password> \u2014 Change the admin password.",
+            "password": "password <new_password> \u2014 Change the admin password.",  # nosec B105 # CLI help text
             "tempradio": (
                 "tempradio <freq_mhz> <bw_khz> <sf> <cr> <timeout_mins>\n"
                 "  Apply temporary radio parameters that revert after timeout.\n"
