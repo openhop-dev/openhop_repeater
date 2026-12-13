@@ -1,4 +1,4 @@
-"""Tests for setup_wizard modem_usb / modem_tcp branches.
+"""Tests for the setup wizard's hardware configuration.
 
 These verify that when the first-run /setup wizard is finished with one of
 the two pymc_* hardware tiles selected, api_endpoints.setup_wizard() writes
@@ -97,6 +97,28 @@ def wizard_env(tmp_path, monkeypatch):
 def _read_yaml(path):
     with open(path) as f:
         return yaml.safe_load(f)
+
+
+@pytest.mark.parametrize(
+    ("previous", "preset", "expected"),
+    [
+        ({"en_pins": [0]}, {"en_pin": 26}, {"en_pin": 26}),
+        ({"en_pin": 26}, {"en_pins": [0]}, {"en_pins": [0]}),
+        ({"en_pin": 26, "en_pins": [0]}, {}, {"en_pin": 26, "en_pins": [0]}),
+    ],
+)
+def test_wizard_updates_only_the_selected_enable_pin_setting(
+    wizard_env, previous, preset, expected
+):
+    tmp_path, config_path, endpoints, set_request = wizard_env
+    config_path.write_text(yaml.safe_dump({**_BASE_CONFIG, "sx1262": previous}))
+    (tmp_path / "radio-settings.json").write_text(
+        json.dumps({"hardware": {"spi": {"radio_type": "sx1262", **preset}}})
+    )
+    set_request(dict(_BASE_REQUEST, hardware_key="spi"))
+
+    assert endpoints.setup_wizard()["success"] is True
+    assert _read_yaml(config_path)["sx1262"] == expected
 
 
 # ─── modem_usb ─────────────────────────────────────────────────────────

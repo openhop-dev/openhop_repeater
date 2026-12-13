@@ -18,7 +18,7 @@ from pathlib import Path
 
 import yaml
 
-from repeater.config import _merge_radio_entry, validate_fabric_config
+from repeater.config import _merge_radio_entry, clear_other_enable_pin, validate_fabric_config
 from repeater.modem_config import normalize_modem_config
 from repeater.radio_pending import (
     RADIO_CONFIG_KEYS,
@@ -521,6 +521,8 @@ class RadioTopologyService:
                         if set(operation[section]) - allowed:
                             raise RadioConfigurationError("invalid_arguments")
                         entry[section] = copy.deepcopy(operation[section])
+                        if section == "sx1262":
+                            clear_other_enable_pin(entry[section], operation[section])
                 if "connection_ref" in operation:
                     reference = operation["connection_ref"]
                     sources = self._connection_sources(saved)[1]
