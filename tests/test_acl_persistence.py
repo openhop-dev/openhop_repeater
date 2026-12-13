@@ -19,11 +19,11 @@ from openhop_core.protocol import Identity
 from repeater.data_acquisition.sqlite_handler import SQLiteHandler
 from repeater.handler_helpers.acl import (
     ACL,
-    ACLStoreError,
     PERM_ACL_ADMIN,
     PERM_ACL_GUEST,
     PERM_ACL_READ_ONLY,
     PERM_ACL_READ_WRITE,
+    ACLStoreError,
     acl_identity_label,
 )
 from repeater.handler_helpers.login import LoginHelper
@@ -1046,30 +1046,39 @@ def _room_server(acl, db):
 
 
 @pytest.mark.asyncio
-async def test_room_eviction_keeps_a_stored_admin():
+async def test_idle_room_members_remain_eligible_for_pushes(db, monkeypatch):
+    clock = 1000
+    monkeypatch.setattr(time, "time", lambda: clock)
+    monkeypatch.setattr("repeater.handler_helpers.room_server.secrets.randbelow", lambda n: 0)
+    monkeypatch.setattr("repeater.handler_helpers.room_server.SYNC_PUSH_INTERVAL_MS", 1)
     acl = ACL(max_clients=5, admin_password="roomadmin")
     admin, writer = LocalIdentity(), LocalIdentity()
     _login(acl, admin, "roomadmin", 1, ROOM_CFG)
     _login(acl, writer, "roomguest", 1, ROOM_CFG)
 
-    stale = time.time() - 10_000
-    db = SimpleNamespace(
-        get_all_room_clients=MagicMock(
-            return_value=[
-                {
-                    "client_pubkey": c.get_public_key().hex(),
-                    "push_failures": 0,
-                    "last_activity": stale,
-                }
-                for c in (admin, writer)
-            ]
-        ),
-        upsert_client_sync=MagicMock(),
-    )
-    await _room_server(acl, db)._evict_failed_clients()
+    room = _room_server(acl, db)
+    clock += 30 * 24 * 3600
+    assert db.insert_room_message("0x34", "aa" * 32, "post", clock)
+    clock += 10
+    for member in (admin, writer):
+        assert db.upsert_client_sync("0x34", member.get_public_key().hex(), last_activity=1000)
 
-    assert acl.get_client(admin.get_public_key()) is not None
-    assert acl.get_client(writer.get_public_key()) is None
+    async def stop_after_push(*args, **kwargs):
+        room._running = False
+        return True
+
+    room.push_post_to_client = AsyncMock(side_effect=stop_after_push)
+    room._running = True
+    await asyncio.wait_for(room._sync_loop(), timeout=2)
+    room.push_post_to_client.assert_awaited_once()
+
+    for member in (admin, writer):
+        key = member.get_public_key()
+        posts, _ = await room._submit_sync(room._select_unsynced_posts, key, 0)
+        assert [post["message_text"] for post in posts] == ["post"]
+        assert acl.get_client(key) is not None
+
+    await room.stop()
 
 
 @pytest.mark.asyncio
@@ -1080,6 +1089,7 @@ async def test_room_sync_loop_does_not_push_to_an_entry_that_has_not_logged_in(m
     acl.apply_permissions(LocalIdentity().get_public_key(), PERM_ACL_ADMIN)
 
     db = SimpleNamespace(
+        reset_stale_room_push_state=MagicMock(),
         get_client_sync=MagicMock(return_value=None),
         upsert_client_sync=MagicMock(),
         get_unsynced_messages=MagicMock(return_value=[]),
@@ -1261,39 +1271,6 @@ def test_a_hot_reload_applies_new_settings_to_the_reused_acl(db):
     helper.register_identity("room-a", local, identity_type="room_server", config=changed)
     assert helper.get_acl_by_name("room-a") is acl
     assert (acl.admin_password, acl.max_clients) == ("new-admin", 7)
-
-
-@pytest.mark.asyncio
-async def test_room_eviction_carries_on_past_a_failed_store_write():
-    acl = ACL(max_clients=5, admin_password="roomadmin")
-    first, second = LocalIdentity(), LocalIdentity()
-    for client in (first, second):
-        _login(acl, client, "roomguest", 1, ROOM_CFG)
-    calls = []
-
-    def remove(pub_key):
-        calls.append(pub_key)
-        if len(calls) == 1:
-            raise ACLStoreError("disk full")
-        return True
-
-    acl.remove_client = remove
-    stale = time.time() - 10_000
-    db = SimpleNamespace(
-        get_all_room_clients=MagicMock(
-            return_value=[
-                {
-                    "client_pubkey": c.get_public_key().hex(),
-                    "push_failures": 0,
-                    "last_activity": stale,
-                }
-                for c in (first, second)
-            ]
-        ),
-        upsert_client_sync=MagicMock(),
-    )
-    await _room_server(acl, db)._evict_failed_clients()
-    assert len(calls) == 2
 
 
 def test_a_change_retried_after_a_failed_cleanup_goes_through(db):
@@ -1628,3 +1605,58 @@ def test_never_stored_evictions_are_not_queued_for_deletion(db):
     for _ in range(30):
         assert _login(acl, LocalIdentity(), "guestpw", 1) == (True, PERM_ACL_GUEST)
     assert acl._pending_evictions == {}
+
+
+@pytest.mark.asyncio
+async def test_room_login_does_not_repush_the_newest_fractional_post(db):
+    """A client logs in with the uint32 wire timestamp of its newest post as
+    sync_since. A legacy fractional post_timestamp in that same second must
+    count as already synced, or it is re-pushed after every login."""
+    db.insert_room_message(
+        room_hash="0x4D",
+        author_pubkey="aa" * 32,
+        message_text="older, fractional",
+        post_timestamp=1_793_671_469.263,
+        sender_timestamp=0,
+        txt_type=0,
+    )
+    db.insert_room_message(
+        room_hash="0x4D",
+        author_pubkey="aa" * 32,
+        message_text="newer",
+        post_timestamp=1_793_671_470,
+        sender_timestamp=0,
+        txt_type=0,
+    )
+    client = bytes.fromhex("bb" * 32)
+    room = _room_server(ACL(max_clients=5), db)
+    room.room_hash = 0x4D
+    await room.reset_login_sync(client, 1_793_671_469)
+    cursor = db.get_client_sync("0x4D", client.hex())["sync_since"]
+    await room.stop()
+
+    unsynced = db.get_unsynced_messages("0x4D", client.hex(), sync_since=cursor)
+    assert [m["message_text"] for m in unsynced] == ["newer"]
+    assert db.get_unsynced_count("0x4D", client.hex(), sync_since=cursor) == 1
+    assert db.get_unsynced_count("0x4D", client.hex(), sync_since=1_793_671_468) == 2
+    assert db.get_unsynced_count("0x4D", client.hex(), sync_since=1_793_671_470) == 0
+
+
+@pytest.mark.asyncio
+async def test_login_preserves_an_acknowledged_legacy_cursor(db):
+    client = bytes.fromhex("bb" * 32)
+    room = _room_server(ACL(max_clients=5), db)
+    for timestamp in (1000.25, 1000.75, 1001):
+        assert db.insert_room_message("0x34", "aa" * 32, "post", timestamp)
+
+    await room.reset_login_sync(client, 1000)
+    posts, cursor = await room._submit_sync(room._select_unsynced_posts, client, 0)
+    assert cursor == 1000.25
+    assert [post["post_timestamp"] for post in posts] == [1000.75]
+
+    await room._handle_ack_received(client, 1000.75)
+    await room.reset_login_sync(client, 1000)
+    posts, cursor = await room._submit_sync(room._select_unsynced_posts, client, 0)
+    assert cursor == 1000.75
+    assert [post["post_timestamp"] for post in posts] == [1001]
+    await room.stop()

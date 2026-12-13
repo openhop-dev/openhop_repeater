@@ -189,6 +189,17 @@ class LoginHelper:
         def auth_callback_with_context(
             client_identity, shared_secret, password, timestamp, sync_since=None
         ):
+            pubkey = client_identity.get_public_key()
+            known_client = (
+                identity_acl.get_client(pubkey)
+                if identity_type == "room_server" and not password
+                else None
+            )
+            already_active = known_client is not None and bool(known_client.last_activity)
+            if known_client is not None:
+                # An ACL login preserves the room cursor. Keep the ACL's replay
+                # validation even though firmware skips it on this path.
+                sync_since = None
             success, permissions = identity_acl.authenticate_client(
                 client_identity=client_identity,
                 shared_secret=shared_secret,
@@ -204,7 +215,11 @@ class LoginHelper:
             if success and identity_type == "room_server" and self.room_server_lookup:
                 room = self.room_server_lookup(hash_byte)
                 if room is not None and room.acl is identity_acl:
-                    room.reset_login_sync(client_identity.get_public_key(), sync_since)
+                    room.defer_push_after_login()
+                    if already_active:
+                        room.refresh_login_activity(pubkey)
+                    else:
+                        room.reset_login_sync(pubkey, sync_since)
             return success, permissions
 
         # The client's route as this identity knows it, from its PATH packets.

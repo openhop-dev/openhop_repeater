@@ -66,8 +66,10 @@ class _FakeDB:
         self.get_client_sync = MagicMock(return_value=None)
         self.get_unsynced_count = MagicMock(return_value=0)
         self.get_all_room_clients = MagicMock(return_value=[])
+        self.reset_stale_room_push_state = MagicMock()
         self.get_unsynced_messages = MagicMock(return_value=[])
         self.cleanup_old_messages = MagicMock(return_value=0)
+        self.get_room_messages = MagicMock(return_value=[])
 
 
 def _make_room_server(db=None, acl=None, injector=None, max_posts=8, *, previous_room=None):
@@ -121,7 +123,8 @@ async def test_room_sync_writes_yield_to_the_loop_and_stop_drains_in_order(repla
 
 
 @pytest.mark.asyncio
-async def test_room_login_queues_its_reset_before_the_next_sync_read(tmp_path):
+async def test_room_login_queues_its_reset_before_the_next_sync_read(tmp_path, monkeypatch):
+    monkeypatch.setattr(time, "time", lambda: 1000)
     db = SQLiteHandler(tmp_path)
     identity = LocalIdentity()
     client = LocalIdentity()
@@ -145,6 +148,7 @@ async def test_room_login_queues_its_reset_before_the_next_sync_read(tmp_path):
     assert await login.process_login_packet(
         _build_login_packet(client, identity, "guestpw", room=True)
     )
+    assert room.next_push_time == 1002
 
     # The subsequent cursor/count read is ordered behind the login reset.
     assert db.insert_room_message(room_hash, (b"A" * 32).hex(), "post", 5)
@@ -152,6 +156,167 @@ async def test_room_login_queues_its_reset_before_the_next_sync_read(tmp_path):
     state = db.get_client_sync(room_hash, pubkey)
     assert state["sync_since"] == state["pending_ack_crc"] == state["push_failures"] == 0
     await room.stop()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("restart", [False, True])
+async def test_blank_room_login_preserves_acl_cursor(tmp_path, monkeypatch, restart):
+    clock = 1000
+    monkeypatch.setattr(time, "time", lambda: clock)
+    db = SQLiteHandler(tmp_path)
+    identity, client = LocalIdentity(), LocalIdentity()
+    hash_byte = identity.get_public_key()[0]
+    room_hash = f"0x{hash_byte:02X}"
+    pubkey = client.get_public_key().hex()
+
+    def open_room():
+        rooms = {}
+        login = LoginHelper(IdentityManager({}), sqlite_handler=db, room_server_lookup=rooms.get)
+        login.register_identity(
+            "room", identity, config={"settings": {"admin_password": "adminpw"}}
+        )
+        room = rooms[hash_byte] = RoomServer(
+            hash_byte, "room", identity, db, AsyncMock(), login.get_acl_for_identity(hash_byte)
+        )
+        login.handlers[hash_byte].set_send_packet_callback(MagicMock())
+        return login, room
+
+    login, room = open_room()
+    assert await login.process_login_packet(
+        _build_login_packet(client, identity, "adminpw", room=True)
+    )
+    await room.get_unsynced_count(client.get_public_key())
+    assert db.upsert_client_sync(
+        room_hash, pubkey, sync_since=10, pending_ack_crc=123, push_failures=3
+    )
+
+    if restart:
+        await room.stop()
+        login, room = open_room()
+
+    clock += 1
+    assert await login.process_login_packet(_build_login_packet(client, identity, "", room=True))
+    assert room.next_push_time == clock + 2
+    await room.get_unsynced_count(client.get_public_key())
+    state = db.get_client_sync(room_hash, pubkey)
+    assert state["sync_since"] == 10
+    assert state["last_activity"] == clock
+    assert state["pending_ack_crc"] == (0 if restart else 123)
+    assert state["push_failures"] == (0 if restart else 3)
+    await room.stop()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("after_recording", [False, True])
+async def test_login_defers_a_push_to_another_member_waiting_for_the_radio(
+    tmp_path, monkeypatch, after_recording
+):
+    clock = 1000.0
+    monkeypatch.setattr(time, "time", lambda: clock)
+    db = SQLiteHandler(tmp_path)
+    client = _FakeClient(b"C" * 32)
+    room = _make_room_server(db=db, acl=_FakeACL([client]))
+    assert db.insert_room_message("0x34", (b"A" * 32).hex(), "post", 990)
+    post = db.get_room_messages("0x34")[0]
+
+    room.global_limiter = SimpleNamespace(acquire=AsyncMock(), release=MagicMock())
+    pubkey = client.id.get_public_key().hex()
+    if after_recording:
+        submit_sync = room._submit_sync
+
+        async def defer_after_recording(operation, *args, **kwargs):
+            result = await submit_sync(operation, *args, **kwargs)
+            if operation == room._record_pending_push:
+                assert db.get_client_sync("0x34", pubkey)["pending_ack_crc"] != 0
+                room.defer_push_after_login()
+            return result
+
+        room._submit_sync = defer_after_recording
+    else:
+        room.global_limiter.acquire.side_effect = room.defer_push_after_login
+
+    with patch("repeater.handler_helpers.room_server.PacketBuilder.create_datagram"):
+        assert not await room.push_post_to_client(client, post, selected_since=0)
+        room.packet_injector.assert_not_awaited()
+        room.global_limiter.release.assert_called_once()
+        if after_recording:
+            state = db.get_client_sync("0x34", pubkey)
+            assert state["pending_ack_crc"] == state["sync_since"] == state["push_failures"] == 0
+            room._submit_sync = submit_sync
+        room.global_limiter.acquire.side_effect = None
+        clock = 1001.999
+        assert not await room.push_post_to_client(client, post, selected_since=0)
+        room.packet_injector.assert_not_awaited()
+
+        clock = 1002.0
+        assert await room.push_post_to_client(client, post, selected_since=0)
+        room.packet_injector.assert_awaited_once()
+    await room.stop()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("replace_room", [False, True])
+async def test_room_start_resets_stale_push_state_once_per_process(
+    tmp_path, monkeypatch, replace_room
+):
+    clock = 1000
+    monkeypatch.setattr(time, "time", lambda: clock)
+    monkeypatch.setattr("repeater.handler_helpers.room_server.secrets.randbelow", lambda n: 0)
+    monkeypatch.setattr("repeater.handler_helpers.room_server.SYNC_PUSH_INTERVAL_MS", 1)
+    db = SQLiteHandler(tmp_path)
+    clients = [_FakeClient(bytes([key]) * 32) for key in b"CDE"]
+    room = _make_room_server(db=db, acl=_FakeACL(clients))
+    for client, deadline in zip(clients, (999, 1001, 0), strict=True):
+        assert db.upsert_client_sync(
+            "0x34",
+            client.id.get_public_key().hex(),
+            sync_since=10,
+            pending_ack_crc=123 if deadline else 0,
+            push_post_timestamp=20,
+            ack_timeout_time=deadline,
+            push_failures=1,
+        )
+
+    async def run_sync_iteration(active_room):
+        check_ack_timeouts = active_room._check_ack_timeouts
+
+        async def check_once():
+            await check_ack_timeouts()
+            active_room._running = False
+
+        with patch.object(active_room, "_check_ack_timeouts", check_once):
+            await active_room.start()
+            try:
+                await asyncio.wait_for(active_room._sync_task, timeout=2)
+            finally:
+                await active_room.stop()
+
+    await run_sync_iteration(room)
+    for client in clients:
+        state = db.get_client_sync("0x34", client.id.get_public_key().hex())
+        assert state["pending_ack_crc"] == state["push_post_timestamp"] == 0
+        assert state["ack_timeout_time"] == state["push_failures"] == 0
+        assert state["sync_since"] == 10
+
+    pubkey = clients[0].id.get_public_key().hex()
+    assert db.upsert_client_sync(
+        "0x34",
+        pubkey,
+        pending_ack_crc=456,
+        push_post_timestamp=30,
+        ack_timeout_time=1010,
+        push_failures=1,
+    )
+    if replace_room:
+        room = _make_room_server(db=SQLiteHandler(tmp_path), acl=room.acl, previous_room=room)
+    clock = 1006
+    await run_sync_iteration(room)
+    state = db.get_client_sync("0x34", pubkey)
+    assert state["pending_ack_crc"] == 456
+    assert state["push_post_timestamp"] == 30
+    assert state["ack_timeout_time"] == 1010
+    assert state["push_failures"] == 1
+    assert state["sync_since"] == 10
 
 
 @pytest.mark.asyncio
@@ -903,7 +1068,7 @@ async def test_push_watermark_equals_serialized_timestamp():
 
 
 @pytest.mark.asyncio
-async def test_room_server_push_post_to_client_backoff_skip_and_timeout_path():
+async def test_room_server_push_post_to_client_pause_and_timeout_path():
     db = _FakeDB()
     injector = AsyncMock(return_value=False)
     rs = _make_room_server(db=db, injector=injector)
@@ -917,13 +1082,13 @@ async def test_room_server_push_post_to_client_backoff_skip_and_timeout_path():
         "post_timestamp": 88.0,
     }
 
-    # In backoff window: skip send.
-    db.get_client_sync.return_value = {"push_failures": 2, "updated_at": time.time()}
+    # At the failure threshold, skip sends.
+    db.get_client_sync.return_value = {"push_failures": 3}
     skip_ok = await rs.push_post_to_client(client, post)
     assert skip_ok is False
     injector.assert_not_awaited()
 
-    # Out of backoff and send fails -> timeout handler called.
+    # Below the threshold a missing ACK goes to the timeout handler.
     db.get_client_sync.return_value = {
         "push_failures": 1,
         "updated_at": time.time() - 9999,
@@ -969,33 +1134,10 @@ async def test_room_server_ack_helpers_and_unsynced_count_fallbacks():
 
 
 @pytest.mark.asyncio
-async def test_room_server_evict_failed_clients_and_check_ack_timeouts():
+async def test_room_server_checks_ack_timeouts():
     db = _FakeDB()
-    acl = _FakeACL([_FakeClient(b"J" * 32)])
-    rs = _make_room_server(db=db, acl=acl)
-
+    rs = _make_room_server(db=db)
     now = time.time()
-    db.get_all_room_clients.return_value = [
-        {
-            "client_pubkey": (b"J" * 32).hex(),
-            "push_failures": 3,
-            "last_activity": now,
-            "pending_ack_crc": 0,
-            "ack_timeout_time": 0,
-        },
-        {
-            "client_pubkey": (b"K" * 32).hex(),
-            "push_failures": 0,
-            "last_activity": now - 5000,
-            "pending_ack_crc": 0,
-            "ack_timeout_time": 0,
-        },
-    ]
-
-    await rs._evict_failed_clients()
-    assert db.upsert_client_sync.call_count >= 2
-    assert acl.remove_client.call_count == 2
-
     rs._record_ack_timeout = MagicMock()
     db.get_all_room_clients.return_value = [
         {
@@ -1011,6 +1153,148 @@ async def test_room_server_evict_failed_clients_and_check_ack_timeouts():
     ]
     await rs._check_ack_timeouts()
     rs._record_ack_timeout.assert_called_once_with(b"L" * 32)
+
+
+def _push_patches(packet=None):
+    return (
+        patch(
+            "repeater.handler_helpers.room_server.CryptoUtils.sha256",
+            return_value=b"\x01\x02\x03\x04abcd",
+        ),
+        patch(
+            "repeater.handler_helpers.room_server.PacketBuilder.create_datagram",
+            return_value=packet or SimpleNamespace(path=bytearray(), path_len=0),
+        ),
+    )
+
+
+def _post():
+    return {
+        "author_pubkey": (b"P" * 32).hex(),
+        "message_text": "payload",
+        "post_timestamp": 99.0,
+    }
+
+
+@pytest.mark.asyncio
+async def test_push_attempt_does_not_refresh_client_activity():
+    """Only contact (login, post, ACK) counts as activity. A push attempt that
+    refreshed last_activity kept an unreachable client active forever."""
+    db = _FakeDB()
+    db.get_client_sync.return_value = {"push_failures": 0}
+    rs = _make_room_server(db=db, injector=AsyncMock(return_value=False))
+    rs.global_limiter = SimpleNamespace(acquire=AsyncMock(), release=MagicMock())
+    rs._handle_ack_timeout = AsyncMock()
+
+    p1, p2 = _push_patches()
+    with p1, p2:
+        await rs.push_post_to_client(_FakeClient(b"Q" * 32), _post())
+
+    pending_kwargs = db.upsert_client_sync.call_args_list[0].kwargs
+    assert "pending_ack_crc" in pending_kwargs
+    assert "last_activity" not in pending_kwargs
+
+
+@pytest.mark.asyncio
+async def test_failed_direct_push_keeps_path():
+    db = _FakeDB()
+    rs = _make_room_server(db=db, injector=AsyncMock(return_value=False))
+    rs.global_limiter = SimpleNamespace(acquire=AsyncMock(), release=MagicMock())
+    rs._handle_ack_timeout = AsyncMock()
+    client = _FakeClient(b"S" * 32, out_path=b"\xaa\xbb", out_path_len=2)
+
+    p1, p2 = _push_patches()
+    with p1, p2:
+        assert await rs.push_post_to_client(client, _post()) is False
+
+    assert client.out_path_len == 2
+    assert bytes(client.out_path) == b"\xaa\xbb"
+
+
+@pytest.mark.asyncio
+async def test_successful_direct_push_keeps_path():
+    db = _FakeDB()
+    db.get_client_sync.return_value = {"push_failures": 0}
+    rs = _make_room_server(db=db, injector=AsyncMock(return_value=True))
+    rs.global_limiter = SimpleNamespace(acquire=AsyncMock(), release=MagicMock())
+    rs._handle_ack_received = AsyncMock()
+    client = _FakeClient(b"T" * 32, out_path=b"\xaa\xbb", out_path_len=2)
+
+    p1, p2 = _push_patches()
+    with p1, p2:
+        assert await rs.push_post_to_client(client, _post()) is True
+
+    assert client.out_path_len == 2
+    assert bytes(client.out_path) == b"\xaa\xbb"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("contact", ["login", "post", "request"])
+async def test_pushes_remain_paused_until_client_contact(tmp_path, contact):
+    db = SQLiteHandler(tmp_path)
+    client = _FakeClient(b"U" * 32)
+    key = client.id.get_public_key()
+    acl = _FakeACL([client])
+    room = _make_room_server(db=db, acl=acl)
+    room.global_limiter = SimpleNamespace(acquire=AsyncMock(), release=MagicMock())
+    post = _post()
+    assert db.insert_room_message("0x34", post["author_pubkey"], "post", post["post_timestamp"])
+    assert db.upsert_client_sync("0x34", key.hex(), push_failures=2, last_activity=1)
+    room.packet_injector.return_value = False
+
+    p1, p2 = _push_patches()
+    with p1, p2:
+        assert not await room.push_post_to_client(client, post)
+        assert db.get_client_sync("0x34", key.hex())["push_failures"] == 3
+        assert not await room.push_post_to_client(client, post)
+        room.packet_injector.assert_awaited_once()
+        assert room._select_unsynced_posts(key, 0) == ([], 0)
+        assert acl.get_client(key) is client
+
+        if contact == "login":
+            await room.reset_login_sync(key, 0)
+        elif contact == "post":
+            assert await room.add_post(key, "back in range", 1)
+        else:
+            await room.reset_push_failures(key)
+
+        assert room._select_unsynced_posts(key, 0)[0]
+        room.packet_injector.return_value = True
+        assert await room.push_post_to_client(client, post)
+    assert db.get_client_sync("0x34", key.hex())["sync_since"] == post["post_timestamp"]
+    await room.stop()
+
+
+@pytest.mark.asyncio
+async def test_removed_client_is_not_sent_a_queued_push(tmp_path):
+    db = SQLiteHandler(tmp_path)
+    client = _FakeClient(b"U" * 32)
+    acl = _FakeACL([client])
+    room = _make_room_server(db=db, acl=acl)
+
+    async def remove_before_acquiring():
+        acl._clients.remove(client)
+
+    room.global_limiter = SimpleNamespace(
+        acquire=AsyncMock(side_effect=remove_before_acquiring), release=MagicMock()
+    )
+    p1, p2 = _push_patches()
+    with p1, p2:
+        assert not await room.push_post_to_client(client, _post(), selected_since=0)
+
+    room.packet_injector.assert_not_awaited()
+    assert db.get_client_sync("0x34", client.id.get_public_key().hex()) is None
+    await room.stop()
+
+
+@pytest.mark.asyncio
+async def test_add_post_clears_author_push_failures():
+    db = _FakeDB()
+    rs = _make_room_server(db=db, acl=_FakeACL([_FakeClient(b"C" * 32)]))
+
+    assert await rs.add_post(b"V" * 32, "back in range", sender_timestamp=1) is True
+
+    assert db.upsert_client_sync.call_args.kwargs["push_failures"] == 0
 
 
 @pytest.mark.asyncio

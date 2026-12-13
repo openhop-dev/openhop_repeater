@@ -4,7 +4,6 @@ import secrets
 import time
 from collections import deque
 from functools import partial
-from typing import Dict
 
 from openhop_core.node.handlers.protocol_request import REQ_TYPE_KEEP_ALIVE
 from openhop_core.protocol import CryptoUtils, PacketBuilder
@@ -12,8 +11,6 @@ from openhop_core.protocol.constants import PAYLOAD_TYPE_TXT_MSG
 from openhop_core.protocol.packet_utils import PathUtils
 
 from repeater.utils_packet import resolve_advert_location
-
-from .acl import ACLStoreError
 
 logger = logging.getLogger("RoomServer")
 
@@ -40,16 +37,11 @@ PUSH_ACK_TIMEOUT_FACTOR_MS = 2000
 MAX_POST_TEXT_LEN = 151
 MAX_POSTS_PER_CLIENT_PER_MINUTE = 10  # Prevent spam
 MAX_CLIENTS_PER_ROOM = 50  # From ACL default
-MAX_PUSH_FAILURES = 3  # Evict after this many consecutive failures
-INACTIVE_CLIENT_TIMEOUT = 3600  # Evict after 1 hour inactivity (seconds)
+MAX_PUSH_FAILURES = 3  # Pause until the client sends another accepted message
 MAX_CONSECUTIVE_SYNC_ERRORS = 10  # Circuit breaker threshold
 DB_ERROR_RETRY_DELAY = 60  # Wait 1 minute on DB error (seconds)
-# A client already at zero push failures has its activity rewritten at most
-# this often by its requests and texts (eviction works in hours).
+# Limit activity writes for clients whose push failure count is already zero.
 ACTIVITY_WRITE_INTERVAL = 60  # seconds
-
-# Backoff strategy for failed pushes (seconds)
-RETRY_BACKOFF_SCHEDULE = [0, 30, 300, 3600]  # 0s, 30s, 5min, 1hr
 
 # Note: Server/system messages now use the room server's actual public key
 # This allows clients to identify which room server sent the message
@@ -226,11 +218,12 @@ class RoomServer:
             )
             max_posts = MAX_UNSYNCED_POSTS
         self.max_posts = max_posts
+        # Last post_timestamp handed out; loaded from the database on first use.
         self._last_post_timestamp = None
 
         # Round-robin state
         self.next_client_idx = 0
-        self.next_push_time = 0
+        self.next_push_time = previous_room.next_push_time if previous_room is not None else 0
 
         # Status counters (firmware _num_posted / _num_post_pushes): uint16 on
         # the wire, kept across `clear stats` as firmware keeps them.
@@ -244,8 +237,6 @@ class RoomServer:
         # Safety and monitoring
         self.client_post_times = {}  # Track last N post times per client for rate limiting
         self.consecutive_sync_errors = 0  # Circuit breaker counter
-        self.last_eviction_check = time.time()
-        self.eviction_check_interval = 300  # Check every 5 minutes
 
         # Initialize global rate limiter (singleton)
         global _global_push_limiter
@@ -432,6 +423,7 @@ class RoomServer:
                     room_hash=room_hash,
                     client_pubkey=client_pubkey.hex(),
                     last_activity=time.time(),
+                    push_failures=0,
                 )
 
                 # Trigger push notification
@@ -447,39 +439,19 @@ class RoomServer:
             logger.error(f"Error adding post: {e}", exc_info=True)
             return False
 
-    async def push_post_to_client(self, client_info, post: Dict, *, selected_since=None) -> bool:
+    async def push_post_to_client(self, client_info, post: dict, *, selected_since=None) -> bool:
 
         try:
-            # SAFETY: Check client failure backoff
             client_pubkey = client_info.id.get_public_key()
+            login_timestamp = getattr(client_info, "last_timestamp", None)
             sync_state = await self._submit_sync(
                 self.db.get_client_sync,
                 room_hash=f"0x{self.room_hash:02X}",
                 client_pubkey=client_pubkey.hex(),
             )
 
-            if sync_state:
-                failures = sync_state.get("push_failures", 0)
-                if failures >= MAX_PUSH_FAILURES:
-                    logger.debug(
-                        f"Room '{self.room_name}': Client 0x{client_info.id.get_public_key()[0]:02X} "
-                        f"at max failures ({failures}), skipping push"
-                    )
-                    return False
-                if failures > 0:
-                    # Apply exponential backoff
-                    backoff_idx = min(failures, len(RETRY_BACKOFF_SCHEDULE) - 1)
-                    backoff_delay = RETRY_BACKOFF_SCHEDULE[backoff_idx]
-                    last_failure_time = sync_state.get("updated_at", 0)
-                    time_since_failure = time.time() - last_failure_time
-
-                    if time_since_failure < backoff_delay:
-                        wait_time = backoff_delay - time_since_failure
-                        logger.debug(
-                            f"Room '{self.room_name}': Client 0x{client_info.id.get_public_key()[0]:02X} "
-                            f"in backoff (failure {failures}), waiting {wait_time:.0f}s"
-                        )
-                        return False  # Skip this client for now
+            if sync_state and sync_state.get("push_failures", 0) >= MAX_PUSH_FAILURES:
+                return False
 
             # Build message payload.
             # Timestamp is the post's own stored timestamp, not the delivery
@@ -572,10 +544,15 @@ class RoomServer:
             # airtime per message), and every room has its own sync loop sharing
             # this limiter, so the lock must be held from before we start the ACK
             # timeout clock through the blocking send. Released in `finally` so
-            # backoff/exception paths above (which returned before acquiring) do
+            # early returns above (which returned before acquiring) do
             # not, and the send path always does, free it exactly once.
             await self.global_limiter.acquire()
             try:
+                if selected_since is not None and (
+                    time.time() < self.next_push_time
+                    or not self._is_current_client(client_info, client_pubkey, login_timestamp)
+                ):
+                    return False
                 written = await self._submit_sync(
                     self._record_pending_push,
                     client_pubkey,
@@ -585,6 +562,14 @@ class RoomServer:
                     ack_timeout,
                 )
                 if not written:
+                    return False
+                if selected_since is not None and (
+                    time.time() < self.next_push_time
+                    or not self._is_current_client(client_info, client_pubkey, login_timestamp)
+                ):
+                    await self._submit_sync(
+                        self._discard_pending_push, client_pubkey, expected_ack_crc
+                    )
                     return False
                 # Send and wait for the client's delivery ACK. The injector must
                 # be told the crypto ACK CRC we computed above — its default
@@ -611,7 +596,7 @@ class RoomServer:
             if applied is False:
                 logger.debug(
                     f"Room '{self.room_name}': Push to "
-                    f"0x{client_info.id.get_public_key()[0]:02X} superseded by KEEP_ALIVE"
+                    f"0x{client_info.id.get_public_key()[0]:02X} no longer pending"
                 )
                 return success
 
@@ -623,7 +608,7 @@ class RoomServer:
             else:
                 logger.warning(
                     f"Room '{self.room_name}': Push to "
-                    f"0x{client_info.id.get_public_key()[0]:02X} timed out"
+                    f"0x{client_info.id.get_public_key()[0]:02X} via {route_type.upper()} timed out"
                 )
 
             return success
@@ -632,23 +617,36 @@ class RoomServer:
             logger.error(f"Error pushing post to client: {e}", exc_info=True)
             return False
 
+    def _is_current_client(self, client, pubkey, login_timestamp):
+        return self.acl.get_client(pubkey) is client and (
+            getattr(client, "last_timestamp", None) == login_timestamp
+        )
+
+    def _discard_pending_push(self, client_pubkey, crc):
+        if self._push_still_pending(client_pubkey, crc):
+            self.db.upsert_client_sync(
+                room_hash=f"0x{self.room_hash:02X}",
+                client_pubkey=client_pubkey.hex(),
+                pending_ack_crc=0,
+            )
+
     def _record_pending_push(self, client_pubkey, sync_since, crc, post_timestamp, ack_timeout):
         room_hash = f"0x{self.room_hash:02X}"
         key = client_pubkey.hex()
-        # A KEEP_ALIVE can move the cursor in either direction while the
-        # push waits for the radio limiter. Recheck before saving the ACK.
+        # Recheck the cursor and pause state after waiting for the radio.
         fresh = self.db.get_client_sync(room_hash=room_hash, client_pubkey=key)
-        if fresh and fresh.get("sync_since", sync_since) != sync_since:
+        if fresh and (
+            fresh.get("sync_since", sync_since) != sync_since
+            or fresh.get("push_failures", 0) >= MAX_PUSH_FAILURES
+        ):
             return False
-        now = time.time()
         written = self.db.upsert_client_sync(
             room_hash=room_hash,
             client_pubkey=key,
             sync_since=sync_since,
             pending_ack_crc=crc,
             push_post_timestamp=post_timestamp,
-            ack_timeout_time=now + ack_timeout,
-            last_activity=now,
+            ack_timeout_time=time.time() + ack_timeout,
         )
         if written is False:
             logger.warning(
@@ -664,8 +662,8 @@ class RoomServer:
             )
         except Exception as e:
             logger.error(f"Error reading sync state: {e}")
-            return True
-        return not state or state.get("pending_ack_crc", 0) == expected_ack_crc
+            return False
+        return bool(state and state.get("pending_ack_crc", 0) == expected_ack_crc)
 
     def reset_push_failures(self, client_pubkey: bytes):
         if self._sync_shutdown is None:
@@ -697,6 +695,21 @@ class RoomServer:
             return
         self._activity_written[key] = now
 
+    def defer_push_after_login(self) -> None:
+        # Give the login response time to arrive before any push from this room.
+        self.next_push_time = time.time() + (PUSH_NOTIFY_DELAY_MS / 1000.0)
+
+    def refresh_login_activity(self, client_pubkey: bytes):
+        """A known, active member's blank-password login only refreshes activity."""
+        if self._sync_shutdown is None:
+            return self._submit_sync(
+                self.db.upsert_client_sync,
+                room_hash=f"0x{self.room_hash:02X}",
+                client_pubkey=client_pubkey.hex(),
+                last_activity=time.time(),
+            )
+        return None
+
     def reset_login_sync(self, client_pubkey: bytes, sync_since: int | None):
         if self._sync_shutdown is None:
             return self._submit_sync(
@@ -705,7 +718,9 @@ class RoomServer:
         return None
 
     def _reset_login_sync(self, key: str, sync_since: int | None, now: float) -> None:
-        cursor = {"sync_since": sync_since} if sync_since is not None else {}
+        cursor = {}
+        if sync_since is not None:
+            cursor["sync_since"] = self._cursor_from_wire(key, sync_since)
         try:
             self.db.upsert_client_sync(
                 room_hash=f"0x{self.room_hash:02X}",
@@ -733,6 +748,19 @@ class RoomServer:
         except Exception:
             stored = None
         return float(wire_timestamp) if stored is None else stored
+
+    def _cursor_from_wire(self, key: str, wire_timestamp: int) -> float:
+        if wire_timestamp == 0:
+            return 0
+        since = self._stored_post_timestamp(wire_timestamp)
+        # A legacy second can contain several posts. Preserve the exact
+        # acknowledged cursor when it agrees with the client's wire timestamp.
+        try:
+            state = self.db.get_client_sync(room_hash=f"0x{self.room_hash:02X}", client_pubkey=key)
+        except Exception:
+            state = None
+        current = (state or {}).get("sync_since") or 0
+        return max(since, current) if int(current) == wire_timestamp else since
 
     def handle_keep_alive(self, client_info, timestamp: int, req_data: bytes):
         """Direct KEEP_ALIVE from a logged-in client (simple_room_server).
@@ -771,19 +799,7 @@ class RoomServer:
     def _apply_keep_alive(self, client_pubkey, force_since, has_path):
         updates = {"pending_ack_crc": 0}
         if force_since > 0:
-            since = self._stored_post_timestamp(force_since)
-            # A legacy fractional cursor already past the first post in the
-            # reported second stays: those posts were acknowledged.
-            try:
-                state = self.db.get_client_sync(
-                    room_hash=f"0x{self.room_hash:02X}", client_pubkey=client_pubkey.hex()
-                )
-            except Exception:
-                state = None
-            current = (state or {}).get("sync_since") or 0
-            if int(current) == force_since and current > since:
-                since = current
-            updates["sync_since"] = since
+            updates["sync_since"] = self._cursor_from_wire(client_pubkey.hex(), force_since)
         try:
             applied = self.db.upsert_client_sync(
                 room_hash=f"0x{self.room_hash:02X}",
@@ -944,50 +960,6 @@ class RoomServer:
             logger.error(f"Error getting unsynced count: {e}")
             return 0
 
-    def _mark_evicted_clients(self):
-        now = time.time()
-        room_hash = f"0x{self.room_hash:02X}"
-        evicted = []
-        for state in self.db.get_all_room_clients(room_hash):
-            last_activity = state.get("last_activity", 0)
-            if last_activity == 0:
-                continue
-            failures = state.get("push_failures", 0)
-            if failures >= MAX_PUSH_FAILURES:
-                reason = f"max failures ({failures})"
-            elif now - last_activity > INACTIVE_CLIENT_TIMEOUT:
-                reason = f"inactive for {(now - last_activity) / 60:.0f} minutes"
-            else:
-                continue
-            key = state["client_pubkey"]
-            self._forget_activity(key)
-            self.db.upsert_client_sync(room_hash=room_hash, client_pubkey=key, last_activity=0)
-            evicted.append((bytes.fromhex(key), reason))
-        return evicted
-
-    async def _evict_failed_clients(self):
-        try:
-            # A login can update the ACL while the worker checks the sync rows.
-            before = {
-                c.id.get_public_key(): (c, getattr(c, "last_timestamp", None))
-                for c in self.acl.get_all_clients()
-            }
-            for pubkey, reason in await self._submit_sync(self._mark_evicted_clients):
-                client = self.acl.get_client(pubkey)
-                if client is not None:
-                    if client.is_admin() or before.get(pubkey) != (
-                        client,
-                        getattr(client, "last_timestamp", None),
-                    ):
-                        continue
-                try:
-                    self.acl.remove_client(pubkey)
-                except ACLStoreError:
-                    pass  # Already logged by the ACL.
-                logger.info(f"Room '{self.room_name}': Evicted client 0x{pubkey[0]:02X} ({reason})")
-        except Exception as e:
-            logger.error(f"Error evicting failed clients: {e}", exc_info=True)
-
     def _select_unsynced_posts(self, client_pubkey, initial_since):
         room_hash = f"0x{self.room_hash:02X}"
         key = client_pubkey.hex()
@@ -995,7 +967,6 @@ class RoomServer:
         if state:
             if (
                 state.get("pending_ack_crc", 0)
-                or state.get("last_activity", 0) == 0
                 or state.get("push_failures", 0) >= MAX_PUSH_FAILURES
             ):
                 return [], initial_since
@@ -1030,6 +1001,7 @@ class RoomServer:
 
         logger.info(f"Room '{self.room_name}' sync loop starting (delayed {startup_delay:.1f}s)")
 
+        reset_push_state = True
         while self._running:
             try:
                 await asyncio.sleep(SYNC_PUSH_INTERVAL_MS / 1000.0)
@@ -1044,10 +1016,11 @@ class RoomServer:
                     self.consecutive_sync_errors = 0  # Reset after pause
                     continue
 
-                # SAFETY: Periodic eviction check (every 5 minutes)
-                if time.time() - self.last_eviction_check > self.eviction_check_interval:
-                    await self._evict_failed_clients()
-                    self.last_eviction_check = time.time()
+                if reset_push_state:
+                    await self._submit_sync(
+                        self.db.reset_stale_room_push_state, f"0x{self.room_hash:02X}"
+                    )
+                    reset_push_state = False
 
                 # Periodic cleanup check (every 10 minutes)
                 if time.time() - self.last_cleanup_time > self.cleanup_interval:
@@ -1055,7 +1028,8 @@ class RoomServer:
                     self.last_cleanup_time = time.time()
 
                 # Check if it's time to push
-                if time.time() < self.next_push_time:
+                next_push_time = self.next_push_time
+                if time.time() < next_push_time:
                     continue
 
                 # Get all clients for this room
@@ -1079,6 +1053,7 @@ class RoomServer:
                 # Track how many clients we've checked in this iteration
                 clients_checked = 0
                 max_checks = len(all_clients)
+                push_delay = 5.0
 
                 # Round-robin: find next active client
                 while clients_checked < max_checks:
@@ -1105,6 +1080,8 @@ class RoomServer:
                         client.id.get_public_key(),
                         getattr(client, "sync_since", 0),
                     )
+                    if time.time() < self.next_push_time:
+                        break
 
                     if unsynced:
                         post = unsynced[0]
@@ -1118,20 +1095,21 @@ class RoomServer:
                         if now >= created_at + POST_SYNC_DELAY_SECS:
                             # Push this post
                             await self.push_post_to_client(client, post, selected_since=sync_since)
-                            self.next_push_time = time.time() + (SYNC_PUSH_INTERVAL_MS / 1000.0)
+                            push_delay = SYNC_PUSH_INTERVAL_MS / 1000.0
                             break  # Exit the while loop
                         else:
                             # Not ready yet, check sooner
-                            self.next_push_time = time.time() + (SYNC_PUSH_INTERVAL_MS / 8000.0)
+                            push_delay = SYNC_PUSH_INTERVAL_MS / 8000.0
                             break  # Exit the while loop
                     else:
                         # No unsynced posts for this client, try next client
                         continue
 
-                # If we checked all clients and none were active/ready
-                if clients_checked >= max_checks:
-                    # All clients skipped or no messages - wait longer before next check
-                    self.next_push_time = time.time() + 5.0  # Wait 5 seconds
+                # A login or post may have rescheduled the room during an await.
+                if self.next_push_time == next_push_time:
+                    self.next_push_time = time.time() + (
+                        5.0 if clients_checked >= max_checks else push_delay
+                    )
 
                 # SAFETY: Reset error counter on successful iteration
                 self.consecutive_sync_errors = 0
