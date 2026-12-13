@@ -346,3 +346,10 @@ def test_observer_iata_topic_and_warning(configured_code, topic_code, warning_co
     assert [conn.base_topic for conn in pusher.connections] == [expected_base_topic] * 2
     iata_warnings = [r for r in caplog.records if "MQTT observer IATA code" in r.getMessage()]
     assert len(iata_warnings) == warning_count
+
+
+def test_iata_code_surrounding_whitespace_is_trimmed():
+    from repeater.config import get_node_info
+
+    info = get_node_info({"repeater": {"node_name": "n"}, "mqtt_brokers": {"iata_code": " sea "}})
+    assert info["iata_code"] == "sea"

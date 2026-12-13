@@ -246,7 +246,8 @@ def get_node_info(config: Dict[str, Any]) -> Dict[str, Any]:
     # Never fall back to "test": that region is treated leniently, so an
     # unconfigured node could publish packets the broker would otherwise drop.
     iata_code = mqtt_config.get("iata_code")
-    if iata_code is None or not str(iata_code).strip():
+    iata_code = "" if iata_code is None else str(iata_code).strip()
+    if not iata_code:
         iata_code = "XXX"
 
     return {
