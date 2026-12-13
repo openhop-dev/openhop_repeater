@@ -463,7 +463,10 @@ class PacketRouter:
         expected_crc=None,
         origin_hash=None,
         ack_timeout_s: float = 5.0,
+        *,
+        relayed: bool = False,
     ):
+        """Transmit a prepared packet, applying the relay window when requested."""
         dispatcher = getattr(self.daemon, "dispatcher", None)
         wait_crc = None
         ack_reservation = None
@@ -472,6 +475,7 @@ class PacketRouter:
                 "rssi": getattr(packet, "rssi", 0) or getattr(packet, "_rssi", 0),
                 "snr": getattr(packet, "snr", 0.0) or getattr(packet, "_snr", 0.0),
                 "timestamp": getattr(packet, "timestamp", 0),
+                "relayed": relayed,
                 "rx_radio_id": (
                     getattr(packet, "_rx_radio_id", None) or getattr(packet, "rx_radio_id", None)
                 ),

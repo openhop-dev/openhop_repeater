@@ -11,6 +11,7 @@ import base64
 import logging
 import struct
 import time
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -2856,12 +2857,7 @@ class TestEngineTransmissionAndBackgroundLifecycle:
 
     @pytest.mark.asyncio
     async def test_local_tx_skips_the_relay_delay_that_relays_still_take(self, handler):
-        """An originated packet goes out at once; a relay still waits its turn.
-
-        MeshCore's sendFlood/sendDirect/sendZeroHop default delay_millis to 0 and
-        the companion's own sends pass no delay, so the random window
-        (getRetransmitDelay) sizes relays only.
-        """
+        """An ordinary local send skips the delay that applies to a flood relay."""
         handler.airtime_mgr.calculate_airtime = MagicMock(return_value=20.0)
         handler.airtime_mgr.can_transmit = MagicMock(return_value=(True, 0.0))
         handler.airtime_mgr.record_tx = MagicMock()
@@ -2891,6 +2887,41 @@ class TestEngineTransmissionAndBackgroundLifecycle:
         originated, relayed = handler.schedule_retransmit.await_args_list
         assert originated.args[1] == 0.0
         assert relayed.args[1] == pytest.approx(1.5)
+
+    @pytest.mark.asyncio
+    async def test_injected_trace_relay_uses_direct_delay_and_companion_send_is_immediate(
+        self, handler
+    ):
+        from repeater.handler_helpers.trace import TraceHelper
+        from repeater.packet_router import PacketRouter
+
+        router = PacketRouter(SimpleNamespace(repeater_handler=handler, config=handler.config))
+        trace_helper = TraceHelper(
+            local_hash=LOCAL_HASH,
+            repeater_handler=handler,
+            packet_injector=router.inject_packet,
+        )
+        trace = _inject_from_wire(
+            PacketBuilder.create_trace(tag=1, auth_code=2, flags=0, path=[LOCAL_HASH, 0xCD])
+        )
+        assert trace._rx_radio_id is None
+        companion_packet = _make_flood_packet(payload=b"\x61\x62")
+        handler.airtime_mgr.calculate_airtime = MagicMock(return_value=20.0)
+        handler.airtime_mgr.can_transmit = MagicMock(return_value=(True, 0.0))
+        completed = asyncio.get_running_loop().create_future()
+        completed.set_result(True)
+        handler.schedule_retransmit = AsyncMock(return_value=completed)
+
+        with patch("repeater.engine.secrets.randbelow", return_value=1000) as random_window:
+            await trace_helper.process_trace_packet(trace)
+            assert await router.inject_packet(companion_packet, origin_hash="0xCD")
+
+        relay, companion = handler.schedule_retransmit.await_args_list
+        assert relay.args[0] is trace
+        assert relay.args[1] == pytest.approx(0.01)  # 20 ms × direct factor of 0.5
+        assert companion.args[0] is companion_packet
+        assert companion.args[1] == 0.0
+        random_window.assert_called_once_with(5001)
 
     @pytest.mark.asyncio
     async def test_local_deferred_tx_failure_decrements_forwarded_counter(self, handler):
