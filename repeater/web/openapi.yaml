@@ -66,6 +66,69 @@ tags:
     description: Owner-only native MCP status and scoped per-agent credentials
 
 paths:
+  /password_storage:
+    get:
+      tags: [System]
+      summary: Check readiness to enable local password hashing
+      description: >-
+        Requires a current password-derived Web JWT in the Authorization header.
+        API keys and query-string JWTs are not accepted. Reads current repeater and
+        room credentials and probes storage without changing credential files.
+        Only safe field paths, byte lengths and check outcomes are returned.
+      security:
+        - BearerAuth: []
+      responses:
+        '200':
+          description: Preflight results (can_enable is false if any check failed)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PasswordStorageResponse'
+        '401':
+          description: Not authenticated
+        '403':
+          description: Current owner Web session required
+    post:
+      tags: [System]
+      summary: Enable hashing after repeating all preflight checks
+      description: >-
+        Requires a current owner Web JWT. Repeats preflight under the configuration
+        write lock and commits using the existing credential migration. Failed
+        checks cannot enable hashing. Backup acknowledgement is required; OpenHop
+        cannot verify or delete offline or cloud backups. Success invalidates old
+        Web and MCP sessions; sign in again using the same password.
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [acknowledge_backups]
+              properties:
+                acknowledge_backups:
+                  type: boolean
+                  enum: [true]
+      responses:
+        '200':
+          description: Hashes committed; sign in again
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PasswordStorageResponse'
+        '400':
+          description: Backup acknowledgement missing or invalid request
+        '401':
+          description: Not authenticated
+        '403':
+          description: Current owner Web session required
+        '409':
+          description: Preflight or commit failed; hashing was not enabled
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PasswordStorageResponse'
   /mcp/settings:
     get:
       tags: [MCP]
@@ -6503,6 +6566,69 @@ components:
                 type: string
                 enum: [unknown]
   schemas:
+    PasswordStorageResponse:
+      type: object
+      required: [success, data]
+      properties:
+        success:
+          type: boolean
+        data:
+          type: object
+          required: [enabled, can_enable, credentials, checks, errors, warnings]
+          properties:
+            enabled:
+              type: boolean
+            can_enable:
+              type: boolean
+            sign_in_required:
+              type: boolean
+            restart_required:
+              type: boolean
+              description: Commit succeeded but a live ACL refresh needs a service restart.
+            credentials:
+              type: array
+              items:
+                type: object
+                required: [path, kind, utf8_bytes, limit]
+                properties:
+                  path:
+                    type: string
+                  kind:
+                    type: string
+                    enum: [plaintext, empty, hashed, invalid]
+                  utf8_bytes:
+                    type: integer
+                    nullable: true
+                  limit:
+                    type: integer
+                    enum: [15]
+            checks:
+              type: array
+              items:
+                type: object
+                required: [code, passed]
+                properties:
+                  code:
+                    type: string
+                  passed:
+                    type: boolean
+            errors:
+              type: array
+              items:
+                type: object
+                required: [code, path, limit]
+                properties:
+                  code:
+                    type: string
+                  path:
+                    type: string
+                  limit:
+                    type: integer
+                    enum: [15]
+            warnings:
+              type: array
+              items:
+                type: string
     MCPActivityEntry:
       type: object
       additionalProperties: false

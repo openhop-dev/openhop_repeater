@@ -1962,6 +1962,40 @@ class APIEndpoints:
 
     @cherrypy.expose
     @cherrypy.tools.json_out()
+    @require_auth
+    def password_storage(self):
+        """Preview or commit local password hashing using current owner authority."""
+        from repeater.password_activation import (
+            enable_password_storage,
+            preflight_password_storage,
+        )
+
+        with _CONFIG_WRITE_LOCK:
+            handler = cherrypy.config.get("jwt_handler")
+            if (
+                not is_owner_session()
+                or not handler
+                or not handler.verify_jwt(cherrypy.request.headers["Authorization"][7:])
+            ):
+                return self._owner_session_required("enable password hashing")
+            if cherrypy.request.method == "GET":
+                return self._success(preflight_password_storage(self.config_manager))
+            if cherrypy.request.method != "POST":
+                raise cherrypy.HTTPError(405)
+            try:
+                body = json.loads(cherrypy.request.body.read(4097))
+            except (ValueError, UnicodeError):
+                body = None
+            if not isinstance(body, dict) or body.get("acknowledge_backups") is not True:
+                cherrypy.response.status = 400
+                return {"success": False, "error_code": "backup_acknowledgement_required"}
+            success, data = enable_password_storage(self.config_manager)
+            if not success:
+                cherrypy.response.status = 409
+            return {"success": success, "data": data}
+
+    @cherrypy.expose
+    @cherrypy.tools.json_out()
     def stats(self):
         try:
             stats = self.stats_getter() if self.stats_getter else {}

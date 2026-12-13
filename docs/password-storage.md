@@ -17,6 +17,14 @@ The limit is **15 UTF-8 bytes**, including the administrator password used by th
 
 A runtime save that fails validation or persistence keeps the previous credentials active. The dashboard shows a persistent error with the affected field. Disabled hashing produces a startup log warning and an amber dashboard banner.
 
+## Enable from the dashboard
+
+Use **Review and enable hashing** in the password-storage warning. A current administrator Web login is required; API keys and query-string tokens cannot use this operation. The dialog checks every locally verified repeater and room password, Core compatibility, saved-versus-running credentials, live authentication readiness and actual storage replacement permissions. Only field paths and UTF-8 byte counts are displayed. The preview does not change credentials or configuration; temporary storage probes contain no secrets and are removed.
+
+Fix any failed checks before continuing. The server repeats the full preflight when **Enable hashing** is pressed, under the configuration write lock. A failed check or unsuccessful config commit does not enable hashing. Successful conversion refreshes live authentication without restarting radios and requires signing in again with the same password. If a live authentication refresh unexpectedly fails after the files have committed, the dialog explicitly requests a service restart rather than claiming conversion was rolled back.
+
+Before enabling, acknowledge responsibility for removing or replacing older plaintext backups of config.yaml and any separate password file, including downloaded, shared, offline and cloud copies. OpenHop cannot verify or delete these copies. Converting the current files does not protect previous backups. Retain only secure, compatible backups; older releases cannot read the new hashes.
+
 If secure password startup is impossible, OpenHop serves a **restricted error page** at its configured HTTP address instead of starting the repeater. It has no login, operational APIs, application data, configuration editing or radio activity. Repair the host configuration locally and restart. With HTTP disabled, the process exits after logging the safe error.
 
 ## Separate credentials file
