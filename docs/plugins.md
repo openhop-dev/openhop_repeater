@@ -118,6 +118,21 @@ both services and their plugin processes, and restarts the manager if it exits
 unexpectedly while Repeater remains running. Set `OPENHOP_PLUGIN_MANAGER=0` to
 run Repeater without the manager.
 
+### Docker ports
+
+Compose publishes Repeater's own ports only. A plugin that listens on a port of
+its own, such as a backend its page connects to from the browser, cannot be
+reached from other machines until that port is published. Add the port the
+plugin's documentation names under `ports:` in `docker-compose.yml`, then
+recreate the container as [MCP Docker setup](mcp.md#docker-compose) describes;
+a restart cannot add a published port. If the plugin's page connects to that
+port, use the same number on both sides unless the plugin's documentation says
+otherwise.
+
+Repeater does not authenticate a plugin's port: its only protection is the
+plugin's own. Keep it on a trusted LAN or behind a host firewall, and never
+forward it from the WAN.
+
 ### Native upgrade prerequisite
 
 Existing native installations must run the updated `manage.sh upgrade` once as

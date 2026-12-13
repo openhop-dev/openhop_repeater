@@ -8,6 +8,9 @@ services:
       # Optional native MCP; no application listener until mcp.enabled is true.
       # Keep this port on a trusted LAN only. See docs/mcp.md for bridge-mode URLs.
       - 8001:8001
+      # A plugin that listens on a port of its own needs that port published
+      # too. Keep it on a trusted LAN only. See docs/plugins.md, "Docker ports".
+      # - <port>:<port>
     devices:
       # SPI DEVICES (Your path may differ)
       - /dev/spidev0.0
