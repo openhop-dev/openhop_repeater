@@ -1,5 +1,6 @@
 """Apply only hardware settings to temp files; never run prompts or service commands."""
 
+import json
 import os
 import subprocess
 from pathlib import Path
@@ -10,7 +11,7 @@ import yaml
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def apply_hardware(tmp_path, hardware, config):
+def apply_hardware(tmp_path, hardware, config, *, hardware_config=ROOT / "radio-settings.json"):
     config_file = tmp_path / "config.yaml"
     config_file.write_text(config)
 
@@ -25,7 +26,7 @@ def apply_hardware(tmp_path, hardware, config):
         os.environ,
         RADIO_TYPE="sx1262",
         hw_key=hardware,
-        HARDWARE_CONFIG=str(ROOT / "radio-settings.json"),
+        HARDWARE_CONFIG=str(hardware_config),
         CONFIG_FILE=str(config_file),
     )
     env.pop("BASH_ENV", None)
@@ -68,6 +69,17 @@ def test_setup_removes_inline_enable_pins_list(tmp_path):
     config = config.replace("sx1262:\n", "sx1262:\n  en_pins: [0]\n", 1)
 
     written = apply_hardware(tmp_path, "pimesh-1w-v2", config)
+    assert written["sx1262"]["en_pin"] == 26
+    assert "en_pins" not in written["sx1262"]
+
+
+def test_setup_applies_single_enable_pin_when_preset_list_is_empty(tmp_path):
+    config = (ROOT / "config.yaml.example").read_text()
+    config = config.replace("# en_pins: [26, 23]", "en_pins: [0]")
+    hardware_config = tmp_path / "radio-settings.json"
+    hardware_config.write_text(json.dumps({"hardware": {"single": {"en_pin": 26, "en_pins": []}}}))
+
+    written = apply_hardware(tmp_path, "single", config, hardware_config=hardware_config)
     assert written["sx1262"]["en_pin"] == 26
     assert "en_pins" not in written["sx1262"]
 

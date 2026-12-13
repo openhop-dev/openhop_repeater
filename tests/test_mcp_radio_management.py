@@ -56,6 +56,7 @@ async def apply_changes(session, operations):
         ({"en_pin": 26}, {"en_pin": 26}),
         ({"en_pins": [0]}, {"en_pins": [0]}),
         ({"en_pin": 26, "en_pins": [0]}, {"en_pins": [0]}),
+        ({"en_pin": 26, "en_pins": []}, {"en_pin": 26}),
     ],
 )
 async def test_add_sx1262_radio_writes_one_enable_pin_setting(controls, settings, expected):

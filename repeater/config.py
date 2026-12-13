@@ -253,9 +253,9 @@ def get_node_info(config: Dict[str, Any]) -> Dict[str, Any]:
 
 def clear_other_enable_pin(section: dict, updates: dict) -> None:
     """Keep one enable-pin spelling after an explicit SX1262 update."""
-    if "en_pins" in updates:
+    if updates.get("en_pins"):
         section.pop("en_pin", None)
-    elif "en_pin" in updates:
+    elif "en_pin" in updates or "en_pins" in updates:
         section.pop("en_pins", None)
 
 
