@@ -486,9 +486,11 @@ def _identity_key_bytes(key: Any) -> list[bytes]:
 
 def _identity_file_holds_key(path: Any, key: Any) -> bool:
     """True when ``path`` holds the same identity key as ``key``."""
+    # Read the file exactly as _load_or_create_identity_key does (no ~ expansion,
+    # lenient base64), so "holds the key" means "the loader would get this key".
     try:
-        stored = base64.b64decode(Path(str(path)).expanduser().read_bytes().strip(), validate=True)
-    except (OSError, ValueError, binascii.Error):
+        stored = base64.b64decode(Path(path).read_bytes())
+    except (OSError, TypeError, ValueError, binascii.Error):
         return False
     return bool(stored) and stored in _identity_key_bytes(key)
 

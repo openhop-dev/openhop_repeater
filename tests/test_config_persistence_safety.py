@@ -336,7 +336,8 @@ def test_save_omits_identity_key_the_file_already_holds(tmp_path, save):
 @SAVERS
 @pytest.mark.parametrize("file_state", ["missing", "empty", "garbage", "different"])
 def test_save_keeps_identity_key_the_file_does_not_hold(tmp_path, save, file_state):
-    # Dropping the key here would make the next start generate a new identity.
+    # Dropping the key here would change the node's identity at the next start:
+    # a new key for an unusable file, or the file's key when it holds another.
     path = tmp_path / "config.yaml"
     identity_file = tmp_path / "identity.key"
     key = bytes(range(32))
@@ -398,3 +399,15 @@ def test_save_config_keeps_a_private_file_private(tmp_path):
     os.chmod(path, 0o600)
     assert save_config({"repeater": {"node_name": "x"}}, str(path))
     assert stat.S_IMODE(path.stat().st_mode) == 0o600
+
+
+def test_save_keeps_identity_key_when_the_path_needs_tilde_expansion(tmp_path, monkeypatch):
+    # The loader doesn't expand "~", so a key in $HOME does not count as held.
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.chdir(tmp_path / "..")
+    key = bytes(range(32))
+    (tmp_path / "identity.key").write_bytes(base64.b64encode(key))
+    path = tmp_path / "config.yaml"
+    config = _identity_config("~/identity.key", key)
+    assert save_config(config, str(path))
+    assert yaml.safe_load(path.read_text())["repeater"]["identity_key"] == key
