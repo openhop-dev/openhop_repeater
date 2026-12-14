@@ -554,3 +554,81 @@ def test_start_disabled_raises(tmp_path: Path):
     manager = PluginManager(storage)
     with pytest.raises(PluginManagerError):
         manager.start_plugin("openhop.demo")
+
+
+def _running_demo(tmp_path: Path):
+    """A manager whose one enabled plugin runs as a fake process."""
+    storage = PluginStorage(tmp_path / "plugins")
+    storage.ensure_plugin_layout("openhop.demo", "0.1.0")
+    storage.write_state("openhop.demo", {"version": "0.1.0", "enabled": True})
+    storage.write_manifest(
+        "openhop.demo",
+        "0.1.0",
+        PluginManifest(
+            schema=1,
+            id="openhop.demo",
+            name="Demo",
+            version="0.1.0",
+            runtime=RuntimeSpec(type="python", entrypoint="demo-cli"),
+        ),
+    )
+    storage.set_current("openhop.demo", "0.1.0")
+    bin_dir = storage.paths_for("openhop.demo").venv_dir("0.1.0") / "bin"
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    (bin_dir / "demo-cli").write_text("x")
+    (bin_dir / "demo-cli").chmod(0o755)
+
+    procs: list[FakeProc] = []
+
+    def fake_popen(cmd, **kwargs):
+        p = FakeProc(pid=5000 + len(procs))
+        procs.append(p)
+        return p
+
+    runtime = PluginRuntime(storage, popen_factory=fake_popen, crash_max_exits=5)
+    manager = PluginManager(storage, runtime)
+    runtime.start("openhop.demo")
+    return manager, runtime, procs
+
+
+def test_plugin_that_exits_with_the_service_is_not_a_crash(tmp_path: Path, caplog):
+    # systemd signals the whole control group: the plugin can exit before the manager
+    # has asked it to. The supervisor then logged "exited unexpectedly code=0" and
+    # started the plugin once more, at each stop of the service.
+    manager, runtime, procs = _running_demo(tmp_path)
+
+    with caplog.at_level("INFO"):
+        runtime.begin_shutdown()  # what the signal handler does first
+        procs[0].exit(0)  # the plugin got the same signal
+        runtime._check_crashes()  # a supervisor tick before stop_all()
+        manager.stop_all()
+
+    assert len(procs) == 1
+    assert "exited unexpectedly" not in caplog.text
+    assert runtime.get_state("openhop.demo") == PluginState.STOPPED
+
+
+def test_stop_all_stops_the_supervisor_before_the_plugins(tmp_path: Path):
+    manager, runtime, _procs = _running_demo(tmp_path)
+    calls: list[str] = []
+    real_stop = runtime.stop
+    runtime.stop_supervisor = lambda: calls.append("supervisor")
+    runtime.stop = lambda pid, **kw: (calls.append("plugin"), real_stop(pid, **kw))[1]
+
+    manager.stop_all()
+
+    assert calls == ["supervisor", "plugin"]
+
+
+def test_crash_is_reported_again_once_the_supervisor_restarts(tmp_path: Path, caplog):
+    _manager, runtime, procs = _running_demo(tmp_path)
+    runtime.begin_shutdown()
+    runtime.start_supervisor()
+    runtime.stop_supervisor()
+
+    with caplog.at_level("WARNING"):
+        procs[0].exit(1)
+        runtime._check_crashes()
+
+    assert "exited unexpectedly code=1" in caplog.text
+    assert len(procs) == 2

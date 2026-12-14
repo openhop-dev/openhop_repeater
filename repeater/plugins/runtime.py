@@ -80,6 +80,7 @@ class PluginRuntime:
         self._exit_codes: dict[str, Optional[int]] = {}
         self._supervise_stop = threading.Event()
         self._supervise_thread: Optional[threading.Thread] = None
+        self._shutting_down = False
 
     # ------------------------------------------------------------------ #
     # Installation
@@ -751,9 +752,18 @@ class PluginRuntime:
     # Supervision
     # ------------------------------------------------------------------ #
 
+    def begin_shutdown(self) -> None:
+        """The service is stopping: plugins that exit from now on are not crashes.
+
+        systemd signals the whole control group, so a plugin can exit before the manager
+        has asked it to. Called from the signal handler: a plain flag, no lock.
+        """
+        self._shutting_down = True
+
     def start_supervisor(self) -> None:
         if self._supervise_thread and self._supervise_thread.is_alive():
             return
+        self._shutting_down = False
         self._supervise_stop.clear()
         self._supervise_thread = threading.Thread(
             target=self._supervise_loop, name="plugin-supervisor", daemon=True
@@ -788,6 +798,10 @@ class PluginRuntime:
                 state = self.storage.read_state(plugin_id) or {}
                 if not state.get("enabled", False):
                     self._runtime_state[plugin_id] = PluginState.DISABLED
+                    continue
+                if self._shutting_down:
+                    # It left with the service: no warning, no restart.
+                    self._runtime_state[plugin_id] = PluginState.STOPPED
                     continue
                 # Expected stop paths set STOPPING/DISABLED already
                 current = self._runtime_state.get(plugin_id)
