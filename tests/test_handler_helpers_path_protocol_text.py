@@ -270,8 +270,10 @@ async def test_protocol_request_process_routes_and_marks_no_retransmit():
     helper.handlers[dest] = {"handler": _core_handler}
     pkt = _ReqPacket(payload=bytes([dest, 0x01, 0x02]))
 
-    with patch("repeater.handler_helpers.protocol_request.asyncio.sleep", new_callable=AsyncMock):
+    with patch("repeater.handler_helpers.protocol_request.asyncio.sleep") as sleep:
         handled = await helper.process_request_packet(pkt)
+
+    sleep.assert_awaited_once_with(0.3)
 
     assert handled is True
     pkt.mark_do_not_retransmit.assert_called_once()
