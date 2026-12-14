@@ -1153,6 +1153,46 @@ def test_config_import_radio_tokens_follow_ids_when_sections_are_omitted(cherryp
     ]
 
 
+@pytest.mark.parametrize(
+    ("stored_type", "incoming_type", "incoming_root", "kept"),
+    [
+        ({}, {}, {}, True),
+        ({}, {"radio_type": "modem_tcp"}, {}, True),
+        ({"radio_type": "modem_tcp"}, {}, {}, True),
+        ({}, {}, {"radio_type": "modem_usb"}, False),
+    ],
+    ids=["both-inherit", "incoming-explicit", "stored-explicit", "root-type-changed"],
+)
+def test_config_import_radio_token_follows_the_inherited_radio_type(
+    cherrypy_ctx, stored_type, incoming_type, incoming_root, kept
+):
+    request, _ = cherrypy_ctx
+    request.method = "POST"
+    request.user = {"username": "admin", "auth_type": "jwt"}
+    api = _make_api(
+        {
+            "radio_type": "modem_tcp",
+            "radios": [
+                {
+                    "id": "tcp",
+                    **stored_type,
+                    "modem_tcp": {"host": "old.local", "token": "stored-secret"},
+                }
+            ],
+        }
+    )
+    incoming = {
+        "id": "tcp",
+        **incoming_type,
+        "modem_tcp": {"host": "new.local", "token": "*** REDACTED ***"},
+    }
+    request.json = {"config": {**incoming_root, "radios": [incoming]}}
+
+    assert api.config_import()["success"] is True
+    expected = {"host": "new.local", "token": "stored-secret"} if kept else {"host": "new.local"}
+    assert api.config["radios"][0]["modem_tcp"] == expected
+
+
 def test_openapi_success_sets_content_type(cherrypy_ctx):
     _, response = cherrypy_ctx
     api = _make_api()
