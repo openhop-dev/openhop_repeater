@@ -9,7 +9,7 @@ import shutil
 import tempfile
 import time
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 import cherrypy
 
@@ -36,6 +36,9 @@ class PluginAPIEndpoints:
         self.config = config or {}
         self.config_path = config_path
         self._client: Optional[PluginIPCClient] = None
+        # Called with the plugin id after a request stopped (or restarted) that
+        # plugin, so resources it held in the repeater (a radio lease) go back.
+        self.on_plugin_stopped: Optional[Callable[[str], Any]] = None
 
     def _socket_path(self) -> Path:
         storage_dir = resolve_storage_dir(self.config, config_path=self.config_path)
@@ -74,6 +77,17 @@ class PluginAPIEndpoints:
         except Exception as exc:
             logger.exception("Plugin API error")
             return self._err(str(exc), 500)
+
+    def _handle_stopping_ipc(self, plugin_id: str, fn):
+        """``_handle_ipc`` for a request that stops the plugin's process."""
+        result = self._handle_ipc(fn)
+        hook = getattr(self, "on_plugin_stopped", None)
+        if isinstance(result, dict) and result.get("success") and hook:
+            try:
+                hook(plugin_id)
+            except Exception:
+                logger.exception("Plugin stop hook failed for %s", plugin_id)
+        return result
 
     def _require_post(self) -> None:
         if cherrypy.request.method != "POST":
@@ -156,7 +170,7 @@ class PluginAPIEndpoints:
             def _uninstall():
                 return self._client_or_raise().uninstall(plugin_id, delete_data=delete_data)
 
-            return self._handle_ipc(_uninstall)
+            return self._handle_stopping_ipc(plugin_id, _uninstall)
 
         raise cherrypy.HTTPError(405)
 
@@ -263,7 +277,9 @@ class PluginAPIEndpoints:
         self._require_post()
         body = self._json_body()
         plugin_id = self._plugin_id_from(kwargs, body)
-        return self._handle_ipc(lambda: {"plugin": self._client_or_raise().disable(plugin_id)})
+        return self._handle_stopping_ipc(
+            plugin_id, lambda: {"plugin": self._client_or_raise().disable(plugin_id)}
+        )
 
     @cherrypy.expose
     @cherrypy.tools.json_out()
@@ -285,7 +301,9 @@ class PluginAPIEndpoints:
         self._require_post()
         body = self._json_body()
         plugin_id = self._plugin_id_from(kwargs, body)
-        return self._handle_ipc(lambda: {"plugin": self._client_or_raise().stop(plugin_id)})
+        return self._handle_stopping_ipc(
+            plugin_id, lambda: {"plugin": self._client_or_raise().stop(plugin_id)}
+        )
 
     @cherrypy.expose
     @cherrypy.tools.json_out()
@@ -296,7 +314,9 @@ class PluginAPIEndpoints:
         self._require_post()
         body = self._json_body()
         plugin_id = self._plugin_id_from(kwargs, body)
-        return self._handle_ipc(lambda: {"plugin": self._client_or_raise().restart(plugin_id)})
+        return self._handle_stopping_ipc(
+            plugin_id, lambda: {"plugin": self._client_or_raise().restart(plugin_id)}
+        )
 
     @cherrypy.expose
     @cherrypy.tools.json_out()
@@ -419,8 +439,9 @@ class PluginAPIEndpoints:
         body = self._json_body()
         plugin_id = self._plugin_id_from(kwargs, body)
         delete_data = bool(body.get("delete_data", False))
-        return self._handle_ipc(
-            lambda: self._client_or_raise().uninstall(plugin_id, delete_data=delete_data)
+        return self._handle_stopping_ipc(
+            plugin_id,
+            lambda: self._client_or_raise().uninstall(plugin_id, delete_data=delete_data),
         )
 
     @cherrypy.expose
@@ -453,6 +474,8 @@ class PluginAPIEndpoints:
             def _set():
                 return self._client_or_raise().set_config(plugin_id, config, restart=restart)
 
+            if restart:
+                return self._handle_stopping_ipc(plugin_id, _set)
             return self._handle_ipc(_set)
 
         raise cherrypy.HTTPError(405, "Method Not Allowed")
@@ -553,4 +576,4 @@ class PluginAPIEndpoints:
                 )
             }
 
-        return self._handle_ipc(_do)
+        return self._handle_stopping_ipc(plugin_id, _do)

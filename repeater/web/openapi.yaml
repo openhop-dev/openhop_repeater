@@ -46,6 +46,8 @@ tags:
     description: Noise floor monitoring
   - name: CAD Calibration
     description: Channel Activity Detection calibration
+  - name: Radio Lease
+    description: Lend the LoRa chip to a plugin for a short time (the mesh pauses meanwhile)
   - name: Adverts
     description: Advertisement and contact management
   - name: Transport Keys
@@ -581,6 +583,28 @@ paths:
                     description: Configured USB/TCP radio labels whose live modem link is down; empty when connected or not configured.
                     items:
                       type: string
+                  radio_status:
+                    type: string
+                    enum: [unknown, ok, degraded, disabled, leased]
+                    description: State of the radio hardware. `leased` while a plugin holds a radio lease.
+                  radio_error:
+                    type: string
+                    description: Why the radio is degraded, when it is.
+                  radio_lease:
+                    type: object
+                    description: Present only while the radio is lent out or being given back.
+                    properties:
+                      state:
+                        type: string
+                        enum: [leased, restoring]
+                      holder:
+                        type: string
+                        example: gdfu.updater
+                      expires_at:
+                        type: number
+                        description: Unix time the lease expires unless renewed.
+                      acquired_at:
+                        type: number
                   sensors:
                     $ref: '#/components/schemas/SensorSummary'
                   mcp:
@@ -2222,6 +2246,176 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/SuccessResponse'
+
+  /radio_lease:
+    get:
+      tags: [Radio Lease]
+      summary: Radio lease state
+      description: |
+        Whether this repeater can lend its radio to a plugin, and who holds it now.
+        A repeater without radio lease support answers 404; plugins fall back to
+        another hand-over method then.
+      security:
+        - BearerAuth: []
+        - ApiKeyAuth: []
+      responses:
+        '200':
+          description: Lease state
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  success:
+                    type: boolean
+                  data:
+                    $ref: '#/components/schemas/RadioLeaseStatus'
+
+  /radio_lease/acquire:
+    post:
+      tags: [Radio Lease]
+      summary: Borrow the radio
+      description: |
+        Pauses the mesh (RX stops, an in-flight transmission may finish for up to
+        5 s, later sends fail), sleeps the chip and closes its SPI device, GPIO
+        lines and CH341 handle so the caller can open them. Replies with the
+        hardware block to open the chip with. Only `sx1262` and `sx1262_ch341`
+        single-radio setups can be lent. The lease ends when it is released, when
+        it expires without renewal, or when the holder plugin is stopped through
+        the plugin API; a repeater restart always comes back with its radio.
+      security:
+        - BearerAuth: []
+        - ApiKeyAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [holder, confirm_mesh_suspend]
+              properties:
+                holder:
+                  type: string
+                  description: Plugin id of the borrower; the lease is released when that plugin is stopped.
+                  example: gdfu.updater
+                ttl_s:
+                  type: integer
+                  minimum: 30
+                  maximum: 300
+                  default: 120
+                  description: Lease length in seconds; values outside the range are clamped.
+                confirm_mesh_suspend:
+                  type: boolean
+                  description: Must be true. The repeater does not relay anything while the radio is lent.
+      responses:
+        '200':
+          description: Radio lent out
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  success:
+                    type: boolean
+                  data:
+                    $ref: '#/components/schemas/RadioLease'
+        '400':
+          description: confirm_mesh_suspend missing or holder invalid
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RadioLeaseError'
+        '409':
+          description: |
+            Already lent, CAD calibration or a spectrum sweep running, radio type
+            that cannot be lent, or a transmission that did not drain in time.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RadioLeaseError'
+
+  /radio_lease/renew:
+    post:
+      tags: [Radio Lease]
+      summary: Extend a radio lease
+      security:
+        - BearerAuth: []
+        - ApiKeyAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [lease_id]
+              properties:
+                lease_id:
+                  type: string
+                ttl_s:
+                  type: integer
+                  minimum: 30
+                  maximum: 300
+                  default: 120
+      responses:
+        '200':
+          description: New expiry
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  success:
+                    type: boolean
+                  data:
+                    $ref: '#/components/schemas/RadioLease'
+        '404':
+          description: The lease is gone (released, expired or never existed)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RadioLeaseError'
+
+  /radio_lease/release:
+    post:
+      tags: [Radio Lease]
+      summary: Give the radio back
+      description: |
+        Rebuilds the radio with the normal set-up and restarts RX. Idempotent:
+        releasing an unknown or expired lease succeeds with `released: false`.
+      security:
+        - BearerAuth: []
+        - ApiKeyAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [lease_id]
+              properties:
+                lease_id:
+                  type: string
+      responses:
+        '200':
+          description: Radio back with the repeater (or nothing to release)
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  success:
+                    type: boolean
+                  data:
+                    type: object
+                    properties:
+                      released:
+                        type: boolean
+                      state:
+                        type: string
+                        enum: [idle, leased, restoring]
+                      radio_status:
+                        type: string
+                        description: "`ok`, or `degraded` if the radio could not be set up again."
 
   /cad_calibration_stop:
     post:
@@ -6503,6 +6697,72 @@ components:
                 type: string
                 enum: [unknown]
   schemas:
+    RadioLeaseStatus:
+      type: object
+      properties:
+        supported:
+          type: boolean
+          description: Whether this repeater's radio can be lent out.
+        reason:
+          type: string
+          description: Why not, when `supported` is false.
+        state:
+          type: string
+          enum: [idle, leased, restoring]
+        holder:
+          type: string
+          nullable: true
+        expires_at:
+          type: number
+          nullable: true
+        radio_type:
+          type: string
+          example: sx1262
+        ttl_range_s:
+          type: array
+          items:
+            type: integer
+          example: [30, 300]
+    RadioLease:
+      type: object
+      properties:
+        lease_id:
+          type: string
+        holder:
+          type: string
+        expires_at:
+          type: number
+          description: Unix time the lease expires unless renewed.
+        ttl_s:
+          type: integer
+        radio_type:
+          type: string
+          enum: [sx1262, sx1262_ch341]
+        hardware:
+          type: object
+          description: |
+            The `radio_type`, `sx1262`, `radio` and (for CH341) `ch341` sections of
+            config.yaml, so the holder can open the chip itself.
+          additionalProperties: true
+    RadioLeaseError:
+      type: object
+      properties:
+        success:
+          type: boolean
+          example: false
+        error:
+          type: string
+        error_code:
+          type: string
+          enum:
+            - confirmation_required
+            - invalid_holder
+            - unsupported_radio
+            - lease_held
+            - lease_busy
+            - radio_busy
+            - suspend_failed
+            - lease_not_found
     MCPActivityEntry:
       type: object
       additionalProperties: false

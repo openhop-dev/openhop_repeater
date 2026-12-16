@@ -59,6 +59,7 @@ from repeater.utils_packet import create_scoped_advert_packet, resolve_advert_lo
 from .auth.middleware import is_owner_session, require_auth
 from .auth_endpoints import AuthAPIEndpoints
 from .cad_calibration_engine import CADCalibrationEngine
+from .radio_lease import DEFAULT_TTL_S, RadioLeaseEngine, RadioLeaseError
 from .companion_endpoints import CompanionAPIEndpoints
 from .mcp_endpoints import MCPAdminAPI
 from .plugin_endpoints import PluginAPIEndpoints
@@ -147,6 +148,12 @@ POLICY_GROUP_KINDS = {
 # POST   /api/cad_calibration_stop - Stop CAD calibration
 # POST   /api/save_cad_settings {"peak": 127, "min_val": 64} - Save CAD settings
 # GET    /api/cad_calibration_stream - CAD calibration SSE stream
+
+# Radio Lease (lend the LoRa chip to a plugin; the mesh pauses meanwhile)
+# GET    /api/radio_lease - Lease state and whether this radio can be lent
+# POST   /api/radio_lease/acquire {"holder": "plugin.id", "ttl_s": 120, "confirm_mesh_suspend": true}
+# POST   /api/radio_lease/renew {"lease_id": "...", "ttl_s": 120}
+# POST   /api/radio_lease/release {"lease_id": "..."}
 
 # Adverts & Contacts
 # GET    /api/adverts_by_contact_type?contact_type=X&limit=100&hours=24 - Get adverts by contact type
@@ -273,6 +280,9 @@ class APIEndpoints:
         self._config_path = config_path or "/etc/openhop_repeater/config.yaml"
 
         self.cad_calibration = CADCalibrationEngine(daemon_instance, event_loop)
+        self.radio_lease_engine = RadioLeaseEngine(
+            daemon_instance, event_loop, busy_checks=[self._radio_busy_reason]
+        )
 
         # Initialize ConfigManager for centralized config management
         from repeater.config_manager import ConfigManager
@@ -294,6 +304,8 @@ class APIEndpoints:
 
         # Create nested plugins object for /api/plugins/* routes
         self.plugins = PluginAPIEndpoints(self.config, self._config_path)
+        # A plugin stopped through the API gives back any radio lease it holds.
+        self.plugins.on_plugin_stopped = self.radio_lease_engine.release_holder
 
         # Owner management is separate from the agent-facing MCP listener.
         self.mcp = MCPAdminAPI(self.config, self.config_manager, daemon_instance, self._config_path)
@@ -405,6 +417,30 @@ class APIEndpoints:
                 "success": False,
                 "error_code": "pending_radio_configuration",
                 "error": "Restart or restore the pending radio configuration before another radio edit.",
+            }
+        return None
+
+    def _radio_busy_reason(self):
+        """Why the radio cannot be lent right now (another in-process user), or None."""
+        cad = getattr(self, "cad_calibration", None)
+        if cad is not None and getattr(cad, "running", False):
+            return "CAD calibration is running"
+        # Spectrum sweep engine, where present (not every build ships one).
+        sweep = getattr(self, "spectrum_sweep", None)
+        if sweep is not None and (
+            getattr(sweep, "running", False) or getattr(sweep, "active", False)
+        ):
+            return "a spectrum sweep is running"
+        return None
+
+    def _radio_lent_error(self):
+        engine = getattr(self, "radio_lease_engine", None)
+        if engine is not None and engine.active:
+            cherrypy.response.status = 409
+            return {
+                "success": False,
+                "error": f"The radio is lent to {engine.holder or 'a plugin'}",
+                "error_code": "radio_leased",
             }
         return None
 
@@ -4814,11 +4850,61 @@ class APIEndpoints:
 
     @cherrypy.expose
     @cherrypy.tools.json_out()
+    @cherrypy.tools.json_in(force=False)
+    def radio_lease(self, action=None, *extra, **kwargs):
+        """GET /api/radio_lease and POST /api/radio_lease/{acquire,renew,release}.
+
+        Lends the LoRa chip to an out-of-process plugin: the mesh pauses and the
+        SPI/GPIO/CH341 handles are closed until the lease is released, expires
+        or the holder plugin is stopped.
+        """
+        if cherrypy.request.method == "OPTIONS":
+            return ""
+        self._set_cors_headers()
+        engine = self.radio_lease_engine
+        if extra:
+            raise cherrypy.HTTPError(404)
+        if action is None:
+            if cherrypy.request.method not in ("GET", "HEAD"):
+                raise cherrypy.HTTPError(405)
+            return self._success(engine.status())
+        if action not in ("acquire", "renew", "release"):
+            raise cherrypy.HTTPError(404)
+        self._require_post()
+        body = getattr(cherrypy.request, "json", None) or {}
+        if not isinstance(body, dict):
+            cherrypy.response.status = 400
+            return self._error("Request body must be a JSON object")
+        try:
+            if action == "acquire":
+                data = engine.acquire(
+                    body.get("holder"),
+                    ttl_s=body.get("ttl_s", DEFAULT_TTL_S),
+                    confirm_mesh_suspend=body.get("confirm_mesh_suspend", False),
+                )
+            elif action == "renew":
+                data = engine.renew(body.get("lease_id"), ttl_s=body.get("ttl_s", DEFAULT_TTL_S))
+            else:
+                data = engine.release(body.get("lease_id"), reason="released by holder")
+            return self._success(data)
+        except RadioLeaseError as exc:
+            cherrypy.response.status = exc.status
+            return {"success": False, "error": str(exc), "error_code": exc.code}
+        except Exception as exc:
+            logger.exception("Radio lease %s failed", action)
+            cherrypy.response.status = 500
+            return self._error(exc)
+
+    @cherrypy.expose
+    @cherrypy.tools.json_out()
     @cherrypy.tools.json_in()
     def cad_calibration_start(self):
 
         try:
             self._require_post()
+            lent = self._radio_lent_error()
+            if lent:
+                return lent
             data = cherrypy.request.json or {}
             samples = data.get("samples", 8)
             delay = data.get("delay", 100)

@@ -154,6 +154,10 @@ class RepeaterDaemon:
         self._stop_requested = False
         self.radio_status = "unknown"
         self.radio_error = None
+        # {"holder": ..., "expires_at": ...} while a plugin holds the radio
+        # (see repeater.web.radio_lease); in memory only, so a restart always
+        # comes back with its radio.
+        self.radio_lease = None
         self._periodic_advert_last_sent: dict[str, float] = {}
         self._periodic_advert_state_loaded = False
 
@@ -933,6 +937,18 @@ class RepeaterDaemon:
         """
         return resolve_max_tx_power_dbm(self.radio, self._get_companion_radio_settings())
 
+    async def suspend_radio(self, holder: str = "") -> None:
+        """Pause the mesh and close the radio so another process can open it."""
+        from repeater.radio_handover import suspend_radio
+
+        await suspend_radio(self, holder=holder)
+
+    async def resume_radio(self) -> str:
+        """Rebuild the radio after a lease; returns the new radio_status."""
+        from repeater.radio_handover import resume_radio
+
+        return await resume_radio(self)
+
     async def _load_companion_identities(self) -> None:
         """Load companion identities from config and create CompanionBridge + frame server for each."""
         from repeater.companion import CompanionFrameServer, RepeaterCompanionBridge
@@ -1609,6 +1625,8 @@ class RepeaterDaemon:
             stats["sensors"] = self.sensor_manager.get_summary()
 
         stats["radio_status"] = self.radio_status
+        if self.radio_lease:
+            stats["radio_lease"] = dict(self.radio_lease)
         stats["mcp"] = self.mcp_service.health(details=True)
         stats["modem_disconnected"] = disconnected_modems(self.config, self.radio)
         if self.radio_error:
