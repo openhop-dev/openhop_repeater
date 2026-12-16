@@ -427,7 +427,12 @@ class APIEndpoints:
         self.daemon_instance = daemon_instance
         self._config_path = config_path or "/etc/openhop_repeater/config.yaml"
 
-        self.cad_calibration = CADCalibrationEngine(daemon_instance, event_loop)
+        cad = getattr(daemon_instance, "_cad_calibration_engine", None)
+        if not isinstance(cad, CADCalibrationEngine):
+            cad = CADCalibrationEngine(daemon_instance, event_loop)
+            if daemon_instance is not None:
+                daemon_instance._cad_calibration_engine = cad
+        self.cad_calibration = cad
         existing = getattr(daemon_instance, "radio_lease_engine", None)
         new_engine = not isinstance(existing, RadioLeaseEngine)
         if new_engine:

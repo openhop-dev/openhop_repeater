@@ -1296,3 +1296,29 @@ def test_handover_refuses_cleanup_if_gpio_worker_still_running():
     with pytest.raises(RuntimeError, match="GPIO worker"):
         radio_handover._release_hardware(radio, "sx1262")
     radio.cleanup.assert_not_called()
+
+
+def test_web_restart_keeps_running_cad_exclusive_with_leases(loop, tmp_path):
+    daemon = FakeDaemon()
+    first = APIEndpoints(
+        config=daemon.config,
+        daemon_instance=daemon,
+        event_loop=loop,
+        config_path=str(tmp_path / "config.yaml"),
+    )
+    first.cad_calibration.running = True
+    second = APIEndpoints(
+        config=daemon.config,
+        daemon_instance=daemon,
+        event_loop=loop,
+        config_path=str(tmp_path / "config.yaml"),
+    )
+    second.radio_lease_engine._validate_holder = lambda holder: True
+    try:
+        with pytest.raises(RadioLeaseError, match="CAD calibration"):
+            _acquire(second.radio_lease_engine)
+        assert second.cad_calibration is first.cad_calibration
+        assert not daemon.calls
+    finally:
+        first.cad_calibration.running = False
+        second.radio_lease_engine.shutdown()
