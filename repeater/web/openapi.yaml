@@ -4585,6 +4585,9 @@ paths:
                               type: string
                             neighbors:
                               type: boolean
+                            polling:
+                              type: boolean
+                              description: Owner sessions only. This connected broker is selected by the running observer poller, including between exchanges.
                             status:
                               type: object
                               properties:
@@ -4609,6 +4612,27 @@ paths:
             application/json:
               schema:
                 type: object
+                required: [success, data]
+                properties:
+                  success: {type: boolean}
+                  data:
+                    type: array
+                    items:
+                      type: object
+                      required: [id, name, brokers]
+                      properties:
+                        id: {type: string}
+                        name: {type: string}
+                        website: {type: string, format: uri}
+                        polling_url:
+                          type: string
+                          format: uri
+                          maxLength: 95
+                          pattern: '^https://'
+                          description: Optional HTTPS coordinator suggestion only. Never enables polling or changes a broker.
+                        brokers:
+                          type: array
+                          items: {type: object, additionalProperties: true}
 
   /publish_neighbors:
     post:

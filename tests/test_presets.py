@@ -139,6 +139,48 @@ def test_broker_presets_returns_success_with_list_payload():
     assert len(response["data"]) >= 3
 
 
+@pytest.mark.parametrize(
+    ("preset_id", "host", "coordinator"),
+    [
+        ("meshat-se", "meshcore-mqtt.meshat.se", "https://beacon.meshat.se"),
+        ("meshmapper", "mqtt.meshmapper.net", "https://analyzer.meshmapper.net"),
+        ("meshcore-ca", "mqtt1.meshcore.ca", "https://live.meshcore.ca"),
+        ("meshcore-ca", "mqtt2.meshcore.ca", "https://live.meshcore.ca"),
+    ],
+)
+def test_polling_preset_is_advisory_only(preset_id, host, coordinator):
+    from repeater.observer_polling import settings
+
+    catalog = {row["id"]: row for row in _call_broker_presets()["data"]}
+    entry = catalog[preset_id]
+    assert entry.get("polling_url") == coordinator
+    assert "polling_url" not in catalog["waev"]
+    config = {"mqtt_brokers": {"brokers": [{"preset": preset_id}]}}
+    expanded = _expand_preset_entries(config["mqtt_brokers"]["brokers"])
+    assert expanded == entry["brokers"]
+    assert host in {broker["host"] for broker in expanded}
+    for broker in expanded:
+        assert not {"polling_url", "polling", "requests", "gps"}.intersection(broker)
+    assert settings.parse(settings.block(config)) == settings.DEFAULTS
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        True,
+        4,
+        "http://invalid.example",
+        "https://name:pw@invalid.example",
+        "https://invalid.example/?q=1",
+    ],
+)
+def test_invalid_polling_suggestion_does_not_break_broker_catalogue(monkeypatch, bad):
+    monkeypatch.setitem(get_preset("meshat-se"), "polling_url", bad)
+    response = _call_broker_presets()
+    entry = next(row for row in response["data"] if row["id"] == "meshat-se")
+    assert "polling_url" not in entry and entry["brokers"]
+
+
 def test_broker_presets_waev_entry_is_ui_ready():
     """Waev entry carries id, display name, website, and a single broker.
 

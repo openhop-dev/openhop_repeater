@@ -2945,7 +2945,11 @@ class APIEndpoints:
         """Get MQTT connection status and configuration."""
         self._set_cors_headers()
         try:
-            # mqtt_cfg = self.config.get("mqtt_brokers", {})
+            # Read the worker's selected connection once. A configured name may
+            # be blank (automatic routing), pending restart, or no longer live.
+            owner = is_owner_session()
+            poller = getattr(self.daemon_instance, "observer_polling", None) if owner else None
+            polling_slot = getattr(poller, "slot", None)
 
             # Walk the chain to the mqtt_handler
             handler = None
@@ -2958,20 +2962,22 @@ class APIEndpoints:
             connected_brokers = []
             if handler:
                 for conn in getattr(handler, "connections", []):
-                    connected_brokers.append(
-                        {
-                            "enabled": conn.enabled,
-                            "name": conn.broker.get("name", ""),
-                            "host": conn.broker.get("host", ""),
-                            "status": {
-                                "connected": conn.is_connected(),
-                                "reconnecting": conn.has_pending_reconnect(),
-                            },
-                            "format": conn.format,
-                            "neighbors": getattr(conn, "neighbors_enabled", False),
-                            "sent": dict(conn.sent),
-                        }
-                    )
+                    connected = conn.is_connected()
+                    row = {
+                        "enabled": conn.enabled,
+                        "name": conn.broker.get("name", ""),
+                        "host": conn.broker.get("host", ""),
+                        "status": {
+                            "connected": connected,
+                            "reconnecting": conn.has_pending_reconnect(),
+                        },
+                        "format": conn.format,
+                        "neighbors": getattr(conn, "neighbors_enabled", False),
+                        "sent": dict(conn.sent),
+                    }
+                    if owner:
+                        row["polling"] = conn is polling_slot and conn.enabled and connected
+                    connected_brokers.append(row)
 
             # Schedule summary for the neighbors topic, the openhop equivalent of
             # the firmware's trailing "nbr: <next>/<last>" in `get mqtt.status`.
@@ -3021,7 +3027,7 @@ class APIEndpoints:
             }
 
         Unauthenticated by design - the response contains only public
-        broker hostnames and TLS hints, mirroring the access policy on
+        broker settings and optional polling coordinator URLs, mirroring the policy on
         ``mqtt_status``.
         """
         self._set_cors_headers()
@@ -3029,6 +3035,7 @@ class APIEndpoints:
             # Imported lazily so a broken/missing yaml in the presets
             # package never blocks process startup; the loader logs and
             # skips bad files.
+            from repeater.observer_polling.settings import coordinator
             from repeater.presets import get_preset, list_presets
 
             data = []
@@ -3042,6 +3049,14 @@ class APIEndpoints:
                 website = preset.get("website")
                 if website:
                     entry["website"] = website
+                # Optional catalogue metadata only; never merge into a broker or
+                # polling settings. A bad suggestion must not hide the broker.
+                suggestion = preset.get("polling_url")
+                if isinstance(suggestion, str) and suggestion:
+                    try:
+                        entry["polling_url"] = coordinator(suggestion)
+                    except ValueError:
+                        logger.warning("Ignoring invalid polling URL in preset %s", preset_id)
                 data.append(entry)
             return self._success(data)
         except Exception as e:

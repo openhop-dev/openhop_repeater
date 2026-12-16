@@ -6,6 +6,24 @@ Observer polling lets a repeater with an existing MQTT uplink check a direct nei
 
 Sign in as the owner, open **Configuration → Observer → Edit Settings** and turn on **Observer Polling** below **Neighbour Publishing**. You can also select the polling broker with the switch below **Publish Neighbours** in its broker editor. These controls share one broker selection, not a list of destinations. Neighbour publishing and polling are independent.
 
+In **Observer Status**, the **poll** badge marks the connected broker selected by the running poller. It stays visible between scheduled polls. The **nbrs** badge is separate. Editing a draft or previewing a preset does not move the live badge.
+
+### Optional polling presets
+
+In **Broker Settings**, add a broker **From Template** or use a matching enabled broker already configured on the repeater. If several brokers support polling, choose one under **Polling preset (optional)**. Check the coordinator URL and select **Use [network] for polling** to fill the draft. Adding a broker or previewing a preset never enables polling.
+
+| Network | MQTT broker | Coordinator |
+| --- | --- | --- |
+| MeshMapper | `mqtt.meshmapper.net` | `https://analyzer.meshmapper.net/` |
+| Meshat.se | `meshcore-mqtt.meshat.se` | `https://beacon.meshat.se` |
+| MeshCore.CA | `mqtt1.meshcore.ca` or `mqtt2.meshcore.ca` | `https://live.meshcore.ca` |
+
+Review the draft, add authorized targets or separately opt in to coordinator requests, then choose **Save Settings**. **Cancel** discards the draft. The shortcut never replaces a custom coordinator or enables GPS or community requests. Only one broker is selected, even if both primary and backup are configured.
+
+To add support for another network, verify its HTTPS `GET /api/guest-polling/policy` advertises `reading_format: telemetry` and the preset's MQTT hosts in `mqtt_hosts`. Set `polling_url` alongside `website` in its bundled `repeater/presets/*.yaml` file, not inside `brokers`. Use the base URL without `/api`. No frontend network list or runtime discovery is needed. In `config.yaml`, a broker preset alone still configures MQTT only; polling requires its own explicit `mqtt_brokers.polling` settings.
+
+### Manual setup
+
 Choose one of these modes:
 
 - **Local**: leave the analyzer URL empty, select an existing enabled MC2MQTT broker and add authorized repeaters by full 64-character public key. No coordinator connection is made. Local targets use passwordless guest access; this feature does not try lists of passwords.
