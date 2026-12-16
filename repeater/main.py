@@ -126,6 +126,7 @@ class RepeaterDaemon:
         self.discovery_helper = None
         self.neighbor_scope_helper = None
         self.neighbors_publisher = None
+        self.observer_polling = None
         self.telemetry_pusher = None
         self.login_helper = None
         self.text_helper = None
@@ -2197,6 +2198,9 @@ class RepeaterDaemon:
         self._shutdown_started = True
         logger.info("Shutdown: stopping services and releasing hardware")
 
+        if self.observer_polling is not None:
+            await self._shutdown_step("observer polling", self.observer_polling.stop())
+
         # Drain optional readers before taking away the caches/storage they own.
         self.mcp_service.stop_admission()
         await self._shutdown_step("mcp service", self.mcp_service.stop(), timeout=25)
@@ -2418,6 +2422,11 @@ class RepeaterDaemon:
             await self.initialize()
             if self._stop_requested:
                 return
+
+            from repeater.observer_polling.service import PollingService
+
+            self.observer_polling = PollingService(self)
+            self.observer_polling.start()
 
             # Start HTTP stats server
             http_config = self.config.get("http", {})

@@ -62,6 +62,8 @@ tags:
     description: External plugin install and lifecycle management
   - name: Sensors
     description: Sensor manager — types, configuration, and readings
+  - name: Observer Polling
+    description: Owner-only direct repeater polling over an existing MQTT session
   - name: MCP
     description: Owner-only native MCP status and scoped per-agent credentials
 
@@ -4490,6 +4492,64 @@ paths:
               schema:
                 type: object
 
+  /observer_polling:
+    get:
+      tags: [Observer Polling]
+      summary: Read polling settings, work state and recent results
+      description: Owner WebUI session only. Never returns passwords or private keys.
+      security:
+        - BearerAuth: []
+      responses:
+        '200':
+          description: Current polling snapshot
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ObserverPollingResponse'
+        '401':
+          description: Unauthenticated
+        '403':
+          description: Owner session required
+        '503':
+          description: Unavailable or unconfirmed; refresh before retrying
+
+
+  /observer_polling_reset:
+    post:
+      tags: [Observer Polling]
+      summary: Clear a latched polling stop after reviewing target access
+      description: Owner WebUI session only. Never returns passwords or private keys.
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [revision, key]
+              properties:
+                revision: {type: string}
+                key: {type: string, pattern: '^[0-9A-Fa-f]{64}$'}
+      responses:
+        '200':
+          description: Current polling snapshot
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ObserverPollingResponse'
+        '401':
+          description: Unauthenticated
+        '403':
+          description: Owner session required
+        '503':
+          description: Unavailable or unconfirmed; refresh before retrying
+        '400':
+          description: Invalid settings or target
+        '409':
+          description: Settings changed; refresh before retrying
+
   /mqtt_status:
     get:
       tags: [System]
@@ -4709,6 +4769,10 @@ paths:
     post:
       tags: [System]
       summary: Update MQTT configuration
+      description: >-
+        Pass polling only with an owner Web session. Settings and revision come from
+        GET /observer_polling. A polling-only update applies immediately; combined
+        broker changes stop polling until restart. Omitting polling preserves it.
       security:
         - BearerAuth: []
         - ApiKeyAuth: []
@@ -4718,13 +4782,36 @@ paths:
           application/json:
             schema:
               type: object
+              additionalProperties: true
+              properties:
+                polling:
+                  type: object
+                  additionalProperties: false
+                  required: [revision, settings]
+                  properties:
+                    revision: {type: string}
+                    settings: {$ref: '#/components/schemas/ObserverPollingSettings'}
       responses:
         '200':
           description: MQTT config updated
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/SuccessResponse'
+                type: object
+                properties:
+                  success: {type: boolean}
+                  error: {type: string}
+                  data:
+                    type: object
+                    properties:
+                      persisted: {type: boolean}
+                      restart_required: {type: boolean}
+                      message: {type: string}
+                      polling: {$ref: '#/components/schemas/ObserverPollingSnapshot'}
+        '400': {description: Invalid polling draft}
+        '403': {description: Polling changes require an owner Web session}
+        '409': {description: Revision conflict; refresh before saving}
+        '503': {description: Service unavailable or unconfirmed save; refresh before retrying}
 
   /update_advert_rate_limit_config:
     post:
@@ -6503,6 +6590,72 @@ components:
                 type: string
                 enum: [unknown]
   schemas:
+    ObserverPollingSettings:
+      type: object
+      additionalProperties: false
+      required: [enabled, url, broker, radio, requests, interval_minutes, status_hours, limit, gps, targets]
+      properties:
+        enabled: {type: boolean, default: false}
+        url: {type: string, maxLength: 95, description: HTTPS analyzer base URL or empty for local mode}
+        broker: {type: string, description: Enabled MC2MQTT broker name or empty for policy selection}
+        radio: {type: string, description: Active radio ID. Required for multiple radios.}
+        requests: {type: boolean, default: false}
+        interval_minutes: {type: integer, minimum: 30, maximum: 1440, default: 60}
+        status_hours: {type: integer, enum: [1, 3, 6, 12, 24], default: 6}
+        limit: {type: integer, minimum: 1, maximum: 8, default: 8}
+        gps: {type: boolean, default: false}
+        targets:
+          type: array
+          maxItems: 8
+          uniqueItems: true
+          items: {type: string, pattern: '^[0-9A-Fa-f]{64}$'}
+    ObserverPollingResponse:
+      type: object
+      required: [success, data]
+      properties:
+        success: {type: boolean}
+        data: {$ref: '#/components/schemas/ObserverPollingSnapshot'}
+    ObserverPollingSnapshot:
+      type: object
+      required: [revision, settings, brokers, radios, state, detail, poll_key, active_broker, targets, history]
+      properties:
+        revision: {type: string}
+        settings: {$ref: '#/components/schemas/ObserverPollingSettings'}
+        brokers: {type: array, items: {type: string}}
+        radios: {type: array, items: {type: string}}
+        state: {type: string}
+        detail: {type: string}
+        poll_key: {type: string, nullable: true, description: Public device polling key}
+        active_broker: {type: string, nullable: true}
+        targets:
+          type: array
+          items:
+            type: object
+            required: [key, requested, state, last_attempt, last_ok, misses, role]
+            properties:
+              key: {type: string}
+              requested: {type: boolean}
+              state: {type: string}
+              last_attempt: {type: number, nullable: true, description: Unix seconds}
+              last_ok: {type: number, nullable: true, description: Unix seconds}
+              misses: {type: integer}
+              role: {type: string}
+        history:
+          type: array
+          maxItems: 32
+          items:
+            type: object
+            required: [key, at, state, method]
+            properties:
+              key: {type: string}
+              at: {type: number, description: Unix seconds}
+              state: {type: string}
+              method: {type: string}
+              battery_mv: {type: integer}
+              temperature_c: {type: number}
+              rssi: {type: integer, description: Local RSSI of the received reply in dBm}
+              snr: {type: number, description: Local SNR of the received reply in dB}
+              uptime_secs: {type: integer}
     MCPActivityEntry:
       type: object
       additionalProperties: false

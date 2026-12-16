@@ -1,0 +1,50 @@
+# Observer polling
+
+Observer polling lets a repeater with an existing MQTT uplink check a direct neighbour's battery or status. **It is off by default. Enabling it permits radio transmissions.** Normal packet uploads, the observer's own status, and its ability to answer incoming telemetry requests are separate features.
+
+## Set up
+
+Sign in as the owner, open **Configuration → Observer → Edit Settings** and turn on **Observer Polling** below **Neighbour Publishing**. You can also select the polling broker with the switch below **Publish Neighbours** in its broker editor. These controls share one broker selection, not a list of destinations. Neighbour publishing and polling are independent.
+
+Choose one of these modes:
+
+- **Local**: leave the analyzer URL empty, select an existing enabled MC2MQTT broker and add authorized repeaters by full 64-character public key. No coordinator connection is made. Local targets use passwordless guest access; this feature does not try lists of passwords.
+- **Coordinated**: enter the HTTPS base URL of a compatible analyzer, without `/api`. Either select an existing broker or let the analyzer's `mqtt_hosts` choose the first matching enabled MC2MQTT session. To accept user requests from that analyzer, opt in separately. No manually configured target is required for that role. The analyzer may require approval of the observer's **repeater** public key.
+
+Choose a specific radio if the repeater has more than one. Set a combined limit from 1 to 8. Configured targets have priority; requested targets use the remaining seats. Keep GPS publishing off unless you have explicit permission to share location. Use **Save Settings**. A polling-only change applies immediately. If the same save changes the MQTT configuration, restart the repeater when prompted; polling waits rather than using an outdated connection. **Cancel** discards the draft.
+
+For a YAML-only install, add `polling` under the **existing** `mqtt_brokers` in `config.yaml` and restart the daemon. Here is a disabled example; replace the broker name with an exact match, add an authorized target, and select a radio before enabling:
+
+```yaml
+mqtt_brokers:
+  # Keep your existing brokers and neighbors here.
+  polling:
+    enabled: false
+    broker: "Regional MQTT"
+    radio: ""
+    url: ""
+    requests: false
+    gps: false
+    interval_minutes: 60
+    status_hours: 6
+    limit: 1
+    targets: []
+```
+
+See `config.yaml.example` for all defaults. Do not use the ESP32 firmware's `set poll.*` commands on openHop.
+
+The first start creates a private device polling identity in `observer-polling/device.json` under the storage directory. Back up this file privately with the node. It also carries the tag counter and access stops. It is not part of a configuration-only export. The public polling key shown in the panel is different from the repeater's ordinary public key. Never give this polling identity administrative access. If privileged access is detected, polling stops for that target; correct permissions on the target before clearing its stop. The service does not edit another repeater's ACL.
+
+## What to expect
+
+- The selected radio must hear a verified direct **repeater advert** within the past day. At activation the service can reverify up to 512 recent raw advert frames recorded on that radio. A map location, an old neighbour flag or relayed advert is not enough. If history is missing it waits for a fresh direct advert. Discovery is not automatically initiated.
+- Polls are serialized and spaced at least a minute apart. The default target interval is one hour; the local minimum is one hour without a coordinator. An analyzer can specify a different floor (never below 30 minutes). This implementation is conservative: it waits at least a full interval between scheduled attempts instead of using quick retries. Status is requested first and then at the configured period; intervening polls request telemetry.
+- The coordinator returns policy and assignments over HTTPS. The first poll waits for a claim and a subsequent owners refresh or the startup hold. Refreshes are paced at ten minutes. No valid policy, blocked/paused observer, unsupported format, no matching broker or unavailable radio means no new polls. An observer without approval can still have no assignments. A server-selected target still needs direct evidence. An observer will not poll in `no_tx` mode.
+- The observer publishes to **one existing session**, never to every broker. Expect `meshcore/<IATA>/<OBSERVER>/polling` (signed claims in coordinated mode), `pollkey` (retained, signed by both identities), and `telemetry` (signed v2 readings). The subscriber must receive those topics, and the observer broker account must be allowed to publish them. The analyzer needs no MQTT downlink. A successful local queue handoff does not prove delivery; check subscriber receipt, then analyzer acceptance and the reading timestamp.
+- Requested password envelopes are authenticated against the observer, target and version. They are not saved to YAML or returned by the API. A malformed envelope never triggers a fallback login. The owner panel shows up to 32 recent attempts in memory, including available local measurements. These are radio results, not delivery receipts. For requested targets a reset waits for a fresh coordinator assignment; two consecutive unanswered logins latch a credential version. A passwordless success does not re-enable that version. Disabling polling cancels the worker and discards assignments and unsent readings. A packet already handed to a radio or MQTT library cannot be recalled. Retained public bindings are not deleted by disabling polling.
+
+## Protocol boundaries
+
+This targets the local and HTTPS `reading_format: telemetry` profiles of [agessaman's observer specification](https://github.com/agessaman/MeshCore/blob/08a9300b473a6dde0b5fe4af02beb000a9edc691/POLLING_PROTOCOL.md) and [signed claims](https://github.com/agessaman/MeshCore/blob/08a9300b473a6dde0b5fe4af02beb000a9edc691/POLLING_CLAIMS_SPEC.md). It does not upload private keys, fetch shared keys, use the legacy `battery` profile, permit one-hop targets, or switch to autonomous polling on coordinator failure. This is not a claim of parity with every firmware command or legacy mode.
+
+Owner WebUI session endpoints are `GET /api/observer_polling`, `POST /api/update_mqtt_config` (include `polling: {revision, settings}` for an owner change) and `POST /api/observer_polling_reset` (key and revision). Refresh rather than retry a conflicting or unconfirmed save. The generated OpenAPI schema documents the exact fields. Keep settings/operator control on the trusted management network.

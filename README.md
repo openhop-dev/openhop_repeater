@@ -36,6 +36,7 @@ for a release installation; `dev` contains ongoing development.
 - [Overview](#overview)
 - [Screenshots](#screenshots)
 - [Network and MQTT usage](#network-and-mqtt-usage)
+- [Observer polling: direct-neighbour telemetry and analyzer coordination](docs/observer-polling.md)
 - [Supported hardware](#supported-hardware)
 - [Installation](#installation)
 - [Configuration](#configuration)

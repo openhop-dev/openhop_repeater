@@ -56,6 +56,7 @@ class AdvertHelper:
 
         # Create AdvertHandler internally as a parsing utility
         self.advert_handler = AdvertHandler(log_fn=log_fn or logger.info)
+        self.polling_observer = None
 
         # Cache for tracking known neighbors (avoid repeated database queries)
         self._known_neighbors = set()
@@ -562,6 +563,18 @@ class AdvertHelper:
             contact_type = advert_data["contact_type"]
 
             now = time.time()
+
+            # Polling evidence must be tied to this verified reception, not a saved
+            # neighbour flag that survives later relayed adverts on another radio.
+            if (
+                self.polling_observer
+                and not packet.path
+                and contact_type.upper() == "REPEATER"
+                and (
+                    not self.local_identity or pubkey != self.local_identity.get_public_key().hex()
+                )
+            ):
+                self.polling_observer(pubkey, getattr(packet, "_rx_radio_id", None), snr)
 
             # Re-heard duplicates should be measured but not consume limiter tokens.
             if self._dedupe_advert_packet_hash(packet, now):

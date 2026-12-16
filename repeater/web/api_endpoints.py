@@ -1,3 +1,4 @@
+import asyncio
 import copy
 import json
 import logging
@@ -71,6 +72,8 @@ REDACTED_CONFIG_VALUE = "*** REDACTED ***"
 def _redact_mqtt_broker_passwords(mqtt_brokers):
     """Copy of an mqtt_brokers section with each broker password replaced by the sentinel."""
     redacted = copy.deepcopy(mqtt_brokers)
+    # Target lists and the coordinator URL are available only to the owner.
+    redacted.pop("polling", None)
     for broker in redacted.get("brokers") or []:
         if isinstance(broker, dict) and broker.get("password"):
             broker["password"] = REDACTED_CONFIG_VALUE
@@ -2880,6 +2883,62 @@ class APIEndpoints:
             logger.error(f"Error updating web config: {e}")
             return self._error(str(e))
 
+    def _polling_call(self, operation, body=None, mqtt_updates=None):
+        from repeater.observer_polling.settings import Conflict, DEFAULTS
+
+        if not is_owner_session():
+            return self._owner_session_required("manage observer polling")
+        service = getattr(self.daemon_instance, "observer_polling", None)
+        if not service or not self.event_loop or not self.event_loop.is_running():
+            cherrypy.response.status = 503
+            return self._error("Polling service unavailable.")
+
+        async def invoke():
+            if operation == "status":
+                return await service.refresh()
+            field = "settings" if operation == "update" else "key"
+            if not isinstance(body, dict) or set(body) != {"revision", field}:
+                raise ValueError("Invalid polling request.")
+            if operation == "update":
+                data = body[field]
+                if not isinstance(data, dict) or data.keys() != DEFAULTS.keys():
+                    raise ValueError("Supply all observer polling settings.")
+                snapshot = await service.update(body["revision"], data, mqtt_updates=mqtt_updates)
+                return {
+                    "persisted": True,
+                    "restart_required": service.restart_pending,
+                    "polling": snapshot,
+                }
+            return service.reset(body["revision"], body[field])
+
+        cherrypy.response.headers["Cache-Control"] = "no-store"
+        try:
+            pending = asyncio.run_coroutine_threadsafe(invoke(), self.event_loop)
+            return self._success(pending.result(timeout=12))
+        except Conflict:
+            cherrypy.response.status = 409
+            return self._error("Polling settings changed. Refresh before saving.")
+        except ValueError as exc:
+            cherrypy.response.status = 400
+            return self._error(str(exc))
+        except Exception:
+            cherrypy.response.status = 503
+            return self._error("Polling operation unconfirmed. Refresh before retrying.")
+
+    @cherrypy.expose
+    @cherrypy.tools.json_out()
+    def observer_polling(self):
+        if cherrypy.request.method != "GET":
+            raise cherrypy.HTTPError(405)
+        return self._polling_call("status")
+
+    @cherrypy.expose
+    @cherrypy.tools.json_out()
+    @cherrypy.tools.json_in()
+    def observer_polling_reset(self):
+        self._require_post()
+        return self._polling_call("reset", cherrypy.request.json)
+
     @cherrypy.expose
     @cherrypy.tools.json_out()
     def mqtt_status(self):
@@ -3438,6 +3497,20 @@ class APIEndpoints:
 
                 mqtt_updates["brokers"] = validated
 
+            if "polling" in data:
+                return self._polling_call("update", data["polling"], mqtt_updates)
+            if {"brokers", "iata_code"}.intersection(mqtt_updates):
+                # An older MQTT editor must not silently redirect active polls
+                # or continue publishing them on a broker the owner just removed.
+                from repeater.observer_polling import settings as polling_settings
+
+                current = polling_settings.parse(polling_settings.block(self.config))
+                if current["enabled"]:
+                    preserved = {
+                        "revision": polling_settings.revision(current),
+                        "settings": current,
+                    }
+                    return self._polling_call("update", preserved, mqtt_updates)
             if not mqtt_updates:
                 return self._error("No valid settings provided")
 
@@ -9292,6 +9365,31 @@ class APIEndpoints:
             # Owner boundary, checked before any mutation. Only a header Web JWT
             # may introduce or change MCP settings, or replace the admin login
             # secrets that such a session is derived from.
+            # A restore must not turn on scheduled transmissions via either
+            # the old MQTT alias or the current settings block.
+            for section in ("mqtt_brokers", "mqtt"):
+                mqtt = imported_config.get(section)
+                if not isinstance(mqtt, dict):
+                    continue
+                from repeater.observer_polling import settings as polling_settings
+
+                if not owner and {"brokers", "iata_code"}.intersection(mqtt):
+                    current = polling_settings.block(self.config)
+                    if isinstance(current, dict) and current.get("enabled") is True:
+                        return self._owner_session_required("replace polling brokers")
+                if "polling" not in mqtt:
+                    continue
+
+                try:
+                    polling = polling_settings.parse(mqtt["polling"])
+                except ValueError as exc:
+                    cherrypy.response.status = 400
+                    return self._error(str(exc))
+                if not owner:
+                    if polling != polling_settings.DEFAULTS:
+                        return self._owner_session_required("import observer polling")
+                    del mqtt["polling"]
+
             if "mcp" in imported_config and not owner:
                 incoming_mcp = imported_config["mcp"]
                 if request_user:

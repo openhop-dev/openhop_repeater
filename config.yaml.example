@@ -850,6 +850,20 @@ mqtt_brokers:
   #
   # `discover.scopes` over the mesh CLI runs one cycle immediately.
 
+  # Optional native direct-neighbour telemetry. This sends radio traffic when enabled.
+  # See docs/observer-polling.md. Empty URL means local targets and a named broker.
+  polling:
+    enabled: false
+    url: ""                  # HTTPS coordinator base URL; no /api suffix
+    broker: ""               # existing MC2MQTT name, or match coordinator mqtt_hosts
+    radio: ""                # select a radio ID on multi-radio installations
+    requests: false          # opt in separately to analyzer-assigned targets
+    interval_minutes: 60     # 30–1440; cannot shorten the coordinator window
+    status_hours: 6          # 1, 3, 6, 12 or 24
+    limit: 8                 # total configured and assigned targets (1–8)
+    gps: false               # include GPS records in published LPP telemetry
+    targets: []              # full hexadecimal public keys of direct repeaters
+
   # Below is the broker object schema:
   # enabled: true|false # Enable this specific mqtt broker
   # name: "" # Internal name for this broker
