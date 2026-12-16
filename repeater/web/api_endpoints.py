@@ -436,7 +436,7 @@ class APIEndpoints:
         existing = getattr(daemon_instance, "radio_lease_engine", None)
         new_engine = not isinstance(existing, RadioLeaseEngine)
         if new_engine:
-            from repeater.radio_lease_store import RadioLeaseStore
+            from repeater.radio_handover import RadioLeaseStore
 
             store = getattr(daemon_instance, "_radio_lease_store", None)
             existing = RadioLeaseEngine(

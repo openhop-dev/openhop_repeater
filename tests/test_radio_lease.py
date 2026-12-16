@@ -9,7 +9,7 @@ import pytest
 
 from repeater import radio_handover
 from repeater.config import NullRadio
-from repeater.radio_handover import LeasedRadio, RadioHandoverError
+from repeater.radio_handover import LeasedRadio, RadioHandoverError, RadioLeaseStore
 from repeater.web.api_endpoints import APIEndpoints, RadioLeaseAPIEndpoints
 from repeater.web.plugin_endpoints import PluginAPIEndpoints
 from repeater.web.radio_lease import (
@@ -1090,7 +1090,7 @@ def test_api_reconstruction_keeps_existing_lease_engine(loop, tmp_path):
 
 
 def test_checkpoint_clear_failure_retries_without_reopening_radio(loop, tmp_path, monkeypatch):
-    from repeater.radio_lease_store import RadioLeaseStore
+    from repeater.radio_handover import RadioLeaseStore
 
     store = RadioLeaseStore(
         {"storage": {"storage_dir": str(tmp_path)}}, str(tmp_path / "config.yaml")
@@ -1150,7 +1150,7 @@ def test_non_http_radio_config_writer_is_refused_while_leased(loop, tmp_path):
 
 
 def test_failed_startup_recovery_is_visible_and_retryable(loop, tmp_path):
-    from repeater.radio_lease_store import RadioLeaseStore
+    from repeater.radio_handover import RadioLeaseStore
 
     daemon = FakeDaemon()
     daemon._radio_lease_store = RadioLeaseStore(
@@ -1322,3 +1322,42 @@ def test_web_restart_keeps_running_cad_exclusive_with_leases(loop, tmp_path):
     finally:
         first.cad_calibration.running = False
         second.radio_lease_engine.shutdown()
+
+
+# Crash checkpoints: stop the borrower before reopening hardware on restart.
+
+
+def test_restart_confirms_borrower_stopped_before_clearing_checkpoint(tmp_path):
+    store = RadioLeaseStore(
+        {"storage": {"storage_dir": str(tmp_path)}}, str(tmp_path / "config.yaml")
+    )
+    store.write("gdfu.updater", "1" * 32, ("api_token", 7))
+    assert store.path.stat().st_mode & 0o777 == 0o600
+    order = []
+    store.recover(lambda holder: order.append(holder) or True)
+    assert order == ["gdfu.updater"] and store.read() is None
+
+
+def test_restart_with_unconfirmed_stop_keeps_checkpoint_and_refuses_open(tmp_path):
+    store = RadioLeaseStore(
+        {"storage": {"storage_dir": str(tmp_path)}}, str(tmp_path / "config.yaml")
+    )
+    store.write("gdfu.updater", "1" * 32, ("api_token", 7))
+    with pytest.raises(RuntimeError):
+        store.recover(lambda holder: False)
+    assert store.read()["holder"] == "gdfu.updater"
+
+
+def test_checkpoint_rejects_symlink_and_corrupt_records(tmp_path):
+    store = RadioLeaseStore(
+        {"storage": {"storage_dir": str(tmp_path)}}, str(tmp_path / "config.yaml")
+    )
+    other = tmp_path / "other"
+    other.write_text("{}")
+    store.path.symlink_to(other)
+    with pytest.raises((OSError, ValueError)):
+        store.read()
+    store.path.unlink()
+    store.path.write_text("{broken")
+    with pytest.raises(ValueError):
+        store.read()

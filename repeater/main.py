@@ -398,7 +398,7 @@ class RepeaterDaemon:
             logger.info(f"Initializing radio hardware... (radio_type={radio_type})")
             try:
                 if getattr(self, "config_path", None):
-                    from repeater.radio_lease_store import RadioLeaseStore, stop_managed_holder
+                    from repeater.radio_handover import RadioLeaseStore, stop_managed_holder
 
                     self._radio_lease_store = RadioLeaseStore(self.config, self.config_path)
                     await asyncio.to_thread(
