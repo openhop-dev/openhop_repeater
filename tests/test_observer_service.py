@@ -7,6 +7,7 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 import yaml
 from openhop_core.protocol import LocalIdentity
+from openhop_core.rf_fabric import FabricRadio
 from repeater.config_manager import ConfigManager
 from repeater.observer_polling import settings, control
 from repeater.observer_polling.service import PollingService
@@ -29,11 +30,12 @@ def station(tmp_path):
         config_path=str(f),
         config_manager=ConfigManager(str(f), config),
         radio_stack_meta={"radio_ids": ["east", "west"], "fabric": True},
+        dispatcher=NS(radio=FabricRadio(radios=[(Mock(), "east"), (Mock(), "west")])),
         radio_status="ok",
         local_identity=LocalIdentity(),
         identity_manager=NS(has_identity=lambda x: False),
         advert_helper=NS(),
-        repeater_handler=NS(storage=NS(mqtt_handler=hub)),
+        repeater_handler=NS(_radio_link_down=lambda _: False, storage=NS(mqtt_handler=hub)),
     )
 
 
@@ -47,11 +49,16 @@ async def test_idle_lifecycle_and_owner_update(tmp_path):
     assert not (tmp_path / "observer-polling").exists()
     new = dict(old["settings"], enabled=True, broker="Boston", targets=[KEY])
     with pytest.raises(ValueError):
-        await svc.update(old["revision"], new)
-    new["radio"] = "east"
+        await svc.update(old["revision"], dict(new, radio="unknown"))
     d.config["repeater"]["mode"] = "no_tx"
     try:
-        result = await svc.update(old["revision"], new)
+        auto = await svc.update(old["revision"], new)
+        assert auto["settings"]["radio"] == ""
+        assert (
+            yaml.safe_load((tmp_path / "config.yaml").read_text())["mqtt_brokers"]["polling"] == new
+        )
+        new["radio"] = "east"
+        result = await svc.update(auto["revision"], new)
         assert result["settings"] == new and result["revision"] != old["revision"]
         assert len(result["poll_key"]) == 64 and svc.task
         with pytest.raises(settings.Conflict):
@@ -125,6 +132,96 @@ async def test_committed_disable_never_resumes_the_old_worker(tmp_path, monkeypa
         assert (await svc.update(refreshed["revision"], newer))["settings"] == newer
     finally:
         await svc.stop()
+
+
+@pytest.mark.asyncio
+async def test_auto_sends_one_poll_per_target_on_its_own_direct_radio(tmp_path):
+    d = station(tmp_path)
+    other = "bc" * 32
+    svc = PollingService(d)
+    svc.start()
+    old = svc.snapshot()
+    calls = []
+    finished = asyncio.Event()
+
+    async def poll(key, radio, method, password):
+        calls.append((key, radio))
+        finished.set()
+        return "no_reply", None
+
+    svc.make_exchange = lambda: Mock(poll=poll)
+    try:
+        result = await svc.update(
+            old["revision"],
+            dict(old["settings"], enabled=True, broker="Boston", targets=[KEY, other]),
+        )
+        assert not result["settings"]["radio"] and not svc.inhibited()
+        for unknown in (None, "", "missing"):
+            svc.on_advert(KEY, unknown, 25)
+        assert not svc.schedule.direct(KEY, time.time())
+        svc.on_advert(KEY, "west", 8)
+        svc.on_advert(KEY, "east", -2)
+        svc.on_advert(other, "east", 4)
+        assert svc.schedule.claim_nodes(time.time())[0]["snr"] == 8
+        await asyncio.wait_for(finished.wait(), 2)
+        # The exchange returns no_reply; check selection after it finishes,
+        # not in the gap between the radio callback and the worker tick.
+        for _ in range(100):
+            if svc.history:
+                break
+            await asyncio.sleep(0.01)
+        assert svc.history[0]["radio"] == "west"
+        assert calls == [(KEY, "west")]
+        assert svc.schedule.pick(time.time() + 61) == other
+        assert svc.schedule.radio_for(other, time.time()) == "east"
+        assert not svc.allowed(other, "west")
+        assert not svc.allowed(KEY, "")
+        assert svc.schedule.claim_nodes(time.time())[0]["snr"] == -2
+    finally:
+        await svc.stop()
+
+
+@pytest.mark.asyncio
+async def test_saved_radio_removed_and_returned_does_not_rewrite_preference(tmp_path):
+    d = station(tmp_path)
+    svc = PollingService(d)
+    svc.make_exchange = Mock
+    d.config["repeater"]["mode"] = "no_tx"
+    svc.start()
+    initial = svc.snapshot()
+    opts = dict(initial["settings"], enabled=True, broker="Boston", radio="east", targets=[KEY])
+    try:
+        active = await svc.update(initial["revision"], opts)
+        svc.on_advert(KEY, "west", 9)
+        svc.on_advert(KEY, "east", -1)
+        assert svc.schedule.radio_for(KEY, time.time()) == "east"
+        d.radio_stack_meta["radio_ids"].remove("east")
+        assert svc.schedule.radio_for(KEY, time.time()) == "west"
+        assert (await svc.refresh())["settings"] == opts
+        updated = await svc.update(active["revision"], dict(opts, limit=1))
+        assert updated["settings"]["radio"] == "east"
+        assert (
+            yaml.safe_load((tmp_path / "config.yaml").read_text())["mqtt_brokers"]["polling"][
+                "radio"
+            ]
+            == "east"
+        )
+        svc.on_advert(KEY, None, 22)  # even a one-radio Fabric must identify its ingress
+        assert not svc.schedule.direct(KEY, time.time())
+        svc.on_advert(KEY, "west", 4)
+        d.radio_stack_meta["radio_ids"].append("east")
+        assert not svc.schedule.direct(KEY, time.time())
+        svc.on_advert(KEY, "east", -2)
+        assert svc.schedule.radio_for(KEY, time.time()) == "east"
+    finally:
+        await svc.stop()
+
+
+def test_no_dispatcher_is_not_a_usable_radio_even_with_old_stack_metadata(tmp_path):
+    d = station(tmp_path)
+    d.dispatcher = None
+    svc = PollingService(d)
+    assert not svc.available_radios()
 
 
 @pytest.mark.asyncio

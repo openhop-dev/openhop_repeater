@@ -10,7 +10,7 @@ import threading
 import time
 
 from openhop_core.companion.radio_capabilities import resolve_max_tx_power_dbm
-from openhop_core.protocol.constants import PAYLOAD_TYPE_RAW_CUSTOM
+from openhop_core.protocol.constants import PAYLOAD_TYPE_ADVERT, PAYLOAD_TYPE_RAW_CUSTOM
 
 from repeater.companion.utils import (
     CompanionContactCapacityError,
@@ -1423,12 +1423,20 @@ class RepeaterDaemon:
             return
         configure(self._on_dispatcher_duplicate, delegated_rx_types=FIRST_COPY_ONLY_TYPES)
 
-    def _on_dispatcher_duplicate(self, pkt) -> None:
+    async def _on_dispatcher_duplicate(self, pkt) -> None:
         if not self.repeater_handler:
             return
         rssi = getattr(pkt, "_rssi", 0) or 0
         snr = getattr(pkt, "_snr", 0.0) or 0.0
         self.repeater_handler.record_duplicate(pkt, rssi=rssi, snr=snr)
+        # A duplicate can be the only direct reception on a second radio.
+        # Do not re-enter routing, neighbour storage or the advert limiter.
+        if (
+            self.advert_helper
+            and self.advert_helper.polling_observer
+            and pkt.get_payload_type() == PAYLOAD_TYPE_ADVERT
+        ):
+            await self.advert_helper.observe_polling_advert(pkt, snr)
 
     async def deliver_control_data(
         self,

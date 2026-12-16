@@ -6598,7 +6598,10 @@ components:
         enabled: {type: boolean, default: false}
         url: {type: string, maxLength: 95, description: HTTPS analyzer base URL or empty for local mode}
         broker: {type: string, description: Enabled MC2MQTT broker name or empty for policy selection}
-        radio: {type: string, description: Active radio ID. Required for multiple radios.}
+        radio:
+          type: string
+          default: ''
+          description: Empty selects one eligible radio per target. A named radio is used exclusively while registered; removing it restores automatic selection.
         requests: {type: boolean, default: false}
         interval_minutes: {type: integer, minimum: 30, maximum: 1440, default: 60}
         status_hours: {type: integer, enum: [1, 3, 6, 12, 24], default: 6}
@@ -6651,6 +6654,7 @@ components:
               at: {type: number, description: Unix seconds}
               state: {type: string}
               method: {type: string}
+              radio: {type: string, description: Local radio selected for this attempt}
               battery_mv: {type: integer}
               temperature_c: {type: number}
               rssi: {type: integer, description: Local RSSI of the received reply in dBm}

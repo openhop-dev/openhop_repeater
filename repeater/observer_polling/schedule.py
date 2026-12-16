@@ -17,6 +17,7 @@ class Target:
     requested: bool
     state: str = "pending"
     last_attempt: float = 0
+    last_radio: str = ""
     last_ok: float = 0
     last_status: float = 0
     misses: int = 0
@@ -51,7 +52,8 @@ class Target:
 
 
 class Schedule:
-    def __init__(self, settings, now):
+    def __init__(self, settings, now, *, available_radios=None):
+        self.available_radios = available_radios
         self.config = settings
         self.evidence = OrderedDict()
         self.cooldowns = OrderedDict()
@@ -98,9 +100,12 @@ class Schedule:
             self.targets = {k: v for k, v in self.targets.items() if not v.requested}
 
     def heard(self, key, radio, now, snr):
-        if self.config["radio"] and radio != self.config["radio"]:
+        # Keep each verified ingress separately: the same advert may arrive
+        # on multiple radios, with very different signal quality.
+        links = self.evidence.setdefault(key, {})
+        if radio in links and links[radio][0] > now:
             return
-        self.evidence[key] = (
+        links[radio] = (
             now,
             round(min(30, max(-30, snr)), 1)
             if isinstance(snr, (float, int)) and math.isfinite(snr)
@@ -110,8 +115,43 @@ class Schedule:
         if len(self.evidence) > 512:
             self.evidence.popitem(last=False)
 
-    def direct(self, key, now):
-        return key in self.evidence and 0 <= now - self.evidence[key][0] <= 86400
+    def _links(self, key, now):
+        links = self.evidence.get(key, {})
+        if self.available_radios is not None:
+            radios = self.available_radios()
+        else:
+            radios = (self.config["radio"],) if self.config["radio"] else links
+        return {
+            rid: links[rid] for rid in radios if rid in links and 0 <= now - links[rid][0] <= 86400
+        }
+
+    def radio_for(self, key, now):
+        links = self._links(key, now)
+        if not links:
+            return None
+        target = self.targets.get(key)
+        # Try an alternative after a miss, but never bypass the target's
+        # cooldown or retry the exchange immediately on another receiver.
+        if target and target.misses and len(links) > 1:
+            links.pop(target.last_radio, None)
+        newest = max(stamp for stamp, _ in links.values())
+
+        def rank(rid):
+            stamp, snr = links[rid]
+            # Compare similar-age observations. A 3 dB preference for a
+            # working link avoids switching radios on small SNR changes.
+            age_hours = (newest - stamp) // 3600
+            proven = bool(
+                target and target.last_ok and not target.misses and target.last_radio == rid
+            )
+            quality = snr + (3 if proven else 0) if snr is not None else -31
+            return -age_hours, quality, proven, stamp
+
+        return max(links, key=rank)
+
+    def direct(self, key, now, radio=None):
+        links = self._links(key, now)
+        return bool(links) if radio is None else radio in links
 
     def claimed(self, now):
         self.first_claim = self.first_claim or now
@@ -131,11 +171,11 @@ class Schedule:
             return "waiting for assignment after claim"
         return ""
 
-    def eligible(self, key, now):
+    def eligible(self, key, now, radio=None):
         if (
             key not in self.targets
             or key in self.stopped
-            or not self.direct(key, now)
+            or not self.direct(key, now, radio)
             or self.waiting(now)
             or self.plan.role(key) == "excluded"
         ):
@@ -176,8 +216,9 @@ class Schedule:
             default=None,
         )
 
-    def begin(self, key, now):
+    def begin(self, key, now, *, radio=""):
         t = self.targets[key]
+        t.last_radio = radio
         self.last_poll = t.last_attempt = now
         self.cooldowns[key] = now + max(self.plan.window(key), self.config["interval_minutes"] * 60)
         self.cooldowns.move_to_end(key)
@@ -239,10 +280,12 @@ class Schedule:
                 state=self.state(key, now),
                 misses=t.misses,
             )
-            if self.direct(key, now):
+            radio = self.radio_for(key, now)
+            if radio is not None:
                 item["reply_hops"] = 0
-                if self.evidence[key][1] is not None:
-                    item["snr"] = self.evidence[key][1]
+                snr = self.evidence[key][radio][1]
+                if snr is not None:
+                    item["snr"] = snr
             if t.requested:
                 item["requested"] = True
             if t.access:

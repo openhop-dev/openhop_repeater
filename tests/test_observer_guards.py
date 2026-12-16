@@ -30,6 +30,44 @@ async def test_only_verified_direct_repeater_adverts_reach_observer():
     observed.assert_called_once_with(remote.get_public_key().hex(), "north", 4)
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("dedupe", [False, True])
+async def test_same_verified_advert_retains_each_ingress_despite_dispatcher_dedupe(dedupe):
+    from openhop_core.node.dispatcher import Dispatcher
+    from repeater.main import RepeaterDaemon
+
+    remote = LocalIdentity()
+    daemon = RepeaterDaemon({"repeater": {}}, radio=Mock(spec=["set_rx_callback"]))
+    dispatcher = daemon.dispatcher = Dispatcher(daemon.radio, dedupe_enabled=dedupe)
+    daemon.repeater_handler = Mock()
+    helper = daemon.advert_helper = AdvertHelper(LocalIdentity(), None)
+    helper._dedupe_advert_packet_hash = Mock(return_value=True)
+    s = Schedule(settings.parse({"targets": [remote.get_public_key().hex()]}), time.time())
+    helper.polling_observer = lambda key, rid, snr: s.heard(key, rid, time.time(), snr)
+    daemon._register_duplicate_logging_hook(dedupe)
+
+    async def deliver(pkt):
+        await helper.process_advert_packet(pkt, pkt._rssi, pkt._snr)
+
+    dispatcher.register_fallback_handler(deliver)
+    packet = PacketBuilder.create_advert(remote, "test", flags=2)
+    raw = bytes(packet.write_to())
+    for rid, snr in [("west", 2), ("east", 6)]:
+        await dispatcher._process_received_packet(raw, -91, snr, rx_radio_id=rid)
+    key = remote.get_public_key().hex()
+    assert s.direct(key, time.time(), "west")
+    assert s.radio_for(key, time.time()) == "east"
+    packet.path = bytearray([34])
+    packet.path_len = 1
+    await dispatcher._process_received_packet(
+        bytes(packet.write_to()), -55, 25, rx_radio_id="south"
+    )
+    assert not s.direct(key, time.time(), "south")
+    if dedupe:
+        assert daemon.repeater_handler.record_duplicate.call_count == 2
+        assert helper._dedupe_advert_packet_hash.call_count == 1
+
+
 def test_dropping_an_assignment_then_reoffering_does_not_reset_airtime_limit():
     start = time.time()
     cfg = settings.parse({"requests": True, "url": "https://analyzer.example"})

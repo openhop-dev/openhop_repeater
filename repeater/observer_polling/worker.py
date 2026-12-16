@@ -157,7 +157,10 @@ class Worker:
         key = sch.pick(now)
         if not key or time.monotonic() < s.next_radio or self._discovery_busy():
             return
-        if not s.allowed(key, self.cfg["radio"]):
+        # Select once per exchange. New adverts can change the *next* poll,
+        # never the active login, return path or request.
+        radio = sch.radio_for(key, now)
+        if radio is None or not s.allowed(key, radio):
             return
         t = sch.targets[key]
         owner = sch.plan.nodes.get(key)
@@ -175,10 +178,10 @@ class Worker:
                 return
         s.state, s.detail = "polling", "Reading a direct neighbour."
         s.next_radio = time.monotonic() + 60
-        method = sch.begin(key, now)
+        method = sch.begin(key, now, radio=radio)
         try:
             status, sample = await asyncio.wait_for(
-                s.exchange.poll(key, self.cfg["radio"], method, password), 150
+                s.exchange.poll(key, radio, method, password), 150
             )
         except asyncio.TimeoutError:
             status, sample = "no_reply", None
@@ -188,7 +191,7 @@ class Worker:
         if status == "admin_stop" and key not in sch.stopped:
             s.admin_stop(key)
         sch.finish(key, status, now, sample)
-        event = dict(key=key, method=method, state=status, at=now)
+        event = dict(key=key, method=method, state=status, at=now, radio=radio)
         if status == "ok" and sample:
             # These are local RX results, not an MQTT delivery acknowledgement.
             for metric in ("battery_mv", "temperature_c", "snr", "rssi"):
@@ -198,7 +201,7 @@ class Worker:
                 event["uptime_secs"] = sample["stats"]["uptime_secs"]
         s.history.appendleft(event)
         s.state, s.detail = "active", "Waiting for the next scheduled poll."
-        if status != "ok" or not sample or not s.allowed(key, self.cfg["radio"]):
+        if status != "ok" or not sample or not s.allowed(key, radio):
             return
         data = {**sample, "node_id": key, "requested": t.requested}
         data.pop("flooded", None)

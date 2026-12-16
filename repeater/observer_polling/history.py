@@ -11,7 +11,7 @@ from openhop_core.protocol.packet import Packet
 from repeater.data_acquisition.sqlite_handler import MonitoringStorageError
 
 
-def _received(db, radio, now):
+def _received(db, radio, now, limit):
     with db.monitoring_read_connection(
         cancel_event=threading.Event(), deadline=time.monotonic() + 2
     ) as c:
@@ -19,14 +19,14 @@ def _received(db, radio, now):
             "SELECT timestamp, raw_packet, snr FROM packets "
             "WHERE timestamp BETWEEN ? AND ? AND type=? AND transmitted=0 "
             "AND COALESCE(rx_radio_id,'')=? AND length(raw_packet) BETWEEN 204 AND 600 "
-            "ORDER BY timestamp DESC LIMIT 512",
-            (now - 86400, now, PAYLOAD_TYPE_ADVERT, radio),
+            "ORDER BY timestamp DESC LIMIT ?",
+            (now - 86400, now, PAYLOAD_TYPE_ADVERT, radio, limit),
         ).fetchall()
 
 
-async def recent_adverts(db, radio, now):
+async def recent_adverts(db, radio, now, *, limit=512):
     try:
-        rows = await asyncio.to_thread(_received, db, radio, now)
+        rows = await asyncio.to_thread(_received, db, radio, now, limit)
     except MonitoringStorageError:
         return {}
     verifier = AdvertHandler(log_fn=lambda *_: None)

@@ -30,6 +30,38 @@ def test_direct_on_selected_radio_only_and_bounded_interval():
     assert s.pick(NOW + 86401) is None
 
 
+def test_auto_prefers_recent_links_and_sticks_to_close_successes_until_a_miss():
+    s = make()
+    s.heard(A, "north", NOW - 7200, 12)
+    s.heard(A, "south", NOW, 3)
+    assert s.radio_for(A, NOW) == "south"
+    s.begin(A, NOW, radio="south")
+    s.finish(A, "ok", NOW + 2, {"battery_mv": 4000})
+    s.heard(A, "north", NOW + 5, 4)
+    assert s.radio_for(A, NOW + 3600) == "south"
+    s.heard(A, "north", NOW + 3601, 10)
+    assert s.radio_for(A, NOW + 3601) == "north"
+    s.begin(A, NOW + 3601, radio="north")
+    s.finish(A, "no_reply", NOW + 3615, None)
+    assert s.pick(NOW + 3680) is None
+    assert s.pick(NOW + 7201) == A
+    assert s.radio_for(A, NOW + 7201) == "south"
+    assert s.radio_for(A, NOW + 86401) == "north"
+    assert s.radio_for(A, NOW + 90002) is None
+
+
+def test_auto_is_per_target_with_unknown_snr_and_out_of_order_history():
+    s = make(targets=[A, B])
+    s.heard(A, "left", NOW - 1, 0)
+    s.heard(A, "left", NOW - 30, -20)  # late startup readback
+    s.heard(A, "right", NOW, float("nan"))
+    s.heard(B, "right", NOW - 86401, 8)
+    assert s.radio_for(A, NOW) == "left"
+    assert s.claim_nodes(NOW)[0]["snr"] == 0
+    assert s.radio_for(B, NOW) is None
+    assert not s.direct(B, NOW)
+
+
 def test_coordinated_hold_exclusion_standby_and_expiry():
     s = make(url="https://test.example", requests=True)
     for key in (A, B):

@@ -523,6 +523,114 @@ def two_radios():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "preference,change,expected",
+    [
+        ("", "offline", "left"),
+        ("", "degraded", "left"),
+        ("", "removed", "left"),
+        ("right", "removed", "left"),
+        ("left", "stronger", "left"),
+        ("", "stronger", "right"),
+        ("", "mid_login", "right"),
+    ],
+)
+async def test_worker_uses_one_physical_egress_even_with_fanout(
+    tmp_path, monkeypatch, preference, change, expected
+):
+    from unittest.mock import Mock
+    from repeater.observer_polling.service import PollingService
+
+    monkeypatch.setattr(exchange, "_SETTLE_SECONDS", 0)
+    peer = two_radios()
+    peer.exchange.close()
+    peer.left.handler = peer.send
+    d = peer.daemon
+    d.radio_stack_meta = {"radio_ids": ["left", "right"], "fabric": True}
+    d.radio_status = "ok"
+    d.identity_manager = SimpleNamespace(has_identity=lambda _: False)
+    d.advert_helper = SimpleNamespace()
+    d.config_path = str(tmp_path / "config.yaml")
+    d.config["storage"] = {"storage_dir": str(tmp_path)}
+    d.config["mqtt_brokers"] = {
+        "polling": dict(enabled=True, broker="lab", radio=preference, targets=[peer.target])
+    }
+    slot = SimpleNamespace(broker={"name": "lab"}, is_connected=lambda: True)
+    publish = Mock(return_value=True)
+    peer.handler.storage.mqtt_handler = SimpleNamespace(
+        polling_slots=lambda: [slot], polling_slot=lambda *_: slot, publish_polling=publish
+    )
+    svc = PollingService(d)
+    fabric = peer.dispatcher.radio.fabric
+
+    async def answer(raw):
+        if raw[0] >> 2 == 7:
+            # A fresher, stronger advert cannot divert an in-progress exchange.
+            svc.on_advert(peer.target, "left", 26)
+            await peer.receive(peer.frame(peer.login()), expected)
+            if change == "mid_login":
+                fabric.unregister_radio("right")
+        elif raw[0] >> 2 == 0:
+            await peer.receive(
+                peer.frame(peer.plaintext(raw)[:4] + struct.pack("<H", 4200)), expected
+            )
+
+    peer.respond = answer
+    svc.start()
+    try:
+        assert svc.store is not None
+        peer.device = svc.store.device
+        peer.secret = peer.device.calc_shared_secret(peer.remote.get_private_key())
+        svc.on_advert(peer.target, "left", -1)
+        svc.on_advert(peer.target, "right", 9)
+        if change in ("offline", "degraded"):
+            peer.right.is_connected = change != "offline"
+            peer.right.is_degraded = change == "degraded"
+        elif change == "removed":
+            fabric.unregister_radio("right")
+        assert svc.schedule.radio_for(peer.target, svc.schedule.started + 1) == expected
+        for _ in range(100):
+            if svc.history:
+                break
+            await asyncio.sleep(0.01)
+        (row,) = svc.snapshot()["history"]
+        assert row["radio"] == expected
+        assert not (peer.left.sent if expected == "right" else peer.right.sent)
+        if change == "mid_login":
+            assert len(peer.right.sent) == 1 and not publish.called
+            assert row["state"] != "ok"
+            assert svc.schedule.pick(row["at"] + 61) is None
+            assert svc.schedule.radio_for(peer.target, row["at"] + 3601) == "left"
+        else:
+            assert row["state"] == "ok" and row["battery_mv"] == 4200
+            assert [r._tx_metadata["radio_id"] for r in peer.receipts] == [expected] * 3
+            assert publish.call_count == 1
+            assert "radio" not in publish.call_args.args[2]["readings"][0]
+    finally:
+        await svc.stop()
+
+
+def test_auto_and_manual_link_loss_are_different():
+    from repeater.observer_polling.service import PollingService
+
+    peer = two_radios()
+    svc = PollingService(peer.daemon)
+    try:
+        peer.right.is_connected = False
+        assert svc.available_radios() == ["left"]
+        svc.options["radio"] = "right"
+        assert not svc.available_radios()
+        peer.right.is_connected = True
+        assert svc.available_radios() == ["right"]
+        peer.dispatcher.radio.fabric.unregister_radio("right")
+        assert svc.available_radios() == ["left"]
+        peer.dispatcher.radio.fabric.unregister_radio("left")
+        assert not svc.available_radios()
+    finally:
+        peer.exchange.close()
+
+
+@pytest.mark.asyncio
 async def test_fabric_pins_tx_rx_and_metering_even_when_default_is_elsewhere(monkeypatch):
     monkeypatch.setattr(exchange, "_SETTLE_SECONDS", 0)
     peer = two_radios()

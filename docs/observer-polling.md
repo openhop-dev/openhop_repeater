@@ -11,9 +11,11 @@ Choose one of these modes:
 - **Local**: leave the analyzer URL empty, select an existing enabled MC2MQTT broker and add authorized repeaters by full 64-character public key. No coordinator connection is made. Local targets use passwordless guest access; this feature does not try lists of passwords.
 - **Coordinated**: enter the HTTPS base URL of a compatible analyzer, without `/api`. Either select an existing broker or let the analyzer's `mqtt_hosts` choose the first matching enabled MC2MQTT session. To accept user requests from that analyzer, opt in separately. No manually configured target is required for that role. The analyzer may require approval of the observer's **repeater** public key.
 
-Choose a specific radio if the repeater has more than one. Set a combined limit from 1 to 8. Configured targets have priority; requested targets use the remaining seats. Keep GPS publishing off unless you have explicit permission to share location. Use **Save Settings**. A polling-only change applies immediately. If the same save changes the MQTT configuration, restart the repeater when prompted; polling waits rather than using an outdated connection. **Cancel** discards the draft.
+Leave **Radio** on **All Radios (Auto)** (the default) or choose a specific radio. Auto uses one radio per target, **not** one poll per radio. The recent polls list shows which radio was selected for each attempt.
 
-For a YAML-only install, add `polling` under the **existing** `mqtt_brokers` in `config.yaml` and restart the daemon. Here is a disabled example; replace the broker name with an exact match, add an authorized target, and select a radio before enabling:
+Set a combined limit from 1 to 8. Configured targets have priority; requested targets use the remaining seats. Keep GPS publishing off unless you have explicit permission to share location. Use **Save Settings**. A polling-only change applies immediately. If the same save changes the MQTT configuration, restart the repeater when prompted; polling waits rather than using an outdated connection. **Cancel** discards the draft.
+
+For a YAML-only install, add `polling` under the **existing** `mqtt_brokers` in `config.yaml` and restart the daemon. Here is a disabled example; replace the broker name with an exact match and add an authorized target before enabling:
 
 ```yaml
 mqtt_brokers:
@@ -21,7 +23,7 @@ mqtt_brokers:
   polling:
     enabled: false
     broker: "Regional MQTT"
-    radio: ""
+    radio: ""  # Auto, or a specific radio ID
     url: ""
     requests: false
     gps: false
@@ -37,7 +39,9 @@ The first start creates a private device polling identity in `observer-polling/d
 
 ## What to expect
 
-- The selected radio must hear a verified direct **repeater advert** within the past day. At activation the service can reverify up to 512 recent raw advert frames recorded on that radio. A map location, an old neighbour flag or relayed advert is not enough. If history is missing it waits for a fresh direct advert. Discovery is not automatically initiated.
+- A radio must have heard a verified direct **repeater advert** from that target within the past day. At activation the service reverifies up to 512 recent raw advert frames split across the loaded radios. A map location, an old neighbour flag, a relayed advert or an advert heard only by another radio is not enough. Missing evidence means waiting for a new direct advert, not sending a discovery broadcast.
+- **All Radios (Auto)** considers usable links separately for each target. It favours more recent adverts in one-hour bands, then stronger SNR, giving the last successful link a 3 dB preference. After a miss, it prefers an alternative at the next scheduled poll if one is available. Login, return path, request and reply stay on one radio. Losing it mid-poll never causes a second transmission on another radio in that attempt. The interval and slot limit are shared across radios.
+- **Named radio** restricts polling to that radio while it remains registered, including during a temporary outage. Removing it from the loaded radio stack switches polling to Auto and shows a notice. Its saved ID is preserved: adding the same ID back restores the selection. Save **All Radios (Auto)** to clear it permanently. If no eligible radio remains, polling waits. Radio configuration changes that require a restart take effect after restart.
 - Polls are serialized and spaced at least a minute apart. The default target interval is one hour; the local minimum is one hour without a coordinator. An analyzer can specify a different floor (never below 30 minutes). This implementation is conservative: it waits at least a full interval between scheduled attempts instead of using quick retries. Status is requested first and then at the configured period; intervening polls request telemetry.
 - The coordinator returns policy and assignments over HTTPS. The first poll waits for a claim and a subsequent owners refresh or the startup hold. Refreshes are paced at ten minutes. No valid policy, blocked/paused observer, unsupported format, no matching broker or unavailable radio means no new polls. An observer without approval can still have no assignments. A server-selected target still needs direct evidence. An observer will not poll in `no_tx` mode.
 - The observer publishes to **one existing session**, never to every broker. Expect `meshcore/<IATA>/<OBSERVER>/polling` (signed claims in coordinated mode), `pollkey` (retained, signed by both identities), and `telemetry` (signed v2 readings). The subscriber must receive those topics, and the observer broker account must be allowed to publish them. The analyzer needs no MQTT downlink. A successful local queue handoff does not prove delivery; check subscriber receipt, then analyzer acceptance and the reading timestamp.

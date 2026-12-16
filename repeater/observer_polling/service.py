@@ -45,8 +45,44 @@ class PollingService:
         hub = self.hub()
         return [x.broker["name"] for x in hub.polling_slots()] if hub else []
 
+    def _inventory(self) -> tuple[list[str], bool]:
+        """Loaded IDs and whether RX must carry an explicit Fabric ingress."""
+        from .exchange_tx import registered_radios
+
+        meta = getattr(self.daemon, "radio_stack_meta", None) or {}
+        radio = getattr(getattr(self.daemon, "dispatcher", None), "radio", None)
+        registered = registered_radios(radio)
+        names = meta.get("radio_ids")
+        if registered is not None:
+            return [rid for rid in registered if names is None or rid in names], True
+        if names is None:
+            names = ["radio0"] if radio is not None else []
+        return list(names), bool(meta.get("fabric") or len(names) > 1)
+
     def radios(self):
-        return list((getattr(self.daemon, "radio_stack_meta", None) or {}).get("radio_ids") or [])
+        return self._inventory()[0]
+
+    def available_radios(self) -> list[str]:
+        from .exchange_tx import Abort, pin
+
+        dispatcher = getattr(self.daemon, "dispatcher", None)
+        if getattr(dispatcher, "radio", None) is None:
+            return []
+        radios = self.radios()
+        selected = self.options["radio"]
+        # Only a removed selection falls back to Auto. A temporary link
+        # outage must not redirect a manual pin to another channel.
+        if selected in radios:
+            radios = [selected]
+        available = []
+        for name in radios:
+            try:
+                ingress = pin(dispatcher, name)
+            except Abort:
+                continue
+            if not self.daemon.repeater_handler._radio_link_down(ingress):
+                available.append(name)
+        return available
 
     def _ensure_store(self):
         if self.store is None:
@@ -71,7 +107,7 @@ class PollingService:
             log.warning("Observer polling could not start. Check polling settings and storage.")
 
     def _start_worker(self):
-        self.schedule = Schedule(self.options, time.time())
+        self.schedule = Schedule(self.options, time.time(), available_radios=self.available_radios)
         self.schedule.cooldowns = self.cooldowns
         self.schedule.stopped.update(self.store.stopped)
         self.daemon.advert_helper.polling_observer = self.on_advert
@@ -83,11 +119,12 @@ class PollingService:
         # infer a radio from mutable last-RX state or a cached historical hop bit.
         if not self.task or self.closed or self.changing:
             return
-        radios = self.radios()
-        if len(radios) > 1 and (radio not in radios or radio != self.options["radio"]):
+        radios, fabric = self._inventory()
+        if not radio and radios == ["radio0"] and not fabric:
+            radio = "radio0"
+        if radio not in radios:
             return
-        rid = radio or (radios[0] if radios else "")
-        self.schedule.heard(key.lower(), rid, time.time(), snr)
+        self.schedule.heard(key.lower(), radio, time.time(), snr)
         if key.lower() in self.schedule.targets:
             self.wake.set()
 
@@ -194,8 +231,8 @@ class PollingService:
                 raise settings.Conflict
             if candidate["enabled"]:
                 radio = candidate["radio"]
-                if (radio or len(self.radios()) > 1) and radio not in self.radios():
-                    raise ValueError("Choose a single active radio.")
+                if radio and radio != self.options["radio"] and radio not in self.radios():
+                    raise ValueError("Choose an active radio or automatic selection.")
                 names = self.brokers()
                 if mqtt_updates and "brokers" in mqtt_updates:
                     from repeater.data_acquisition.mqtt_handler import MC2MQTT_FORMATS
@@ -285,9 +322,8 @@ class PollingService:
             return "Transmit is disabled."
         if getattr(d, "radio_status", "unknown") != "ok":
             return "Radio is unavailable."
-        radios = self.radios()
-        if (self.options["radio"] or len(radios) > 1) and self.options["radio"] not in radios:
-            return "Select an active radio."
+        if not self.available_radios():
+            return "Waiting for an available polling radio."
         if self.store and (
             len(self.store.stopped) >= 16
             or d.identity_manager.has_identity(self.store.device.get_public_key()[0])
@@ -298,11 +334,8 @@ class PollingService:
         return ""
 
     def allowed(self, key, radio):
-        if (
-            self.inhibited()
-            or radio != self.options["radio"]
-            or not self.schedule.eligible(key, time.time())
-        ):
+        now = time.time()
+        if self.inhibited() or not radio or not self.schedule.eligible(key, now, radio):
             return False
         if key in (self.daemon.local_identity.get_public_key().hex(), self.poll_key):
             return False
@@ -318,21 +351,20 @@ class PollingService:
         db = getattr(storage, "sqlite_handler", None)
         if db is None:
             return
-        meta = getattr(self.daemon, "radio_stack_meta", None) or {}
-        radio = self.options["radio"]
-        if meta.get("fabric"):
-            if not radio and len(self.radios()) != 1:
-                return
-            ingress = radio or self.radios()[0]
-        else:
-            ingress = ""
-        heard = await recent_adverts(db, ingress, time.time())
-        for key, (stamp, snr) in heard.items():
-            if (
-                key not in self.schedule.evidence
-                and key != self.daemon.local_identity.get_public_key().hex()
-            ):
-                self.schedule.heard(key, radio, stamp, snr)
+        radios, fabric = self._inventory()
+        if not radios:
+            return
+        # Share the verification budget across receivers so a busy channel
+        # cannot crowd out a quieter one. Bare single-radio RX has no ID.
+        limit = 512 // len(radios)
+        now = time.time()
+        local_key = self.daemon.local_identity.get_public_key().hex()
+        for radio in radios:
+            ingress = radio if fabric else ""
+            heard = await recent_adverts(db, ingress, now, limit=limit)
+            for key, (stamp, snr) in reversed(heard.items()):
+                if key != local_key:
+                    self.schedule.heard(key, radio, stamp, snr)
 
     async def _run(self):
         from .worker import Worker

@@ -531,6 +531,24 @@ class AdvertHelper:
             ],
         }
 
+    async def observe_polling_advert(self, packet, snr, advert_data=None) -> None:
+        """Count only signed, direct receptions, including dispatcher duplicates."""
+        if not self.polling_observer or packet.path or getattr(packet, "_injected_for_tx", False):
+            return
+        # A duplicate hash alone proves neither a valid signature nor an
+        # empty path. Verify the actual copy if the router didn't already.
+        if advert_data is None:
+            advert_data = await self.advert_handler(packet)
+        if not advert_data or not advert_data.get("valid"):
+            return
+        pubkey = advert_data["public_key"]
+        if (
+            self.polling_observer
+            and advert_data["contact_type"].upper() == "REPEATER"
+            and (not self.local_identity or pubkey != self.local_identity.get_public_key().hex())
+        ):
+            self.polling_observer(pubkey, getattr(packet, "_rx_radio_id", None), snr)
+
     async def process_advert_packet(self, packet, rssi: int, snr: float) -> None:
         """
         Process an incoming advertisement packet.
@@ -564,17 +582,8 @@ class AdvertHelper:
 
             now = time.time()
 
-            # Polling evidence must be tied to this verified reception, not a saved
-            # neighbour flag that survives later relayed adverts on another radio.
-            if (
-                self.polling_observer
-                and not packet.path
-                and contact_type.upper() == "REPEATER"
-                and (
-                    not self.local_identity or pubkey != self.local_identity.get_public_key().hex()
-                )
-            ):
-                self.polling_observer(pubkey, getattr(packet, "_rx_radio_id", None), snr)
+            if self.polling_observer:
+                await self.observe_polling_advert(packet, snr, advert_data)
 
             # Re-heard duplicates should be measured but not consume limiter tokens.
             if self._dedupe_advert_packet_hash(packet, now):

@@ -19,20 +19,25 @@ class Abort(Exception):
     """Stop the entire exchange; never retry a failed admission on another route."""
 
 
+def registered_radios(radio):
+    """Return the current fabric inventory, distinct from a single physical port."""
+    if isinstance(radio, FabricRadio):
+        return radio.fabric.radios
+    if isinstance(radio, RFFabric):
+        return radio.radios
+    return None
+
+
 def pin(dispatcher: Dispatcher, requested: str) -> str | None:
     """Resolve even a single-radio fabric explicitly. None means physical, not auto."""
     radio = dispatcher.radio
-    if isinstance(radio, FabricRadio):
-        fabric = radio.fabric
-    elif isinstance(radio, RFFabric):
-        fabric = radio
-    else:
+    ids = registered_radios(radio)
+    if ids is None:
         if requested not in ("", "radio0") or getattr(radio, "fabric", None) is not None:
             raise Abort("not_direct")
         if isinstance(radio, NullRadio) or radio is None:
             raise Abort("send_failed")
         return None
-    ids = fabric.radios
     name = next(iter(ids)) if not requested and len(ids) == 1 else requested
     if not name or name not in ids:
         raise Abort("not_direct")

@@ -5,6 +5,7 @@ import time
 
 import pytest
 from openhop_core.protocol import LocalIdentity
+from openhop_core.rf_fabric import FabricRadio
 from openhop_core.protocol.packet_builder import PacketBuilder
 from repeater.data_acquisition.sqlite_handler import SQLiteHandler
 from repeater.observer_polling.history import recent_adverts
@@ -42,7 +43,8 @@ async def test_restore_only_real_fresh_signed_direct_rx_on_the_selected_radio(tm
 
 
 @pytest.mark.asyncio
-async def test_worker_loads_real_direct_evidence_on_start(tmp_path):
+@pytest.mark.parametrize("radio", ["west", "", "removed"])
+async def test_worker_loads_real_direct_evidence_on_start(tmp_path, radio):
     from types import SimpleNamespace as NS
     from repeater.observer_polling.service import PollingService
 
@@ -56,15 +58,19 @@ async def test_worker_loads_real_direct_evidence_on_start(tmp_path):
         c.execute(
             "CREATE TABLE packets(timestamp real,type int,rx_radio_id text,raw_packet text,snr real,transmitted int)"
         )
-        c.execute(
-            "INSERT INTO packets VALUES(?,?,?,?,?,?)", (now - 33, 4, "west", frame.hex(), 3, 0)
+        c.executemany(
+            "INSERT INTO packets VALUES(?,?,?,?,?,?)",
+            [
+                (now - 33, 4, rid, frame.hex(), snr, 0)
+                for rid, snr in [("west", 3), ("east", 7), ("removed", 11), (None, 13)]
+            ],
         )
     d = NS(
         config={
             "mqtt_brokers": {
                 "polling": {
                     "enabled": True,
-                    "radio": "west",
+                    "radio": radio,
                     "broker": "Test",
                     "targets": [key],
                 }
@@ -72,8 +78,9 @@ async def test_worker_loads_real_direct_evidence_on_start(tmp_path):
             "storage": {"storage_dir": str(tmp_path)},
         },
         config_path=str(tmp_path / "cfg"),
-        repeater_handler=NS(storage=NS(sqlite_handler=db)),
+        repeater_handler=NS(_radio_link_down=lambda _: False, storage=NS(sqlite_handler=db)),
         radio_stack_meta={"radio_ids": ["east", "west"], "fabric": True},
+        dispatcher=NS(radio=FabricRadio(radios=[(Mock(), "east"), (Mock(), "west")])),
         radio_status="ok",
         local_identity=LocalIdentity(),
         identity_manager=NS(has_identity=lambda _: False),
@@ -87,7 +94,10 @@ async def test_worker_loads_real_direct_evidence_on_start(tmp_path):
             if svc.state != "starting":
                 break
             await asyncio.sleep(0.02)
-        assert svc.schedule.evidence[key] == (now - 33, 3)
+        assert svc.schedule.evidence[key]["west"] == (now - 33, 3)
+        assert svc.schedule.radio_for(key, time.time()) == ("west" if radio == "west" else "east")
+        assert set(svc.schedule.evidence[key]) == {"west", "east"}
+        assert svc.options["radio"] == radio
         assert not svc.active_broker
     finally:
         await svc.stop()
