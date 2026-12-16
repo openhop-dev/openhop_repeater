@@ -1038,6 +1038,7 @@ write_repeater_config() {
     local coding_rate="$7"
     local tx_power="$8"
     local board_key="$9"
+    local preserve_credentials="${10:-false}"
 
     local config_path temp_config example_config yq_cmd stripped_user temp_merged
 
@@ -1047,7 +1048,7 @@ write_repeater_config() {
     stripped_user=$(mktemp)
     temp_merged=$(mktemp)
 
-    python3 - "$config_path" "$temp_config" "$RADIO_SETTINGS_JSON" "$BUILDROOT_RADIO_SETTINGS_JSON" "$node_name" "$admin_password" "$jwt_secret" "$freq_mhz" "$sf" "$bw_khz" "$coding_rate" "$tx_power" "$board_key" <<'PY'
+    python3 - "$config_path" "$temp_config" "$RADIO_SETTINGS_JSON" "$BUILDROOT_RADIO_SETTINGS_JSON" "$node_name" "$admin_password" "$jwt_secret" "$freq_mhz" "$sf" "$bw_khz" "$coding_rate" "$tx_power" "$board_key" "$preserve_credentials" <<'PY'
 import json
 import sys
 import yaml
@@ -1094,8 +1095,11 @@ security = repeater.setdefault("security", {})
 radio = data.setdefault("radio", {})
 
 repeater["node_name"] = node_name
-security["admin_password"] = admin_password
-security["jwt_secret"] = jwt_secret
+if sys.argv[14] != "true":
+    if len(admin_password.encode("utf-8")) > 15 or "\0" in admin_password:
+        raise SystemExit("Administrator password must fit within 15 UTF-8 bytes and contain no NUL")
+    security["admin_password"] = admin_password
+    security["jwt_secret"] = jwt_secret
 
 radio["frequency"] = int(round(float(freq_mhz) * 1_000_000))
 radio["spreading_factor"] = int(sf)
@@ -1120,7 +1124,12 @@ PY
     yq_cmd=$(ensure_yq 2>/dev/null || true)
     if [ -n "$yq_cmd" ] && [ -f "$example_config" ]; then
         "$yq_cmd" eval '... comments=""' "$temp_config" > "$stripped_user" 2>/dev/null || cp "$temp_config" "$stripped_user"
-        if "$yq_cmd" eval-all '. as $item ireduce ({}; . * $item)' "$example_config" "$stripped_user" > "$temp_merged" 2>/dev/null \
+        if PASSWORD_SOURCE="$stripped_user" "$yq_cmd" eval-all 'load(strenv(PASSWORD_SOURCE)) as $user |
+. as $item ireduce ({}; . * $item) |
+.repeater.security.hash_passwords = ($user.repeater.security.hash_passwords // false) |
+with(select($user.repeater.security.credentials_file != null and $user.repeater.security.credentials_file != "");
+  .repeater.security = ((.repeater.security | del(.admin_password) | del(.guest_password) | del(.ro_password)) *
+    ($user.repeater.security | with_entries(select(.key == "admin_password" or .key == "guest_password" or .key == "ro_password")))))' "$example_config" "$stripped_user" > "$temp_merged" 2>/dev/null \
             && "$yq_cmd" eval '.' "$temp_merged" >/dev/null 2>&1; then
             mv "$temp_merged" "$config_path"
         else
@@ -1196,14 +1205,14 @@ configure_radio_profile() {
     board_key=$(select_buildroot_board)
     write_repeater_config \
         "$(get_config_value repeater.node_name luckfox-repeater)" \
-        "$(get_config_value repeater.security.admin_password admin123)" \
-        "$(get_config_value repeater.security.jwt_secret "$(python3 -c 'import secrets; print(secrets.token_hex(32))')")" \
+        '' \
+        '' \
         "$(get_radio_frequency_mhz)" \
         "$(get_config_value radio.spreading_factor 7)" \
         "$(get_radio_bandwidth_khz)" \
         "$(get_config_value radio.coding_rate 5)" \
         "${PYMC_RADIO_TX_POWER_DBM:-$(get_buildroot_board_field "$board_key" tx_power)}" \
-        "$board_key"
+        "$board_key" true
     info "Applied board profile: $(get_buildroot_board_label "$board_key")"
     if service_exists; then
         "$INIT_SCRIPT" restart

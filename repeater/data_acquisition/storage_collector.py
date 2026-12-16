@@ -443,6 +443,9 @@ class StorageCollector:
             ),
             "mode": self.config.get("repeater", {}).get("mode", "forward"),
         }
+        from repeater.password_diagnostics import password_storage_status
+
+        system_stats["password_storage"] = password_storage_status(self.config)
         if self.modem_status_getter is not None:
             system_stats["modem_disconnected"] = self.modem_status_getter()
         airtime_stats = _node_airtime_stats(self.repeater_handler)

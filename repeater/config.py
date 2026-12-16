@@ -318,10 +318,19 @@ def load_config(config_path: Optional[str] = None) -> Dict[str, Any]:
     try:
         with open(config_path) as f:
             config = yaml.safe_load(f) or {}
-            config = normalize_modem_config(config)
             logger.info(f"Loaded config from {config_path}")
     except Exception as e:
         raise ConfigurationError(f"Failed to load configuration from {config_path}: {e}") from e
+
+    from repeater.credential_store import PasswordStorageError, prepare_startup
+
+    try:
+        prepare_startup(config, str(config_path))
+    except PasswordStorageError as exc:
+        # Retain only the existing HTTP bind settings for restricted recovery.
+        exc.recovery_http = dict(config.get("http") or {})
+        raise
+    config = normalize_modem_config(config)
 
     _warn_conflicting_enable_pins("sx1262", config.get("sx1262"))
     radios = config.get("radios")
@@ -361,7 +370,7 @@ def load_config(config_path: Optional[str] = None) -> Dict[str, Any]:
             "inform_interval_seconds": 30,
             "request_timeout_seconds": 10,
             "verify_tls": True,
-            "api_token": None,
+            "api_token": None,  # nosec B105 # unset credential
             "cert_store_dir": "/etc/openhop_repeater/glass",
         }
 
@@ -381,7 +390,7 @@ def load_config(config_path: Optional[str] = None) -> Dict[str, Any]:
             "endpoint": "/api/stats",
             "scheme": "http",
             "username": "admin",
-            "password": None,
+            "password": None,  # nosec B105 # unset credential
             "stale_after_seconds": 10.0,
             "retain_sentences": 25,
             "validate_checksum": True,
@@ -412,11 +421,11 @@ def load_config(config_path: Optional[str] = None) -> Dict[str, Any]:
         )
         config["repeater"]["security"] = {
             "max_clients": 32,  # firmware MAX_CLIENTS
-            "admin_password": None,
-            "guest_password": None,
-            "ro_password": None,
+            "admin_password": None,  # nosec B105 # unset credential
+            "guest_password": None,  # nosec B105 # unset credential
+            "ro_password": None,  # nosec B105 # unset credential
             "allow_read_only": False,
-            "jwt_secret": None,
+            "jwt_secret": None,  # nosec B105 # unset credential
             "jwt_expiry_minutes": 60,
         }
 

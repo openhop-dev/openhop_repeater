@@ -14,7 +14,7 @@ from repeater.authentication import (
     get_local_authentication,
 )
 from repeater.config_manager import ConfigManager, _CONFIG_WRITE_LOCK
-from repeater.passwords import password_matches
+from repeater.passwords import password_matches, validate_password
 
 from .auth.middleware import require_auth
 
@@ -453,6 +453,23 @@ class AuthEndpoints:
                 ).encode("utf-8")
 
             # Validate new password strength
+            try:
+                validate_password(new_password)
+            except ValueError:
+                from repeater.credential_store import PasswordStorageError
+                from repeater.password_diagnostics import set_storage_error
+
+                set_storage_error(
+                    self.config,
+                    PasswordStorageError("invalid_password", "repeater.security.admin_password"),
+                )
+                cherrypy.response.status = 400
+                return json.dumps(
+                    {
+                        "success": False,
+                        "error": "Password must fit within 15 UTF-8 bytes and contain no NUL; previous settings remain active",
+                    }
+                ).encode("utf-8")
             if len(new_password) < 8:
                 cherrypy.response.status = 400
                 return json.dumps(

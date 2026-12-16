@@ -167,11 +167,9 @@ def test_admin_password_must_differ_from_guest_and_ro():
 
 
 @pytest.mark.parametrize("prefix", ["A" * 15, "é" * 8])
-def test_passwords_compare_the_first_15_bytes(prefix):
+def test_new_passwords_reject_more_than_15_bytes(prefix):
     cli, _ = _cli({"admin_password": prefix + "x"})
-    assert _run(cli, "set guest.password " + prefix + "y") == (
-        "Error, must differ from admin and ro passwords"
-    )
+    assert "15 UTF-8 bytes" in _run(cli, "set guest.password " + prefix + "y")
 
 
 def test_guest_password_must_differ_from_admin_and_ro():
@@ -223,9 +221,9 @@ def test_room_ro_password_is_the_rooms_own():
 def test_ro_password_keeps_the_15_bytes_a_companion_sends():
     """[fails pre-fix] Firmware stores ro_password in char[16]."""
     cli, cfg = _cli()
-    assert _run(cli, "set ro.password 0123456789abcdefXYZ") == "OK"
-    assert _run(cli, "get ro.password") == "> 0123456789abcde"
-    assert cfg["repeater"]["security"]["ro_password"] == "0123456789abcde"
+    assert "15 UTF-8 bytes" in _run(cli, "set ro.password 0123456789abcdefXYZ")
+    assert _run(cli, "get ro.password") == "> "
+    assert not cfg["repeater"]["security"].get("ro_password")
 
 
 @pytest.mark.parametrize(

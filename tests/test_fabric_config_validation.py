@@ -30,7 +30,23 @@ def _make_api(config=None):
     api.stats_getter = None
     api._config_path = "/tmp/test-fabric-config.yaml"
     api.config_manager = MagicMock()
-    api.config_manager.update_and_save.return_value = {"ok": True}
+
+    def publish_import(updates, **kwargs):
+        from repeater.config_manager import ConfigManager
+
+        result = api.config_manager.update_and_save.return_value
+        if result.get("success") or result.get("saved"):
+            ConfigManager._apply_updates(api.config, updates)
+            api.config_manager.save_to_file()
+        return result
+
+    api.config_manager.update_and_save.return_value = {
+        "success": True,
+        "saved": True,
+        "live_updated": True,
+    }
+    api.config_manager.update_and_save.side_effect = publish_import
+    api.config_manager.update_and_save.return_value = {"success": True, "saved": True}
     api.config_manager.save_to_file.return_value = True
     return api
 

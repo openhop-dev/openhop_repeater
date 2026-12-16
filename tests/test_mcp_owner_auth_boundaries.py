@@ -21,7 +21,8 @@ from repeater.authentication import (
     LocalAuthentication,
     admin_credential_state,
 )
-from repeater.config_manager import ConfigManager
+from repeater.config_manager import ConfigManager, _CONFIG_WRITE_LOCK
+from repeater.handler_helpers.mesh_cli import MeshCLI
 from repeater.mcp.tokens import MCPTokenStore
 from repeater.web.api_endpoints import APIEndpoints
 from repeater.web.auth.jwt_handler import JWTHandler
@@ -30,7 +31,7 @@ from repeater.web.auth_endpoints import AuthEndpoints, _LoginThrottle
 
 SECRET = "synthetic-jwt-secret-with-32-bytes!!"
 RESOURCE = "http://192.168.1.10:8001/mcp"
-OLD, NEW = "synthetic-old-password", "synthetic-new-password"
+OLD, NEW = "synthetic-old", "synthetic-new"
 
 
 def _config(password=OLD):
@@ -335,6 +336,23 @@ def _set_password(env, password):
     assert env.manager.save_to_file()
 
 
+def test_hashed_password_changes_and_reversion_invalidate_sessions_and_agent_tokens(env):
+    env.config["repeater"]["security"]["hash_passwords"] = True
+    assert env.manager.save_to_file()
+    session = env.handler.create_jwt("admin", "hashed-client")
+    store = _store(env)
+    try:
+        token = store.issue("Agent", RESOURCE, access="read_write")["token"]
+        assert env.handler.verify_jwt(session) and store.verify(token, RESOURCE)
+        _set_password(env, NEW)
+        _set_password(env, OLD)
+        assert env.handler.verify_jwt(session) is None
+        assert store.verify(token, RESOURCE) is None
+        assert LocalAuthentication(env.config).authenticate("admin", OLD, "test-peer").authenticated
+    finally:
+        store.close()
+
+
 def test_tokens_issued_before_the_epoch_existed_survive_the_upgrade(env):
     # The previous revision was derived from the bare password alone.
     legacy = MCPTokenStore(env.path.parent / "mcp", lambda: OLD)
@@ -495,10 +513,89 @@ def test_web_cli_keeps_other_commands_and_the_owner_password_change(api_call, se
     cli = SimpleNamespace(handle_command=Mock(return_value="OK"))
     api_call.api.daemon_instance = SimpleNamespace(text_helper=SimpleNamespace(cli=cli))
     chosen = OWNER if session == "owner" else NON_OWNERS[session]
+    if session == "owner":
+        chosen = {
+            **OWNER,
+            "headers": {
+                "Authorization": "Bearer " + api_call.env.handler.create_jwt("admin", "cli-test")
+            },
+        }
     response = api_call.call(chosen, method="POST", body={"command": command})
     result = APIEndpoints.cli.__wrapped__(api_call.api)
     assert response.status == 200 and result["success"] is True
     cli.handle_command.assert_called_once()
+
+
+@pytest.mark.parametrize("hashed", [False, True])
+@pytest.mark.parametrize("prefix", ["", "01|"])
+def test_queued_cli_password_change_cannot_overwrite_a_new_credential(
+    api_call, monkeypatch, hashed, prefix
+):
+    env = api_call.env
+    assert env.manager.update_nested("repeater.security.hash_passwords", hashed, False)["saved"]
+    cli = MeshCLI(str(env.path), env.config, env.manager)
+    api_call.api.daemon_instance = SimpleNamespace(text_helper=SimpleNamespace(cli=cli))
+    token = env.handler.create_jwt("admin", "queued-cli")
+    response = api_call.call(
+        {"headers": {"Authorization": "Bearer " + token}},
+        method="POST",
+        body={"command": prefix + "password queued-test"},
+    )
+    admitted = threading.Event()
+    verify = env.handler.verify_jwt
+
+    def observe_admission(value):
+        payload = verify(value)
+        if payload:
+            admitted.set()
+        return payload
+
+    monkeypatch.setattr(env.handler, "verify_jwt", observe_admission)
+    result, errors = [], []
+
+    def invoke():
+        try:
+            result.append(api_call.api.cli())
+        except BaseException as error:
+            errors.append(error)
+
+    thread = threading.Thread(target=invoke)
+    try:
+        with _CONFIG_WRITE_LOCK:
+            thread.start()
+            assert admitted.wait(5)
+            assert env.manager.update_nested("repeater.security.admin_password", NEW, False)[
+                "saved"
+            ]
+            committed = env.path.read_bytes()
+    finally:
+        thread.join(5)
+    assert not thread.is_alive() and not errors
+    assert response.status == 403 and result[0]["error_code"] == "owner_session_required"
+    assert env.path.read_bytes() == committed
+    assert LocalAuthentication(env.config).authenticate("admin", NEW, "cli-test").authenticated
+
+
+@pytest.mark.parametrize("hashed", [False, True])
+def test_current_owner_cli_password_change_still_commits(api_call, hashed):
+    env = api_call.env
+    assert env.manager.update_nested("repeater.security.hash_passwords", hashed, False)["saved"]
+    cli = MeshCLI(str(env.path), env.config, env.manager)
+    api_call.api.daemon_instance = SimpleNamespace(text_helper=SimpleNamespace(cli=cli))
+    token = env.handler.create_jwt("admin", "current-cli")
+    response = api_call.call(
+        {"headers": {"Authorization": "Bearer " + token}},
+        method="POST",
+        body={"command": "password current-test"},
+    )
+    result = api_call.api.cli()
+    assert response.status == 200 and result["success"]
+    assert env.handler.verify_jwt(token) is None
+    assert (
+        LocalAuthentication(env.saved())
+        .authenticate("admin", "current-test", "cli-test")
+        .authenticated
+    )
 
 
 def test_setup_wizard_password_write_rotates_the_epoch(api_call, monkeypatch):
@@ -514,11 +611,13 @@ def test_setup_wizard_password_write_rotates_the_epoch(api_call, monkeypatch):
             "node_name": "provisioned-node",
             "hardware_key": "kiss",
             "radio_preset": {"frequency": 869.618, "bandwidth": 62.5},
-            "admin_password": "wizard-set-password",
+            "admin_password": "wizard-set-pw",
         },
     )
     result = api_call.api.setup_wizard()
     assert result["success"] is True and response.status == 200
     security = env.saved()["repeater"]["security"]
-    assert security["admin_password"] == "wizard-set-password"
+    from repeater.passwords import password_matches
+
+    assert password_matches("wizard-set-pw", security["admin_password"])
     assert type(security[CREDENTIAL_EPOCH_KEY]) is str and len(security[CREDENTIAL_EPOCH_KEY]) == 64

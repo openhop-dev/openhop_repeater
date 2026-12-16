@@ -15,6 +15,8 @@ import time
 from collections import OrderedDict
 from dataclasses import dataclass
 
+from repeater.passwords import credential_state, password_matches
+
 
 class _LoginThrottle:
     """In-memory login throttle with exponential backoff."""
@@ -182,7 +184,7 @@ def admin_credential_state(config) -> str | None:
     issued before the epoch existed valid across the upgrade.
     """
     security = _admin_security(config)
-    password = _text(security.get("admin_password"))
+    password = credential_state(_admin_security(config).get("admin_password"))
     if not password:
         return None
     epoch = _text(security.get(CREDENTIAL_EPOCH_KEY))
@@ -200,16 +202,17 @@ class LocalAuthentication:
         self._config = config
         self.throttle = throttle if throttle is not None else _LoginThrottle()
 
-    def _password(self) -> str:
-        return _text(_admin_security(self._config).get("admin_password"))
+    def _password(self):
+        return _admin_security(self._config).get("admin_password")
 
     @property
     def configured(self) -> bool:
-        return bool(self._password())
+        return bool(credential_state(self._password()))
 
     def authenticate(self, username, password, peer) -> AuthResult:
         expected = self._password()
-        configured = bool(expected)
+        state = admin_credential_state(self._config)
+        configured = bool(credential_state(expected))
         username, password = _text(username), _text(password)
         peer = _text(peer) or "unknown"
         retry_after = self.throttle.get_retry_after(peer, username)
@@ -217,9 +220,9 @@ class LocalAuthentication:
             return AuthResult(False, retry_after=retry_after, configured=configured)
         if not configured:
             return AuthResult(False)
-        password_ok = hmac.compare_digest(password.encode("utf-8"), expected.encode("utf-8"))
+        password_ok = password_matches(password, expected)
         username_ok = hmac.compare_digest(username.encode("utf-8"), b"admin")
-        if password_ok and username_ok:
+        if password_ok and username_ok and state == admin_credential_state(self._config):
             self.throttle.register_success(peer, username)
             return AuthResult(True, "local:admin", configured=True)
         retry_after = self.throttle.register_failure(peer, username)

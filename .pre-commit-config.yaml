@@ -34,9 +34,10 @@ repos:
 
   # Security-focused static analysis
   - repo: https://github.com/PyCQA/bandit
-    rev: 1.7.9
+    rev: 1.9.4
     hooks:
       - id: bandit
+        entry: python scripts/check_bandit.py
         args: ["-q", "-l", "-i"]
         files: ^.*\.py$
         exclude: ^tests/

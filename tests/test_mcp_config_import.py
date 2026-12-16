@@ -71,7 +71,7 @@ def import_env(tmp_path, monkeypatch):
         "setup_completed": True,
         "repeater": {
             "node_name": "before",
-            "security": {"admin_password": "synthetic-import-password"},
+            "security": {"admin_password": "synthetic-pw"},
         },
         "mcp": _mcp(),
     }
@@ -168,7 +168,7 @@ def test_mcp_import_write_failure_keeps_disk_shared_refs_and_auth_unchanged(
         "config": {
             "repeater": {
                 "node_name": "after",
-                "security": {"admin_password": "replacement-test-password"},
+                "security": {"admin_password": "replacement-pw"},
             },
             "mcp": {"port": 9001},
         }
@@ -349,7 +349,7 @@ def test_non_owner_session_cannot_replace_the_admin_login_secrets(import_env, se
     [
         {"node_name": "after"},
         {"node_name": "after", "security": {"admin_password": "*** REDACTED ***"}},
-        {"node_name": "after", "security": {"admin_password": "synthetic-import-password"}},
+        {"node_name": "after", "security": {"admin_password": "synthetic-pw"}},
     ],
 )
 def test_non_owner_import_that_keeps_the_admin_login_still_works(import_env, session, repeater):
@@ -359,7 +359,7 @@ def test_non_owner_import_that_keeps_the_admin_login_still_works(import_env, ses
     assert api.config_import()["success"] is True
     persisted = yaml.safe_load(path.read_text())["repeater"]
     assert persisted["node_name"] == "after"
-    assert persisted["security"]["admin_password"] == "synthetic-import-password"
+    assert persisted["security"]["admin_password"] == "synthetic-pw"
     assert "credential_epoch" not in persisted["security"]
 
 
@@ -372,7 +372,7 @@ def test_owner_import_that_changes_the_password_rotates_a_non_importable_epoch(
     api, path = import_env
     original = admin_credential_state(api.config)
     states = [original]
-    for password in ("replacement-test-password", "synthetic-import-password"):
+    for password in ("replacement-pw", "synthetic-pw"):
         imported = {
             "repeater": {
                 "security": {"admin_password": password, "credential_epoch": "0" * 64},
@@ -398,7 +398,7 @@ def test_owner_import_that_changes_the_password_rotates_a_non_importable_epoch(
         "config": {
             "repeater": {
                 "security": {
-                    "admin_password": "synthetic-import-password",
+                    "admin_password": "synthetic-pw",
                     "credential_epoch": "0" * 64,
                 }
             }
@@ -431,7 +431,7 @@ def _backup(mcp):
     return {
         "repeater": {
             "node_name": "restored-node",
-            "security": {"admin_password": "restored-backup-password"},
+            "security": {"admin_password": "restored-pw"},
         },
         "web": {"cors_enabled": True},
         "mcp": mcp,
@@ -464,7 +464,7 @@ def test_first_run_setup_restores_a_backup_with_the_default_disabled_mcp(first_r
     assert result["sections_updated"] == ["repeater", "web"]
     persisted = yaml.safe_load(path.read_text())
     assert persisted["repeater"]["node_name"] == "restored-node"
-    assert persisted["repeater"]["security"]["admin_password"] == "restored-backup-password"
+    assert persisted["repeater"]["security"]["admin_password"] == "restored-pw"
     assert persisted["setup_completed"] is True
     # The local disabled section is preserved, not replaced by the backup's.
     assert persisted["mcp"] == local_mcp == api.config["mcp"]

@@ -439,7 +439,7 @@ class CADCalibrationEngine:
                                 "cad_symbol_num": cad_symbol_num,
                                 "known_signal_present": known_signal_present,
                                 "total_tests": len(candidate_pairs),
-                                "pass_index": 1,
+                                "pass_index": 1,  # nosec B105 # calibration pass number
                                 "max_passes": 2,
                                 "stage": "default-anchor",
                             },
@@ -461,7 +461,7 @@ class CADCalibrationEngine:
                                 "det_peak": det_peak,
                                 "det_min": det_min,
                                 "known_signal_present": known_signal_present,
-                                "pass_index": 1,
+                                "pass_index": 1,  # nosec B105 # calibration pass number
                                 "max_passes": 2,
                                 "stage": "default-anchor",
                             }
@@ -485,7 +485,7 @@ class CADCalibrationEngine:
                             self.broadcast_to_clients(
                                 {
                                     "type": "result",
-                                    "pass_index": 1,
+                                    "pass_index": 1,  # nosec B105 # calibration pass number
                                     "stage": "default-anchor",
                                     **result,
                                 }

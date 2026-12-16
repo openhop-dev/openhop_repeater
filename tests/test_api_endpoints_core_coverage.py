@@ -31,6 +31,22 @@ def _make_api(config=None):
     api.stats_getter = None
     api._config_path = "/tmp/test-config.yaml"
     api.config_manager = MagicMock()
+
+    def publish_import(updates, **kwargs):
+        from repeater.config_manager import ConfigManager
+
+        result = api.config_manager.update_and_save.return_value
+        if result.get("success") or result.get("saved"):
+            ConfigManager._apply_updates(api.config, updates)
+            api.config_manager.save_to_file()
+        return result
+
+    api.config_manager.update_and_save.return_value = {
+        "success": True,
+        "saved": True,
+        "live_updated": True,
+    }
+    api.config_manager.update_and_save.side_effect = publish_import
     return api
 
 
@@ -958,7 +974,7 @@ def test_config_import_updates_sections_and_preserves_redacted(cherrypy_ctx):
         }
     }
 
-    api.config_manager.update_and_save.return_value = {"ok": True}
+    api.config_manager.update_and_save.return_value = {"success": True, "saved": True}
     api.config_manager.save_to_file.return_value = True
 
     result = api.config_import()
@@ -1038,7 +1054,7 @@ def test_config_import_preserves_omitted_modem_tokens_but_accepts_replacements(c
             ],
         }
     }
-    api.config_manager.update_and_save.return_value = {"ok": True}
+    api.config_manager.update_and_save.return_value = {"success": True, "saved": True}
     api.config_manager.save_to_file.return_value = True
 
     result = api.config_import()
@@ -1629,7 +1645,7 @@ def test_config_import_invalid_identity_key_hex_is_skipped(cherrypy_ctx):
     request, _ = cherrypy_ctx
     request.method = "POST"
     api = _make_api({"repeater": {"security": {}}})
-    api.config_manager.update_and_save.return_value = {"ok": True}
+    api.config_manager.update_and_save.return_value = {"success": True, "saved": True}
     api.config_manager.save_to_file.return_value = True
     request.json = {
         "config": {
@@ -2026,7 +2042,7 @@ def test_config_import_web_only_no_restart_required(cherrypy_ctx):
     request, _ = cherrypy_ctx
     request.method = "POST"
     api = _make_api({"web": {"site_name": "old"}})
-    api.config_manager.update_and_save.return_value = {"ok": True}
+    api.config_manager.update_and_save.return_value = {"success": True, "saved": True}
     api.config_manager.save_to_file.return_value = True
     request.json = {"config": {"web": {"site_name": "new", "cors_enabled": True}}}
 
@@ -2128,7 +2144,7 @@ def test_config_import_identity_redaction_preserves_by_name_for_room_servers(che
             }
         }
     )
-    api.config_manager.update_and_save.return_value = {"ok": True}
+    api.config_manager.update_and_save.return_value = {"success": True, "saved": True}
     api.config_manager.save_to_file.return_value = True
     request.json = {
         "config": {

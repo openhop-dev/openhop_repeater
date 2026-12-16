@@ -1,7 +1,8 @@
 """
 CLI client for openHop Repeater.
 Connects to an already-running repeater daemon via its HTTP API.
-Reads admin password and HTTP port from the local config.yaml automatically.
+Reads the HTTP port and legacy plaintext credentials from config.yaml.
+Hashed/file-backed credentials require transient password entry.
 """
 
 import sys
@@ -148,6 +149,20 @@ def main():
     repeater_cfg = config.get("repeater", {})
     security_cfg = repeater_cfg.get("security", {})
     password = security_cfg.get("admin_password", "")
+
+    if isinstance(password, dict) or security_cfg.get("credentials_file"):
+        import getpass
+
+        if not sys.stdin.isatty():
+            print(
+                "Error: Enter the administrator password from an interactive terminal; stored hashes cannot be used to log in."
+            )
+            sys.exit(1)
+        try:
+            password = getpass.getpass("Administrator password: ")
+        except (EOFError, KeyboardInterrupt):
+            print("\nPassword entry cancelled.")
+            sys.exit(1)
 
     if not password:
         print("Error: No admin_password found in config.yaml.")

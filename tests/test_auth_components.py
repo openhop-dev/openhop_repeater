@@ -58,6 +58,7 @@ def _set_cp(monkeypatch, method="GET", path="/api/private", headers=None, params
         headers=headers or {},
         params=params or {},
         user=None,
+        hooks=cherrypy._cprequest.HookMap(["before_finalize"]),
     )
     resp = SimpleNamespace(status=200, headers={})
     monkeypatch.setattr(cherrypy, "request", req, raising=False)

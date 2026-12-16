@@ -7,6 +7,7 @@ import re
 import secrets
 import time
 from concurrent.futures import TimeoutError as FutureTimeoutError
+from contextlib import nullcontext
 from datetime import datetime, timezone
 from pathlib import Path
 from threading import RLock
@@ -37,7 +38,7 @@ from repeater.config import (
     resolve_storage_dir,
     validate_fabric_config,
 )
-from repeater.config_manager import _CONFIG_WRITE_LOCK
+from repeater.config_manager import ConfigManager, _CONFIG_WRITE_LOCK
 from repeater.data_acquisition.gps_service import public_gps_source
 from repeater.handler_helpers.acl import role_name as acl_role_name
 from repeater.mcp.config import ConfigError as MCPConfigError, parse_settings as parse_mcp_settings
@@ -47,7 +48,12 @@ from repeater.modem_config import (
     normalize_modem_config,
     redact_modem_tokens_in_place,
 )
-from repeater.passwords import password_matches
+from repeater.passwords import (
+    passwords_conflict,
+    is_password_hash,
+    is_default_admin,
+    validate_password,
+)
 from repeater.policy_engine import PolicyEngine
 from repeater.radio_pending import (
     RADIO_CONFIG_KEYS,
@@ -67,6 +73,15 @@ from .update_endpoints import UpdateAPIEndpoints
 
 logger = logging.getLogger("HTTPServer")
 REDACTED_CONFIG_VALUE = "*** REDACTED ***"
+
+
+def _safe_identity(identity):
+    result = copy.deepcopy(identity)
+    settings = result.get("settings", {})
+    for key in ("admin_password", "guest_password", "ro_password"):
+        if is_password_hash(settings.get(key)):
+            settings[key] = REDACTED_CONFIG_VALUE
+    return result
 
 
 def _redact_mqtt_broker_passwords(mqtt_brokers):
@@ -390,7 +405,7 @@ class APIEndpoints:
             current = {}
         return any(
             incoming.get(field) not in (REDACTED_CONFIG_VALUE, current.get(field))
-            for field in ("admin_password", "jwt_secret")
+            for field in ("admin_password", "jwt_secret", "hash_passwords", "credentials_file")
         )
 
     @staticmethod
@@ -785,11 +800,14 @@ class APIEndpoints:
         node_name = config.get("repeater", {}).get("node_name", "")
         has_default_name = node_name in ["mesh-repeater-01", ""]
 
+        from repeater.credential_store import load_credentials
+
+        security = config.get("repeater", {}).get("security", {})
+        if security.get("credentials_file") and "admin_password" not in security:
+            config = copy.deepcopy(config)
+            load_credentials(config, self._config_path)
         admin_password = config.get("repeater", {}).get("security", {}).get("admin_password", "")
-        has_default_password = admin_password is None or (
-            isinstance(admin_password, str)
-            and (not admin_password.strip() or admin_password == "admin123")  # nosec B105
-        )
+        has_default_password = is_default_admin(admin_password)
 
         radio_type_raw = config.get("radio_type")
         radio_type = "" if radio_type_raw is None else str(radio_type_raw).lower().strip()
@@ -1663,6 +1681,19 @@ class APIEndpoints:
             admin_password = data.get("admin_password", "").strip()
             if not admin_password or len(admin_password) < 8:
                 return {"success": False, "error": "Admin password must be at least 8 characters"}
+            try:
+                validate_password(admin_password)
+            except ValueError:
+                from repeater.credential_store import PasswordStorageError
+                from repeater.password_diagnostics import set_storage_error
+
+                set_storage_error(
+                    self.config,
+                    PasswordStorageError("invalid_password", "repeater.security.admin_password"),
+                )
+                return self._error(
+                    "Admin password must fit within 15 UTF-8 bytes and contain no NUL; previous settings remain active"
+                )
 
             import json
 
@@ -1699,6 +1730,7 @@ class APIEndpoints:
             if "security" not in config_yaml["repeater"]:
                 config_yaml["repeater"]["security"] = {}
             config_yaml["repeater"]["security"]["admin_password"] = admin_password
+            config_yaml["repeater"]["security"].setdefault("hash_passwords", True)
             # This direct write bypasses ConfigManager; rotate the epoch here too.
             config_yaml["repeater"]["security"][CREDENTIAL_EPOCH_KEY] = new_credential_epoch()
 
@@ -1867,14 +1899,9 @@ class APIEndpoints:
             # Explicit setup writes canonical names only.
             config_yaml = normalize_modem_config(config_yaml)
             config_yaml["setup_completed"] = True
-            with open(self._config_path, "w", encoding="utf-8") as f:
-                yaml.safe_dump(
-                    config_yaml,
-                    f,
-                    default_flow_style=False,
-                    sort_keys=False,
-                    allow_unicode=True,
-                    width=1000000,
+            if not ConfigManager(self._config_path, config_yaml)._persist_config(config_yaml):
+                return self._error(
+                    "Failed to securely save setup configuration; previous settings remain active"
                 )
             self.config["setup_completed"] = True
 
@@ -1939,9 +1966,46 @@ class APIEndpoints:
 
     @cherrypy.expose
     @cherrypy.tools.json_out()
+    @require_auth
+    def password_storage(self):
+        """Preview or commit local password hashing using current owner authority."""
+        from repeater.password_activation import (
+            enable_password_storage,
+            preflight_password_storage,
+        )
+
+        with _CONFIG_WRITE_LOCK:
+            handler = cherrypy.config.get("jwt_handler")
+            if (
+                not is_owner_session()
+                or not handler
+                or not handler.verify_jwt(cherrypy.request.headers["Authorization"][7:])
+            ):
+                return self._owner_session_required("enable password hashing")
+            if cherrypy.request.method == "GET":
+                return self._success(preflight_password_storage(self.config_manager))
+            if cherrypy.request.method != "POST":
+                raise cherrypy.HTTPError(405)
+            try:
+                body = json.loads(cherrypy.request.body.read(4097))
+            except (ValueError, UnicodeError):
+                body = None
+            if not isinstance(body, dict) or body.get("acknowledge_backups") is not True:
+                cherrypy.response.status = 400
+                return {"success": False, "error_code": "backup_acknowledgement_required"}
+            success, data = enable_password_storage(self.config_manager)
+            if not success:
+                cherrypy.response.status = 409
+            return {"success": success, "data": data}
+
+    @cherrypy.expose
+    @cherrypy.tools.json_out()
     def stats(self):
         try:
             stats = self.stats_getter() if self.stats_getter else {}
+            from repeater.password_diagnostics import password_storage_status
+
+            stats["password_storage"] = password_storage_status(self.config)
             if isinstance(stats.get("config", {}).get("mqtt_brokers"), dict):
                 # The engine embeds the live section. Send broker passwords as the
                 # sentinel, which update_mqtt_config turns back into the stored one.
@@ -3671,8 +3735,22 @@ class APIEndpoints:
                 admin_password = (
                     security.get("admin_password") if isinstance(security, dict) else ""
                 ) or ""
-                if not str(admin_password).strip():
+                if not str(admin_password).strip() and not security.get("credentials_file"):
                     add_error("repeater.security.admin_password", "Admin password is required")
+                from repeater.credential_store import PasswordStorageError, validate_password_fields
+
+                try:
+                    validate_password_fields(config_yaml, self.config)
+                except PasswordStorageError as exc:
+                    from repeater.password_diagnostics import set_storage_error
+
+                    set_storage_error(self.config, exc)
+                    message = (
+                        "Password must fit within 15 UTF-8 bytes and contain no NUL"
+                        if exc.code == "invalid_password"
+                        else "Invalid password storage configuration"
+                    )
+                    add_error(exc.path, message)
 
                 radio_type_raw = config_yaml.get("radio_type")
                 radio_type = "" if radio_type_raw is None else str(radio_type_raw).strip().lower()
@@ -6762,7 +6840,7 @@ class APIEndpoints:
             for room_config in room_servers:
                 name = room_config.get("name")
                 identity_key = room_config.get("identity_key", "")
-                settings = room_config.get("settings", {})
+                settings = _safe_identity(room_config).get("settings", {})
 
                 # Find matching registered identity for additional data
                 matching = next(
@@ -6886,7 +6964,7 @@ class APIEndpoints:
                 else:
                     identity_config["runtime"] = {"registered": False}
 
-            return self._success(identity_config)
+            return self._success(_safe_identity(identity_config))
 
         except Exception as e:
             logger.error(f"Error getting identity: {e}")
@@ -6969,9 +7047,27 @@ class APIEndpoints:
 
             # Room server: validate passwords are different if both provided
             if identity_type == "room_server":
+                for key in ("admin_password", "guest_password", "ro_password"):
+                    value = settings.get(key)
+                    try:
+                        if not is_password_hash(value):
+                            validate_password(value)
+                    except ValueError:
+                        from repeater.credential_store import PasswordStorageError
+                        from repeater.password_diagnostics import set_storage_error
+
+                        set_storage_error(
+                            self.config,
+                            PasswordStorageError(
+                                "invalid_password", f"identities.room_servers.settings.{key}"
+                            ),
+                        )
+                        return self._error(
+                            "Room password must fit within 15 UTF-8 bytes and contain no NUL; previous settings remain active"
+                        )
                 admin_pw = settings.get("admin_password")
                 guest_pw = settings.get("guest_password")
-                if admin_pw and password_matches(admin_pw, guest_pw):
+                if admin_pw and passwords_conflict(admin_pw, guest_pw):
                     return self._error("admin_password and guest_password must be different")
                 interval_error = _validate_room_server_advert_intervals(settings)
                 if interval_error:
@@ -7191,7 +7287,7 @@ class APIEndpoints:
             if key_was_generated:
                 message += " Identity key was auto-generated."
 
-            return self._success(new_identity, message=message)
+            return self._success(_safe_identity(new_identity), message=message)
 
         except cherrypy.HTTPError:
             raise
@@ -7426,7 +7522,11 @@ class APIEndpoints:
                 # Merge settings
                 if "settings" not in identity:
                     identity["settings"] = {}
-                identity["settings"].update(data["settings"])
+                incoming_settings = dict(data["settings"])
+                for key in ("admin_password", "guest_password", "ro_password"):
+                    if incoming_settings.get(key) == REDACTED_CONFIG_VALUE:
+                        incoming_settings.pop(key)
+                identity["settings"].update(incoming_settings)
 
                 for field in ("flood_advert_interval_hours", "direct_advert_interval_hours"):
                     if field in identity["settings"]:
@@ -7442,7 +7542,7 @@ class APIEndpoints:
                 # Validate passwords are different if both are now set
                 admin_pw = identity["settings"].get("admin_password")
                 guest_pw = identity["settings"].get("guest_password")
-                if admin_pw and password_matches(admin_pw, guest_pw):
+                if admin_pw and passwords_conflict(admin_pw, guest_pw):
                     return refuse("admin_password and guest_password must be different")
 
             # Save to config
@@ -7607,7 +7707,7 @@ class APIEndpoints:
                     f"Identity '{name_s}' updated successfully (settings only, no reload needed)."
                 )
 
-            return self._success(identity, message=message)
+            return self._success(_safe_identity(identity), message=message)
 
         except cherrypy.HTTPError:
             raise
@@ -9117,22 +9217,31 @@ class APIEndpoints:
             command = data.get("command", "").strip()
             if not command:
                 return self._error("Missing 'command' field")
-            if self._cli_sets_admin_password(command) and not is_owner_session():
-                # Otherwise an API key could set the password and log in as owner.
-                return self._owner_session_required("change the admin password")
+            password_change = self._cli_sets_admin_password(command)
+            with _CONFIG_WRITE_LOCK if password_change else nullcontext():
+                if password_change:
+                    # Middleware admission can predate a password rotation.
+                    # Recheck current authority and hold it through the save.
+                    handler = cherrypy.config.get("jwt_handler")
+                    if (
+                        not is_owner_session()
+                        or not handler
+                        or not handler.verify_jwt(cherrypy.request.headers["Authorization"][7:])
+                    ):
+                        return self._owner_session_required("change the admin password")
 
-            if not self.daemon_instance or not hasattr(self.daemon_instance, "text_helper"):
-                return self._error("Repeater not initialized")
-            text_helper = self.daemon_instance.text_helper
-            if not text_helper or not hasattr(text_helper, "cli") or not text_helper.cli:
-                return self._error("CLI handler not available")
+                if not self.daemon_instance or not hasattr(self.daemon_instance, "text_helper"):
+                    return self._error("Repeater not initialized")
+                text_helper = self.daemon_instance.text_helper
+                if not text_helper or not hasattr(text_helper, "cli") or not text_helper.cli:
+                    return self._error("CLI handler not available")
 
-            reply = text_helper.cli.handle_command(
-                sender_pubkey=b"api-cli",
-                command=command,
-                is_admin=True,
-                local=True,
-            )
+                reply = text_helper.cli.handle_command(
+                    sender_pubkey=b"api-cli",
+                    command=command,
+                    is_admin=True,
+                    local=True,
+                )
             return self._success({"reply": reply})
         except cherrypy.HTTPError:
             raise
@@ -9180,11 +9289,15 @@ class APIEndpoints:
                     else copy.deepcopy(self.config)
                 )
             exported = normalize_modem_config(snapshot)
+            from repeater.credential_store import disk_config, REVISION
+
+            exported = disk_config(exported)
 
             # The rotation epoch is device-local state, not part of any backup.
             security = exported.get("repeater", {}).get("security")
             if isinstance(security, dict):
                 security.pop(CREDENTIAL_EPOCH_KEY, None)
+                security.pop(REVISION, None)
 
             if full_backup:
                 # Convert binary identity key to hex for JSON serialisation
@@ -9204,6 +9317,10 @@ class APIEndpoints:
                 for field in ("admin_password", "guest_password", "ro_password", "jwt_secret"):
                     if field in sec:
                         sec[field] = "*** REDACTED ***"
+                for room in exported.get("identities", {}).get("room_servers") or []:
+                    for key in ("admin_password", "guest_password", "ro_password"):
+                        if key in room.get("settings", {}):
+                            room["settings"][key] = REDACTED_CONFIG_VALUE
 
                 # Redact repeater identity key
                 rep = exported.get("repeater", {})
@@ -9518,11 +9635,8 @@ class APIEndpoints:
             # writer (the CLI) saving or refreshing the login ACL in between
             # would act on a half-imported config.
             with _CONFIG_WRITE_LOCK:
-                # Only the new MCP import path is staged transactionally. Legacy
-                # imports retain their existing callbacks/merge semantics.
-                import_target = (
-                    copy.deepcopy(self.config) if "mcp" in imported_config else self.config
-                )
+                # Password preflight and all imports share the same private commit.
+                import_target = copy.deepcopy(self.config)
                 updated_sections = []
                 restart_required = False
 
@@ -9577,6 +9691,30 @@ class APIEndpoints:
                                 if entry.get("identity_key") == "*** REDACTED ***":
                                     existing = cur_by_name.get(entry.get("name"), {})
                                     entry["identity_key"] = existing.get("identity_key", "")
+                                if id_section == "room_servers":
+                                    public_key = derive_companion_public_key_hex(
+                                        entry.get("identity_key")
+                                    )
+                                    matches = [
+                                        old
+                                        for old in cur_entries
+                                        if public_key
+                                        and derive_companion_public_key_hex(old.get("identity_key"))
+                                        == public_key
+                                    ]
+                                    existing = (
+                                        matches[0]
+                                        if len(matches) == 1
+                                        else cur_by_name.get(entry.get("name"), {})
+                                    )
+                                    for key in ("admin_password", "guest_password", "ro_password"):
+                                        if (
+                                            entry.get("settings", {}).get(key)
+                                            == REDACTED_CONFIG_VALUE
+                                        ):
+                                            entry["settings"][key] = copy.deepcopy(
+                                                existing.get("settings", {}).get(key)
+                                            )
 
                     if section == "mqtt_brokers" and isinstance(value, dict):
                         # Preserve broker passwords that are redacted
@@ -9656,40 +9794,24 @@ class APIEndpoints:
                 if request_user or not self._setup_status_from_config(import_target)[0]:
                     import_target["setup_completed"] = True
 
-                if "mcp" in imported_config:
-                    # One real ConfigManager transaction: failures leave both disk
-                    # and shared credentials/settings untouched, and never live apply.
-                    updates = {section: import_target.get(section) for section in updated_sections}
-                    if "sx1262" in updates:
-                        # Only explicitly imported pin keys can displace a spelling.
-                        updates["sx1262"] = imported_config["sx1262"]
-                    if "setup_completed" in import_target:
-                        updates["setup_completed"] = import_target["setup_completed"]
-                    result = self.config_manager.update_and_save(
-                        updates=updates,
-                        live_update=True,
-                        live_update_sections=updated_sections,
-                    )
-                    if not result.get("saved"):
-                        cherrypy.response.status = 500
-                        return {
-                            "success": False,
-                            "saved": False,
-                            "error": result.get(
-                                "error", "Failed to save imported MCP configuration"
-                            ),
-                        }
-                    saved = True
-                else:
-                    # Preserve pre-existing legacy import persistence behavior,
-                    # live-reloading under the lock so the reload applies this
-                    # import in order with other writers.
-                    self.config_manager.update_and_save(
-                        updates={},  # Already applied above
-                        live_update=True,
-                        live_update_sections=updated_sections,
-                    )
-                    saved = self.config_manager.save_to_file()
+                updates = {section: import_target.get(section) for section in updated_sections}
+                if "sx1262" in updates:
+                    updates["sx1262"] = imported_config["sx1262"]
+                if "setup_completed" in import_target:
+                    updates["setup_completed"] = import_target["setup_completed"]
+                result = self.config_manager.update_and_save(
+                    updates=updates, live_update=True, live_update_sections=updated_sections
+                )
+                if not result.get("saved"):
+                    cherrypy.response.status = 500
+                    return {
+                        "success": False,
+                        "saved": False,
+                        "error": result.get(
+                            "error", "Failed to securely save imported configuration"
+                        ),
+                    }
+                saved = True
 
             return {
                 "success": True,

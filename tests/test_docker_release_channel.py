@@ -5,6 +5,7 @@ from pathlib import Path
 import subprocess
 import tempfile
 import unittest
+from unittest.mock import patch
 
 
 SCRIPT = Path(__file__).resolve().parents[1] / "scripts/docker-release-channel.sh"
@@ -12,6 +13,18 @@ SCRIPT = Path(__file__).resolve().parents[1] / "scripts/docker-release-channel.s
 
 class ReleaseChannelTests(unittest.TestCase):
     def setUp(self):
+        local_variables = subprocess.check_output(
+            ["git", "rev-parse", "--local-env-vars"], text=True
+        ).splitlines()
+        self.environment = {
+            key: value for key, value in os.environ.items() if key not in local_variables
+        }
+        self.environment.update(
+            GIT_AUTHOR_NAME="Test",
+            GIT_AUTHOR_EMAIL="test@example.invalid",
+            GIT_COMMITTER_NAME="Test",
+            GIT_COMMITTER_EMAIL="test@example.invalid",
+        )
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
@@ -26,7 +39,12 @@ class ReleaseChannelTests(unittest.TestCase):
 
     def git(self, *args):
         return subprocess.run(
-            ["git", *args], cwd=self.repo, check=True, capture_output=True, text=True
+            ["git", *args],
+            cwd=self.repo,
+            env=self.environment,
+            check=True,
+            capture_output=True,
+            text=True,
         ).stdout.strip()
 
     def run_guard(self, ref, version, channel=None):
@@ -36,7 +54,7 @@ class ReleaseChannelTests(unittest.TestCase):
             ["bash", str(SCRIPT)],
             cwd=self.repo,
             env={
-                **os.environ,
+                **self.environment,
                 "GITHUB_REF": ref,
                 "PACKAGE_VERSION": version,
                 "GITHUB_OUTPUT": str(output),
@@ -53,6 +71,25 @@ class ReleaseChannelTests(unittest.TestCase):
 
     def test_release_tag(self):
         self.run_guard("refs/tags/1.2.3", "1.2.3", "main")
+
+    def test_fixture_preserves_the_invoking_commit_index(self):
+        index = self.root / "invoking-index"
+        index.write_bytes(b"outer-index-must-not-change")
+        with patch.dict(
+            os.environ,
+            {
+                "GIT_DIR": str(self.repo / ".git"),
+                "GIT_WORK_TREE": str(self.repo),
+                "GIT_INDEX_FILE": str(index),
+            },
+        ):
+            fixture = ReleaseChannelTests("test_dev_unchanged")
+            try:
+                fixture.setUp()
+                fixture.test_dev_unchanged()
+            finally:
+                fixture.doCleanups()
+        self.assertEqual(index.read_bytes(), b"outer-index-must-not-change")
 
     def test_v_release_tag(self):
         self.git("tag", "v1.2.3")

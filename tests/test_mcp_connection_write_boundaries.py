@@ -26,6 +26,7 @@ def owner(tmp_path, monkeypatch):
             method="POST",
             path_info="/api/mcp/settings",
             json={"host": "127.0.0.2", "public_url": ""},
+            hooks=cherrypy._cprequest.HookMap(["before_finalize"]),
         ),
     )
     monkeypatch.setattr(cherrypy, "response", SimpleNamespace(status=200, headers={}))
