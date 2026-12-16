@@ -249,6 +249,93 @@ POLICY_GROUP_KINDS = {
 # ============================================================================
 
 
+class RadioLeaseAPIEndpoints:
+    """CherryPy nested app for /api/radio_lease/*.
+
+    Lends the LoRa chip to an out-of-process plugin: the mesh pauses and the
+    SPI/GPIO/CH341 handles are closed until the lease is released, expires or
+    the holder plugin is stopped. See ``repeater.web.radio_lease``.
+    """
+
+    def __init__(self, engine: RadioLeaseEngine, set_cors_headers: Optional[Callable] = None):
+        self.engine = engine
+        self._set_cors = set_cors_headers or (lambda: None)
+
+    def _require_post(self):
+        if cherrypy.request.method != "POST":
+            cherrypy.response.headers["Allow"] = "POST"
+            raise cherrypy.HTTPError(405, "Method not allowed. This endpoint requires POST.")
+
+    def _run(self, fn):
+        self._set_cors()
+        body = getattr(cherrypy.request, "json", None) or {}
+        if not isinstance(body, dict):
+            cherrypy.response.status = 400
+            return {"success": False, "error": "Request body must be a JSON object"}
+        try:
+            return {"success": True, "data": fn(body)}
+        except RadioLeaseError as exc:
+            cherrypy.response.status = exc.status
+            return {"success": False, "error": str(exc), "error_code": exc.code}
+        except Exception as exc:
+            logger.exception("Radio lease request failed")
+            cherrypy.response.status = 500
+            return {"success": False, "error": str(exc)}
+
+    @cherrypy.expose
+    @cherrypy.tools.json_out()
+    def index(self, **kwargs):
+        """GET /api/radio_lease: lease state and whether this radio can be lent."""
+        if cherrypy.request.method == "OPTIONS":
+            return ""
+        if cherrypy.request.method not in ("GET", "HEAD"):
+            raise cherrypy.HTTPError(405)
+        self._set_cors()
+        return {"success": True, "data": self.engine.status()}
+
+    @cherrypy.expose
+    @cherrypy.tools.json_out()
+    @cherrypy.tools.json_in(force=False)
+    def acquire(self, **kwargs):
+        """POST /api/radio_lease/acquire {holder, ttl_s, confirm_mesh_suspend}."""
+        if cherrypy.request.method == "OPTIONS":
+            return ""
+        self._require_post()
+        return self._run(
+            lambda body: self.engine.acquire(
+                body.get("holder"),
+                ttl_s=body.get("ttl_s", DEFAULT_TTL_S),
+                confirm_mesh_suspend=body.get("confirm_mesh_suspend", False),
+            )
+        )
+
+    @cherrypy.expose
+    @cherrypy.tools.json_out()
+    @cherrypy.tools.json_in(force=False)
+    def renew(self, **kwargs):
+        """POST /api/radio_lease/renew {lease_id, ttl_s}."""
+        if cherrypy.request.method == "OPTIONS":
+            return ""
+        self._require_post()
+        return self._run(
+            lambda body: self.engine.renew(
+                body.get("lease_id"), ttl_s=body.get("ttl_s", DEFAULT_TTL_S)
+            )
+        )
+
+    @cherrypy.expose
+    @cherrypy.tools.json_out()
+    @cherrypy.tools.json_in(force=False)
+    def release(self, **kwargs):
+        """POST /api/radio_lease/release {lease_id}; idempotent."""
+        if cherrypy.request.method == "OPTIONS":
+            return ""
+        self._require_post()
+        return self._run(
+            lambda body: self.engine.release(body.get("lease_id"), reason="released by holder")
+        )
+
+
 class APIEndpoints:
     # Serialize both provisioning routes across mounts in this process, from
     # authorization through persistence. Do not reuse ConfigManager's locks:
@@ -283,6 +370,8 @@ class APIEndpoints:
         self.radio_lease_engine = RadioLeaseEngine(
             daemon_instance, event_loop, busy_checks=[self._radio_busy_reason]
         )
+        # Nested /api/radio_lease/* routes.
+        self.radio_lease = RadioLeaseAPIEndpoints(self.radio_lease_engine, self._set_cors_headers)
 
         # Initialize ConfigManager for centralized config management
         from repeater.config_manager import ConfigManager
@@ -4847,53 +4936,6 @@ class APIEndpoints:
         except Exception as e:
             logger.error(f"Error getting LBT diagnostics: {e}")
             return self._error(e)
-
-    @cherrypy.expose
-    @cherrypy.tools.json_out()
-    @cherrypy.tools.json_in(force=False)
-    def radio_lease(self, action=None, *extra, **kwargs):
-        """GET /api/radio_lease and POST /api/radio_lease/{acquire,renew,release}.
-
-        Lends the LoRa chip to an out-of-process plugin: the mesh pauses and the
-        SPI/GPIO/CH341 handles are closed until the lease is released, expires
-        or the holder plugin is stopped.
-        """
-        if cherrypy.request.method == "OPTIONS":
-            return ""
-        self._set_cors_headers()
-        engine = self.radio_lease_engine
-        if extra:
-            raise cherrypy.HTTPError(404)
-        if action is None:
-            if cherrypy.request.method not in ("GET", "HEAD"):
-                raise cherrypy.HTTPError(405)
-            return self._success(engine.status())
-        if action not in ("acquire", "renew", "release"):
-            raise cherrypy.HTTPError(404)
-        self._require_post()
-        body = getattr(cherrypy.request, "json", None) or {}
-        if not isinstance(body, dict):
-            cherrypy.response.status = 400
-            return self._error("Request body must be a JSON object")
-        try:
-            if action == "acquire":
-                data = engine.acquire(
-                    body.get("holder"),
-                    ttl_s=body.get("ttl_s", DEFAULT_TTL_S),
-                    confirm_mesh_suspend=body.get("confirm_mesh_suspend", False),
-                )
-            elif action == "renew":
-                data = engine.renew(body.get("lease_id"), ttl_s=body.get("ttl_s", DEFAULT_TTL_S))
-            else:
-                data = engine.release(body.get("lease_id"), reason="released by holder")
-            return self._success(data)
-        except RadioLeaseError as exc:
-            cherrypy.response.status = exc.status
-            return {"success": False, "error": str(exc), "error_code": exc.code}
-        except Exception as exc:
-            logger.exception("Radio lease %s failed", action)
-            cherrypy.response.status = 500
-            return self._error(exc)
 
     @cherrypy.expose
     @cherrypy.tools.json_out()

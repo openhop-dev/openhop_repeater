@@ -10,7 +10,7 @@ import pytest
 from repeater import radio_handover
 from repeater.config import NullRadio
 from repeater.radio_handover import LeasedRadio, RadioHandoverError
-from repeater.web.api_endpoints import APIEndpoints
+from repeater.web.api_endpoints import APIEndpoints, RadioLeaseAPIEndpoints
 from repeater.web.plugin_endpoints import PluginAPIEndpoints
 from repeater.web.radio_lease import (
     MAX_TTL_S,
@@ -618,12 +618,13 @@ def _api(loop, daemon=None, clock=None):
         clock=clock or Clock(),
         watchdog_interval=3600,
     )
+    api.radio_lease = RadioLeaseAPIEndpoints(api.radio_lease_engine)
     return api
 
 
 def test_get_radio_lease_reports_support(loop, cherrypy_ctx):
     api = _api(loop)
-    result = api.radio_lease()
+    result = api.radio_lease.index()
     assert result["success"] is True
     assert result["data"]["supported"] is True
     assert result["data"]["state"] == "idle"
@@ -636,7 +637,7 @@ def test_plugin_client_request_shape_round_trip(loop, cherrypy_ctx):
 
     request.method = "POST"
     request.json = {"holder": "gdfu.updater", "ttl_s": 120, "confirm_mesh_suspend": True}
-    acquired = api.radio_lease("acquire")
+    acquired = api.radio_lease.acquire()
     assert response.status == 200
     assert acquired["success"] is True
     lease = acquired["data"]
@@ -646,15 +647,15 @@ def test_plugin_client_request_shape_round_trip(loop, cherrypy_ctx):
 
     request.method = "GET"
     request.json = {}
-    status = api.radio_lease()["data"]
+    status = api.radio_lease.index()["data"]
     assert status["state"] == "leased" and status["holder"] == "gdfu.updater"
 
     request.method = "POST"
     request.json = {"lease_id": lease["lease_id"], "ttl_s": 120}
-    assert api.radio_lease("renew")["success"] is True
+    assert api.radio_lease.renew()["success"] is True
 
     request.json = {"lease_id": lease["lease_id"]}
-    released = api.radio_lease("release")
+    released = api.radio_lease.release()
     assert released["success"] is True
     assert released["data"]["released"] is True
     assert api.daemon_instance.radio_status == "ok"
@@ -666,7 +667,7 @@ def test_acquire_without_confirmation_is_400(loop, cherrypy_ctx):
     api = _api(loop)
     request.method = "POST"
     request.json = {"holder": "gdfu.updater", "ttl_s": 120}
-    result = api.radio_lease("acquire")
+    result = api.radio_lease.acquire()
     assert response.status == 400
     assert result["success"] is False
     assert result["error_code"] == "confirmation_required"
@@ -678,7 +679,7 @@ def test_acquire_refused_while_cad_calibration_runs(loop, cherrypy_ctx):
     api.cad_calibration.running = True
     request.method = "POST"
     request.json = {"holder": "gdfu.updater", "confirm_mesh_suspend": True}
-    result = api.radio_lease("acquire")
+    result = api.radio_lease.acquire()
     assert response.status == 409
     assert result["error_code"] == "radio_busy"
     assert "CAD calibration" in result["error"]
@@ -690,7 +691,7 @@ def test_acquire_refused_while_spectrum_sweep_runs(loop, cherrypy_ctx):
     api.spectrum_sweep = SimpleNamespace(running=True)
     request.method = "POST"
     request.json = {"holder": "gdfu.updater", "confirm_mesh_suspend": True}
-    result = api.radio_lease("acquire")
+    result = api.radio_lease.acquire()
     assert response.status == 409
     assert "spectrum sweep" in result["error"]
     assert api.daemon_instance.calls == []
@@ -701,7 +702,7 @@ def test_http_renew_unknown_lease_is_404(loop, cherrypy_ctx):
     api = _api(loop)
     request.method = "POST"
     request.json = {"lease_id": "gone"}
-    result = api.radio_lease("renew")
+    result = api.radio_lease.renew()
     assert response.status == 404
     assert result["error_code"] == "lease_not_found"
 
@@ -711,22 +712,10 @@ def test_release_unknown_lease_succeeds(loop, cherrypy_ctx):
     api = _api(loop)
     request.method = "POST"
     request.json = {"lease_id": "gone"}
-    result = api.radio_lease("release")
+    result = api.radio_lease.release()
     assert response.status == 200
     assert result["success"] is True
     assert result["data"]["released"] is False
-
-
-def test_unknown_action_is_404(loop, cherrypy_ctx):
-    request, _ = cherrypy_ctx
-    api = _api(loop)
-    request.method = "POST"
-    with pytest.raises(cherrypy.HTTPError) as err:
-        api.radio_lease("steal")
-    assert err.value.status == 404
-    with pytest.raises(cherrypy.HTTPError) as err:
-        api.radio_lease("acquire", "extra")
-    assert err.value.status == 404
 
 
 def test_wrong_methods_are_405(loop, cherrypy_ctx):
@@ -734,12 +723,13 @@ def test_wrong_methods_are_405(loop, cherrypy_ctx):
     api = _api(loop)
     request.method = "POST"
     with pytest.raises(cherrypy.HTTPError) as err:
-        api.radio_lease()
+        api.radio_lease.index()
     assert err.value.status == 405
     request.method = "GET"
-    with pytest.raises(cherrypy.HTTPError) as err:
-        api.radio_lease("acquire")
-    assert err.value.status == 405
+    for route in ("acquire", "renew", "release"):
+        with pytest.raises(cherrypy.HTTPError) as err:
+            getattr(api.radio_lease, route)()
+        assert err.value.status == 405
 
 
 def test_cad_calibration_refused_while_radio_is_lent(loop, cherrypy_ctx):
@@ -842,3 +832,5 @@ def test_api_endpoints_wire_engine_and_plugin_hook(loop):
     )
     assert isinstance(api.radio_lease_engine, RadioLeaseEngine)
     assert api.plugins.on_plugin_stopped == api.radio_lease_engine.release_holder
+    assert isinstance(api.radio_lease, RadioLeaseAPIEndpoints)
+    assert api.radio_lease.engine is api.radio_lease_engine
