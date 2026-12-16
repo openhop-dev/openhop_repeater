@@ -1,0 +1,361 @@
+"""Hand the physical LoRa radio to another process and take it back.
+
+Plugins run out of process, so they cannot share the repeater's SX1262. This
+module lets the repeater pause the mesh, close the SPI device, GPIO lines and
+CH341 handle so another process can open them, and later rebuild the radio
+with the normal factory. ``repeater.web.radio_lease`` decides *when*; this
+module only knows *how*.
+
+Both coroutines run on the daemon's event loop.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import copy
+import json
+import logging
+import os
+import re
+import stat
+import tempfile
+import threading
+import time
+from typing import Any
+
+from repeater.config import NullRadio, get_radio_for_board, resolve_storage_dir
+
+logger = logging.getLogger("RadioHandover")
+
+LEASABLE_RADIO_TYPES = frozenset({"sx1262", "sx1262_ch341"})
+
+# How long an in-flight transmission may take to finish before suspend gives up.
+DEFAULT_DRAIN_TIMEOUT_S = 5.0
+# Pause after cleanup() so the kernel has really released /dev/spidev* and the
+# gpiod line requests before another process tries to open them.
+DEFAULT_REOPEN_DELAY_S = 0.5
+
+
+def stop_managed_holder(config, config_path, holder):
+    from repeater.plugins.ipc import PluginIPCClient
+    from repeater.plugins.storage import resolve_plugin_socket_path
+
+    root = resolve_storage_dir(config, config_path=config_path)
+    client = PluginIPCClient(resolve_plugin_socket_path(config, storage_dir=root))
+    client.stop(holder)
+    status = client.status(holder)
+    return status.get("pid") is None and str(status.get("state")).upper() in (
+        "STOPPED",
+        "DISABLED",
+        "FAILED",
+    )
+
+
+class RadioLeaseStore:
+    def __init__(self, config, config_path):
+        self.path = resolve_storage_dir(config, config_path=config_path) / "radio-lease.json"
+
+    def read(self):
+        try:
+            fd = os.open(self.path, os.O_RDONLY | os.O_NOFOLLOW)
+        except FileNotFoundError:
+            return None
+        with os.fdopen(fd, "r", encoding="utf-8") as stream:
+            info = os.fstat(stream.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_size > 4096:
+                raise ValueError("Invalid radio lease checkpoint")
+            data = json.load(stream)
+        if (
+            type(data) is not dict
+            or set(data) != {"holder", "lease_id", "owner"}
+            or type(data["holder"]) is not str
+            or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,63}", data["holder"])
+            or type(data["lease_id"]) is not str
+            or not re.fullmatch(r"[0-9a-f]{32}", data["lease_id"])
+            or data["owner"] is not None
+            and type(data["owner"]) is not list
+        ):
+            raise ValueError("Invalid radio lease checkpoint")
+        return data
+
+    def write(self, holder, lease_id, owner):
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        fd, temporary = tempfile.mkstemp(prefix=".radio-lease-", dir=self.path.parent)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as stream:
+                json.dump({"holder": holder, "lease_id": lease_id, "owner": owner}, stream)
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(temporary, self.path)
+            self._sync_directory()
+        finally:
+            if os.path.exists(temporary):
+                os.unlink(temporary)
+
+    def clear(self):
+        try:
+            self.path.unlink()
+        except FileNotFoundError:
+            return
+        self._sync_directory()
+
+    def _sync_directory(self):
+        fd = os.open(self.path.parent, os.O_RDONLY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+
+    def recover(self, stop_holder):
+        record = self.read()
+        if record is not None:
+            if stop_holder(record["holder"]) is not True:
+                raise RuntimeError("Previous radio borrower has not confirmed stopping")
+            self.clear()
+
+
+class RadioHandoverError(RuntimeError):
+    """The radio could not be suspended; the repeater still owns it."""
+
+
+class LeasedRadio(NullRadio):
+    """Stand-in radio while the hardware is lent out: refuses to transmit."""
+
+    def __init__(self, holder: str = ""):
+        super().__init__()
+        self.holder = holder
+
+    async def send(self, data: bytes, *args, **kwargs):
+        raise RuntimeError(f"Radio is lent to {self.holder or 'a plugin'}; mesh traffic is paused")
+
+
+def radio_type_of(config: dict) -> str:
+    raw = (config or {}).get("radio_type")
+    return "none" if raw is None else str(raw).lower().strip()
+
+
+def leasable(config: dict) -> tuple[bool, str | None]:
+    """Whether this configuration's radio can be lent out, and why not."""
+    config = config or {}
+    if isinstance(config.get("radios"), list) and config.get("radios"):
+        return False, "multi-radio (radios:) setups cannot be lent out"
+    fabric = config.get("fabric")
+    if isinstance(fabric, dict) and fabric.get("use_fabric"):
+        return False, "RF Fabric setups cannot be lent out"
+    radio_type = radio_type_of(config)
+    if radio_type not in LEASABLE_RADIO_TYPES:
+        return False, (
+            f"radio_type '{radio_type}' cannot be lent out "
+            f"(supported: {', '.join(sorted(LEASABLE_RADIO_TYPES))})"
+        )
+    return True, None
+
+
+def hardware_block(config: dict) -> dict[str, Any]:
+    """The config sections another process needs to open the chip itself.
+
+    Same keys as ``config.yaml``; none of them is secret.
+    """
+    config = config or {}
+    radio_type = radio_type_of(config)
+    from repeater.radio_configuration import HARDWARE_FIELDS, RF_FIELDS
+
+    def selected(section, fields):
+        source = config.get(section) or {}
+        return {key: copy.deepcopy(source[key]) for key in fields if key in source}
+
+    block: dict[str, Any] = {
+        "radio_type": radio_type,
+        "sx1262": selected("sx1262", HARDWARE_FIELDS["sx1262"] | {"gdfu_max_tx_dbm"}),
+        "radio": selected("radio", RF_FIELDS),
+    }
+    if radio_type == "sx1262_ch341":
+        block["ch341"] = selected("ch341", HARDWARE_FIELDS["ch341"])
+    return block
+
+
+def _swap_radio(daemon, radio) -> None:
+    """Point every long-lived holder of the radio object at ``radio``."""
+    daemon.radio = radio
+    dispatcher = getattr(daemon, "dispatcher", None)
+    if dispatcher is not None:
+        dispatcher.radio = radio
+    helper = getattr(daemon, "protocol_request_helper", None)
+    if helper is not None and hasattr(helper, "radio"):
+        helper.radio = radio
+
+
+def _disarm_rx(dispatcher, radio) -> None:
+    if dispatcher is not None and hasattr(dispatcher, "_disarm_rx"):
+        dispatcher._disarm_rx()
+    elif radio is not None and hasattr(radio, "set_rx_callback"):
+        radio.set_rx_callback(None)
+
+
+def _arm_rx(dispatcher) -> None:
+    if dispatcher is None:
+        return
+    if not getattr(dispatcher, "_run_forever_active", True):
+        # Dispatcher stopped (shutdown in progress): run_forever re-arms on start.
+        return
+    if hasattr(dispatcher, "_arm_rx"):
+        dispatcher._arm_rx()
+    elif hasattr(dispatcher.radio, "set_rx_callback") and hasattr(
+        dispatcher, "_on_packet_received"
+    ):
+        dispatcher.radio.set_rx_callback(dispatcher._on_packet_received)
+
+
+def _release_hardware(radio, radio_type: str) -> None:
+    """Sleep the chip and close SPI / GPIO / CH341, as on shutdown."""
+    # Legacy native GPIO cleanup joins for only 2 s, although its IRQ poll can
+    # block for 30 s. A closed fd still held by poll keeps the line claimed.
+    manager = getattr(radio, "_gpio_manager", None)
+    workers = []
+    for kind in ("edge", "led"):
+        events = getattr(manager, f"_{kind}_stop_events", {})
+        threads = getattr(manager, f"_{kind}_threads", {})
+        if isinstance(events, dict) and isinstance(threads, dict):
+            for event in list(events.values()):
+                event.set()
+            workers.extend(threads.values())
+    deadline = time.monotonic() + 32
+    for worker in workers:
+        if worker is threading.current_thread():
+            raise RuntimeError("Cannot hand over from a GPIO worker")
+        worker.join(timeout=max(0, deadline - time.monotonic()))
+        if worker.is_alive():
+            raise RuntimeError("GPIO worker has not released its pin")
+    if hasattr(radio, "cleanup"):
+        # Native cleanup already sleeps the chip. Sleeping twice makes the
+        # second BUSY check wait for its full timeout while the chip is asleep.
+        radio.cleanup()
+    elif hasattr(radio, "sleep"):
+        radio.sleep()
+    if radio_type == "sx1262_ch341":
+        try:
+            from openhop_core.hardware.ch341.ch341_async import CH341Async
+
+            CH341Async.reset_instance()
+        except Exception as exc:  # pragma: no cover - hardware specific
+            raise RuntimeError("CH341 handle release was not confirmed") from exc
+
+
+async def _stop_radio_tasks(radio):
+    tasks = [getattr(radio, "_rx_irq_task", None), getattr(radio, "pending_configure", None)]
+    pending = [task for task in tasks if isinstance(task, asyncio.Future) and not task.done()]
+    for task in pending:
+        task.cancel()
+    if pending:
+        await asyncio.gather(*pending, return_exceptions=True)
+
+
+def _apply_cad_config(radio, config: dict) -> None:
+    cad = (config.get("radio") or {}).get("cad") or {}
+    if hasattr(radio, "set_custom_cad_thresholds"):
+        radio.set_custom_cad_thresholds(
+            peak=cad.get("peak_threshold", 23), min_val=cad.get("min_threshold", 11)
+        )
+    if hasattr(radio, "set_custom_cad_symbol_num"):
+        try:
+            symbol_num = int(cad.get("symbol_num", 2))
+        except (TypeError, ValueError):
+            symbol_num = 2
+        radio.set_custom_cad_symbol_num(symbol_num if symbol_num in {1, 2, 4, 8, 16} else 2)
+
+
+async def suspend_radio(
+    daemon,
+    holder: str = "",
+    drain_timeout: float = DEFAULT_DRAIN_TIMEOUT_S,
+    reopen_delay: float = DEFAULT_REOPEN_DELAY_S,
+) -> None:
+    """Pause the mesh and close the radio hardware.
+
+    Stops RX, waits (bounded) for an in-flight transmission, swaps in a
+    :class:`LeasedRadio` so later sends fail fast, then sleeps the chip and
+    calls ``cleanup()``. Raises :class:`RadioHandoverError` and leaves the
+    radio running if the TX path does not drain in time.
+    """
+    radio = daemon.radio
+    dispatcher = getattr(daemon, "dispatcher", None)
+    radio_type = radio_type_of(getattr(daemon, "config", {}))
+
+    _disarm_rx(dispatcher, radio)
+    tx_lock = getattr(dispatcher, "_tx_lock", None) if dispatcher is not None else None
+    if tx_lock is not None:
+        try:
+            await asyncio.wait_for(tx_lock.acquire(), timeout=drain_timeout)
+        except asyncio.TimeoutError:
+            _arm_rx(dispatcher)
+            raise RadioHandoverError(
+                f"a transmission did not finish within {drain_timeout:g} s"
+            ) from None
+    try:
+        daemon._leased_radio = radio
+        await _stop_radio_tasks(radio)
+        _swap_radio(daemon, LeasedRadio(holder))
+    finally:
+        if tx_lock is not None:
+            tx_lock.release()
+
+    daemon.radio_status = "leased"
+    await asyncio.to_thread(_release_hardware, radio, radio_type)
+    daemon._leased_radio = None
+    if reopen_delay > 0:
+        await asyncio.sleep(reopen_delay)
+    logger.info("Radio lent out to %s; mesh paused", holder or "a plugin")
+
+
+def _begin_native_radio(radio):
+    try:
+        if radio.begin() is False:
+            raise RuntimeError("Native radio initialization was not confirmed")
+    except SystemExit as exc:
+        # Older GPIO backends use sys.exit on a busy pin. Keep it in the
+        # recoverable lease operation, rather than terminating asyncio.run().
+        raise RuntimeError("Native GPIO initialization failed") from exc
+
+
+async def resume_radio(daemon) -> str:
+    """Rebuild the radio with the normal factory and restart RX.
+
+    Returns the new ``radio_status``: ``ok``, or ``degraded`` when set-up fails
+    (the repeater then keeps running radio-less, as at start-up).
+    """
+    config = getattr(daemon, "config", {}) or {}
+    dispatcher = getattr(daemon, "dispatcher", None)
+    try:
+        old_radio = getattr(daemon, "_leased_radio", None)
+        if old_radio is not None:
+            await _stop_radio_tasks(old_radio)
+            await asyncio.to_thread(_release_hardware, old_radio, radio_type_of(config))
+            daemon._leased_radio = None
+        # get_radio_for_board() calls begin(); it blocks on SPI resets, so run it
+        # off the loop. The RX IRQ task starts when the dispatcher re-arms below.
+        radio = await asyncio.to_thread(get_radio_for_board, config, initialize_native=False)
+        daemon._leased_radio = radio  # Includes partial post-factory initialization.
+        if hasattr(radio, "_initialized") and not radio._initialized:
+            await asyncio.to_thread(_begin_native_radio, radio)
+        if hasattr(radio, "set_event_loop"):
+            radio.set_event_loop(asyncio.get_running_loop())
+        _apply_cad_config(radio, config)
+        _swap_radio(daemon, radio)
+        _arm_rx(dispatcher)
+        daemon._leased_radio = None
+    except Exception as exc:
+        logger.error("Could not take the radio back: %s", exc)
+        _disarm_rx(dispatcher, getattr(daemon, "radio", None))
+        _swap_radio(daemon, NullRadio())
+        daemon.radio_status = "degraded"
+        daemon.radio_error = f"Radio set-up after lease failed: {exc}"
+        return daemon.radio_status
+
+    if isinstance(radio, NullRadio):
+        daemon.radio_status = "degraded"
+        daemon.radio_error = "Radio unavailable after lease"
+    else:
+        daemon.radio_status = "ok"
+        daemon.radio_error = None
+    logger.info("Radio back with the repeater (status: %s)", daemon.radio_status)
+    return daemon.radio_status

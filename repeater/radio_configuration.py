@@ -640,6 +640,15 @@ class RadioTopologyService:
         )
 
     def apply(self, operations, expected_revision, before_commit):
+        from repeater.web.radio_lease import RadioLeaseError, radio_operation
+
+        try:
+            with radio_operation(self.daemon):
+                return self._apply(operations, expected_revision, before_commit)
+        except RadioLeaseError as exc:
+            raise RadioConfigurationError(exc.code) from exc
+
+    def _apply(self, operations, expected_revision, before_commit):
         saved, raw = self._saved()
         if (
             type(expected_revision) is not str

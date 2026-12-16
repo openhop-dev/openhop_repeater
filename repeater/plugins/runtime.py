@@ -17,6 +17,8 @@ from enum import Enum
 from pathlib import Path
 from typing import Callable, Optional
 
+import psutil
+
 from .manifest import PluginManifest, read_archive_member, ui_subtree, validate_archive_limits
 from .storage import PluginPaths, PluginStorage, write_release_asset
 
@@ -694,6 +696,34 @@ class PluginRuntime:
             else:
                 handle.process.send_signal(sig)
 
+    @staticmethod
+    def _group_running(group):
+        if group is None:
+            return False
+        try:
+            os.killpg(group, 0)
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            return True
+        # Orphaned zombies may stay in the group but hold no hardware handles.
+        for process in psutil.process_iter():
+            try:
+                if os.getpgid(process.pid) == group and process.status() != psutil.STATUS_ZOMBIE:
+                    return True
+            except (ProcessLookupError, psutil.NoSuchProcess):
+                continue
+            except (PermissionError, psutil.AccessDenied):
+                return True
+        return False
+
+    def _wait_group_closed(self, handle):
+        deadline = time.monotonic() + PROCESS_KILL_TIMEOUT_SECONDS
+        while self._group_running(handle.process_group):
+            if time.monotonic() >= deadline:
+                raise RuntimeError(f"Plugin {handle.plugin_id} descendants have not stopped")
+            time.sleep(0.05)
+
     def _terminate_handle(self, handle: ProcessHandle) -> None:
         self._signal_handle(handle, signal.SIGTERM)
         deadline = time.monotonic() + self.stop_timeout
@@ -711,19 +741,24 @@ class PluginRuntime:
         self._signal_handle(handle, signal.SIGKILL)
         try:
             handle.process.wait(timeout=PROCESS_KILL_TIMEOUT_SECONDS)
-        except subprocess.TimeoutExpired:
-            logger.warning("Plugin %s did not reap after SIGKILL", handle.plugin_id)
+        except subprocess.TimeoutExpired as exc:
+            raise RuntimeError(f"Plugin {handle.plugin_id} did not stop after SIGKILL") from exc
+        if handle.process.poll() is None:
+            raise RuntimeError(f"Plugin {handle.plugin_id} is still running")
+        self._wait_group_closed(handle)
 
     def restart(self, plugin_id: str) -> PluginState:
         self.stop(plugin_id)
         return self.start(plugin_id)
 
     def _cleanup_handle(self, plugin_id: str) -> None:
-        handle = self._handles.pop(plugin_id, None)
+        handle = self._handles.get(plugin_id)
         if handle is None:
             return
         # Crash supervision also owns descendants left behind by an exited leader.
         self._signal_handle(handle, signal.SIGKILL)
+        self._wait_group_closed(handle)
+        self._handles.pop(plugin_id, None)
         try:
             if handle.process.poll() is not None:
                 self._exit_codes[plugin_id] = handle.process.returncode

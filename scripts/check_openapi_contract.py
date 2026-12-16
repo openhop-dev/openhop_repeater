@@ -247,6 +247,8 @@ def _collect_routes() -> dict[str, RouteInfo]:
         (WEB_DIR / "update_endpoints.py", "UpdateAPIEndpoints", ["/update"]),
         # Nested /api/mcp/* owner-only management; distinct from the agent listener.
         (WEB_DIR / "mcp_endpoints.py", "MCPAdminAPI", ["/mcp"]),
+        # Nested /api/radio_lease/* endpoints are described as /radio_lease/*.
+        (WEB_DIR / "api_endpoints.py", "RadioLeaseAPIEndpoints", ["/radio_lease"]),
         # Nested /api/plugins/* endpoints are described as /plugins/*.
         (WEB_DIR / "plugin_endpoints.py", "PluginAPIEndpoints", ["/plugins"]),
         # Auth top-level endpoints are mounted at /auth/*
