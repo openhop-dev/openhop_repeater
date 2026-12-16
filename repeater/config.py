@@ -791,7 +791,7 @@ def _checked_modem_sync_word(sync_word: int, board_config: dict, radio_type: str
     return sync_word
 
 
-def get_radio_for_board(board_config: dict):
+def get_radio_for_board(board_config: dict, *, initialize_native: bool = True):
     board_config = normalize_modem_config(board_config)
 
     @overload
@@ -938,7 +938,7 @@ def get_radio_for_board(board_config: dict):
             combined_config["gpio_manager"] = ch341_gpio
         radio = SX1262Radio(**combined_config)
 
-        if hasattr(radio, "_initialized") and not radio._initialized:
+        if initialize_native and hasattr(radio, "_initialized") and not radio._initialized:
             try:
                 radio.begin()
             except RuntimeError as e:

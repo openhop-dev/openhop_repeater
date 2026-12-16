@@ -14,6 +14,8 @@ from __future__ import annotations
 import asyncio
 import copy
 import logging
+import threading
+import time
 from typing import Any
 
 from repeater.config import NullRadio, get_radio_for_board
@@ -123,13 +125,30 @@ def _arm_rx(dispatcher) -> None:
 
 def _release_hardware(radio, radio_type: str) -> None:
     """Sleep the chip and close SPI / GPIO / CH341, as on shutdown."""
-    if hasattr(radio, "sleep"):
-        try:
-            radio.sleep()
-        except Exception:
-            logger.debug("Radio sleep before hand-over failed", exc_info=True)
+    # Legacy native GPIO cleanup joins for only 2 s, although its IRQ poll can
+    # block for 30 s. A closed fd still held by poll keeps the line claimed.
+    manager = getattr(radio, "_gpio_manager", None)
+    workers = []
+    for kind in ("edge", "led"):
+        events = getattr(manager, f"_{kind}_stop_events", {})
+        threads = getattr(manager, f"_{kind}_threads", {})
+        if isinstance(events, dict) and isinstance(threads, dict):
+            for event in list(events.values()):
+                event.set()
+            workers.extend(threads.values())
+    deadline = time.monotonic() + 32
+    for worker in workers:
+        if worker is threading.current_thread():
+            raise RuntimeError("Cannot hand over from a GPIO worker")
+        worker.join(timeout=max(0, deadline - time.monotonic()))
+        if worker.is_alive():
+            raise RuntimeError("GPIO worker has not released its pin")
     if hasattr(radio, "cleanup"):
+        # Native cleanup already sleeps the chip. Sleeping twice makes the
+        # second BUSY check wait for its full timeout while the chip is asleep.
         radio.cleanup()
+    elif hasattr(radio, "sleep"):
+        radio.sleep()
     if radio_type == "sx1262_ch341":
         try:
             from openhop_core.hardware.ch341.ch341_async import CH341Async
@@ -205,6 +224,16 @@ async def suspend_radio(
     logger.info("Radio lent out to %s; mesh paused", holder or "a plugin")
 
 
+def _begin_native_radio(radio):
+    try:
+        if radio.begin() is False:
+            raise RuntimeError("Native radio initialization was not confirmed")
+    except SystemExit as exc:
+        # Older GPIO backends use sys.exit on a busy pin. Keep it in the
+        # recoverable lease operation, rather than terminating asyncio.run().
+        raise RuntimeError("Native GPIO initialization failed") from exc
+
+
 async def resume_radio(daemon) -> str:
     """Rebuild the radio with the normal factory and restart RX.
 
@@ -221,8 +250,10 @@ async def resume_radio(daemon) -> str:
             daemon._leased_radio = None
         # get_radio_for_board() calls begin(); it blocks on SPI resets, so run it
         # off the loop. The RX IRQ task starts when the dispatcher re-arms below.
-        radio = await asyncio.to_thread(get_radio_for_board, config)
+        radio = await asyncio.to_thread(get_radio_for_board, config, initialize_native=False)
         daemon._leased_radio = radio  # Includes partial post-factory initialization.
+        if hasattr(radio, "_initialized") and not radio._initialized:
+            await asyncio.to_thread(_begin_native_radio, radio)
         if hasattr(radio, "set_event_loop"):
             radio.set_event_loop(asyncio.get_running_loop())
         _apply_cad_config(radio, config)

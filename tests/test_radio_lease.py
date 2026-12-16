@@ -503,7 +503,7 @@ async def test_suspend_stops_rx_swaps_radio_and_frees_hardware():
 
     await radio_handover.suspend_radio(daemon, holder="gdfu.updater", reopen_delay=0)
 
-    assert log == ["disarm", "sleep", "cleanup"]
+    assert log == ["disarm", "cleanup"]
     assert isinstance(daemon.radio, LeasedRadio)
     assert daemon.dispatcher.radio is daemon.radio
     assert daemon.protocol_request_helper.radio is daemon.radio
@@ -550,7 +550,7 @@ async def test_resume_rebuilds_radio_with_factory(monkeypatch):
     await radio_handover.suspend_radio(daemon, reopen_delay=0)
     built = []
 
-    def fake_factory(config):
+    def fake_factory(config, **kwargs):
         built.append(config)
         return FakeHwRadio(log)
 
@@ -574,7 +574,7 @@ async def test_resume_failure_leaves_repeater_degraded(monkeypatch):
     daemon, _, _ = _hw_daemon()
     await radio_handover.suspend_radio(daemon, reopen_delay=0)
 
-    def broken(config):
+    def broken(config, **kwargs):
         raise RuntimeError("Failed to initialize SX1262 radio: busy pin stuck")
 
     monkeypatch.setattr(radio_handover, "get_radio_for_board", broken)
@@ -1194,7 +1194,7 @@ async def test_partial_restore_is_closed_before_another_factory_open(monkeypatch
     partial.cleanup.side_effect = lambda: order.append("close partial")
     radios = iter([partial, replacement])
 
-    def factory(config):
+    def factory(config, **kwargs):
         order.append("open")
         return next(radios)
 
@@ -1249,3 +1249,50 @@ def test_stop_notification_fences_any_racing_replacement(loop):
     engine.release_holder("gdfu.updater")
     assert order == ["fence replacement"]
     engine.shutdown()
+
+
+def test_handover_joins_gpio_workers_before_closing_their_pins():
+    order = []
+    stop = threading.Event()
+
+    class Worker:
+        def join(self, timeout):
+            assert stop.is_set()
+            order.append("worker stopped")
+
+        def is_alive(self):
+            return False
+
+    manager = SimpleNamespace(_edge_stop_events={22: stop}, _edge_threads={22: Worker()})
+    radio = SimpleNamespace(
+        _gpio_manager=manager,
+        sleep=lambda: order.append("extra sleep"),
+        cleanup=lambda: order.append("pins closed"),
+    )
+    radio_handover._release_hardware(radio, "sx1262")
+    assert order == ["worker stopped", "pins closed"]
+
+
+@pytest.mark.asyncio
+async def test_native_initialization_system_exit_is_recoverable(monkeypatch):
+    from unittest.mock import Mock
+
+    partial = Mock(_initialized=False)
+    partial.begin.side_effect = SystemExit(1)
+    daemon = SimpleNamespace(config=SX1262_CONFIG, radio=LeasedRadio(), dispatcher=None)
+    monkeypatch.setattr(radio_handover, "get_radio_for_board", lambda config, **kwargs: partial)
+    assert await radio_handover.resume_radio(daemon) == "degraded"
+    assert daemon._leased_radio is partial
+
+
+def test_handover_refuses_cleanup_if_gpio_worker_still_running():
+    from unittest.mock import Mock
+
+    worker = SimpleNamespace(join=lambda timeout: None, is_alive=lambda: True)
+    radio = SimpleNamespace(
+        _gpio_manager=SimpleNamespace(_edge_threads={22: worker}, _edge_stop_events={}),
+        cleanup=Mock(),
+    )
+    with pytest.raises(RuntimeError, match="GPIO worker"):
+        radio_handover._release_hardware(radio, "sx1262")
+    radio.cleanup.assert_not_called()
