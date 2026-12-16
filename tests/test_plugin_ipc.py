@@ -20,6 +20,17 @@ from repeater.plugins.runtime import PluginRuntime
 from repeater.plugins.storage import PluginStorage
 
 
+@pytest.fixture(autouse=True)
+def fake_process_signals(monkeypatch):
+    # These tests inject FakeProc, so model signal delivery without touching OS groups.
+    monkeypatch.setattr(
+        PluginRuntime,
+        "_signal_handle",
+        staticmethod(lambda handle, sig: handle.process.send_signal(sig)),
+    )
+    monkeypatch.setattr(PluginRuntime, "_group_running", staticmethod(lambda group: False))
+
+
 class FakeProc:
     def __init__(self, pid=4242):
         self.pid = pid

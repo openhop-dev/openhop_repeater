@@ -8,6 +8,7 @@ import time
 from concurrent.futures import TimeoutError as FutureTimeoutError
 from contextlib import nullcontext
 from datetime import datetime, timezone
+from functools import wraps
 from pathlib import Path
 from threading import RLock
 from typing import Callable, Optional
@@ -65,6 +66,7 @@ from repeater.utils_packet import create_scoped_advert_packet, resolve_advert_lo
 from .auth.middleware import is_owner_session, require_auth
 from .auth_endpoints import AuthAPIEndpoints
 from .cad_calibration_engine import CADCalibrationEngine
+from .radio_lease import DEFAULT_TTL_S, RadioLeaseEngine, RadioLeaseError
 from .companion_endpoints import CompanionAPIEndpoints
 from .mcp_endpoints import MCPAdminAPI
 from .plugin_endpoints import PluginAPIEndpoints
@@ -163,6 +165,12 @@ POLICY_GROUP_KINDS = {
 # POST   /api/save_cad_settings {"peak": 127, "min_val": 64} - Save CAD settings
 # GET    /api/cad_calibration_stream - CAD calibration SSE stream
 
+# Radio Lease (lend the LoRa chip to a plugin; the mesh pauses meanwhile)
+# GET    /api/radio_lease - Lease state and whether this radio can be lent
+# POST   /api/radio_lease/acquire {"holder": "plugin.id", "ttl_s": 120, "confirm_mesh_suspend": true}
+# POST   /api/radio_lease/renew {"lease_id": "...", "ttl_s": 120}
+# POST   /api/radio_lease/release {"lease_id": "..."}
+
 # Adverts & Contacts
 # GET    /api/adverts_by_contact_type?contact_type=X&limit=100&hours=24 - Get adverts by contact type
 # GET    /api/advert?advert_id=123 - Get specific advert
@@ -257,6 +265,138 @@ POLICY_GROUP_KINDS = {
 # ============================================================================
 
 
+def _radio_exclusive(method):
+    @wraps(method)
+    def guarded(self, *args, **kwargs):
+        if cherrypy.request.method in ("POST", "PUT", "DELETE", "PATCH"):
+            try:
+                engine = getattr(self, "radio_lease_engine", None)
+                with (
+                    engine.radio_operation()
+                    if isinstance(engine, RadioLeaseEngine)
+                    else nullcontext()
+                ):
+                    return method(self, *args, **kwargs)
+            except RadioLeaseError as exc:
+                cherrypy.response.status = exc.status
+                return {"success": False, "error": str(exc), "error_code": exc.code}
+        return method(self, *args, **kwargs)
+
+    return guarded
+
+
+class RadioLeaseAPIEndpoints:
+    """CherryPy nested app for /api/radio_lease/*.
+
+    Lends the LoRa chip to an out-of-process plugin: the mesh pauses and the
+    SPI/GPIO/CH341 handles are closed until the lease is released, expires or
+    the holder plugin is stopped. See ``repeater.web.radio_lease``.
+    """
+
+    def __init__(self, engine: RadioLeaseEngine, set_cors_headers: Optional[Callable] = None):
+        self.engine = engine
+        self._set_cors = set_cors_headers or (lambda: None)
+
+    def _require_post(self):
+        if cherrypy.request.method != "POST":
+            cherrypy.response.headers["Allow"] = "POST"
+            raise cherrypy.HTTPError(405, "Method not allowed. This endpoint requires POST.")
+
+    @staticmethod
+    def _principal():
+        user = getattr(cherrypy.request, "user", None) or {}
+        if user.get("auth_type") == "api_token" and user.get("token_id") is not None:
+            return ("api_token", user["token_id"])
+        if user.get("auth_type") == "jwt":
+            return ("jwt", user.get("username"), user.get("client_id"))
+        raise cherrypy.HTTPError(401, "A header JWT or API key is required")
+
+    def _run(self, fn):
+        self._set_cors()
+        body = getattr(cherrypy.request, "json", None) or {}
+        if not isinstance(body, dict):
+            cherrypy.response.status = 400
+            return {"success": False, "error": "Request body must be a JSON object"}
+        try:
+            return {"success": True, "data": fn(body)}
+        except RadioLeaseError as exc:
+            cherrypy.response.status = exc.status
+            return {"success": False, "error": str(exc), "error_code": exc.code}
+        except Exception as exc:
+            logger.exception("Radio lease request failed")
+            cherrypy.response.status = 500
+            return {"success": False, "error": str(exc)}
+
+    @cherrypy.expose
+    @cherrypy.tools.json_out()
+    def index(self, **kwargs):
+        """GET /api/radio_lease: lease state and whether this radio can be lent."""
+        if cherrypy.request.method == "OPTIONS":
+            return ""
+        if cherrypy.request.method not in ("GET", "HEAD"):
+            raise cherrypy.HTTPError(405)
+        self._set_cors()
+        return {"success": True, "data": self.engine.status(owner=self._principal())}
+
+    @cherrypy.expose
+    @cherrypy.tools.json_out()
+    @cherrypy.tools.json_in(force=False)
+    def acquire(self, **kwargs):
+        """POST /api/radio_lease/acquire {holder, ttl_s, confirm_mesh_suspend}."""
+        if cherrypy.request.method == "OPTIONS":
+            return ""
+        self._require_post()
+        body = getattr(cherrypy.request, "json", None) or {}
+        if isinstance(body, dict) and body.get("protocol_version") != 2:
+            cherrypy.response.status = 409
+            return {
+                "success": False,
+                "error_code": "lease_protocol_required",
+                "error": "Update the plugin to radio lease protocol 2 before acquiring",
+            }
+        return self._run(
+            lambda body: self.engine.acquire(
+                body.get("holder"),
+                ttl_s=body.get("ttl_s", DEFAULT_TTL_S),
+                confirm_mesh_suspend=body.get("confirm_mesh_suspend", False),
+                owner=self._principal(),
+            )
+        )
+
+    @cherrypy.expose
+    @cherrypy.tools.json_out()
+    @cherrypy.tools.json_in(force=False)
+    def renew(self, **kwargs):
+        """POST /api/radio_lease/renew {lease_id, ttl_s}."""
+        if cherrypy.request.method == "OPTIONS":
+            return ""
+        self._require_post()
+        return self._run(
+            lambda body: self.engine.renew(
+                body.get("lease_id"),
+                ttl_s=body.get("ttl_s", DEFAULT_TTL_S),
+                owner=self._principal(),
+            )
+        )
+
+    @cherrypy.expose
+    @cherrypy.tools.json_out()
+    @cherrypy.tools.json_in(force=False)
+    def release(self, **kwargs):
+        """POST /api/radio_lease/release {lease_id}; idempotent."""
+        if cherrypy.request.method == "OPTIONS":
+            return ""
+        self._require_post()
+        return self._run(
+            lambda body: self.engine.release(
+                body.get("lease_id"),
+                reason="released by holder",
+                owner=self._principal(),
+                radio_closed=body.get("radio_closed") is True,
+            )
+        )
+
+
 class APIEndpoints:
     # Serialize both provisioning routes across mounts in this process, from
     # authorization through persistence. Do not reuse ConfigManager's locks:
@@ -288,6 +428,25 @@ class APIEndpoints:
         self._config_path = config_path or "/etc/openhop_repeater/config.yaml"
 
         self.cad_calibration = CADCalibrationEngine(daemon_instance, event_loop)
+        existing = getattr(daemon_instance, "radio_lease_engine", None)
+        new_engine = not isinstance(existing, RadioLeaseEngine)
+        if new_engine:
+            from repeater.radio_lease_store import RadioLeaseStore
+
+            store = getattr(daemon_instance, "_radio_lease_store", None)
+            existing = RadioLeaseEngine(
+                daemon_instance,
+                event_loop,
+                store=store if isinstance(store, RadioLeaseStore) else None,
+            )
+            if daemon_instance is not None:
+                daemon_instance.radio_lease_engine = existing
+        self.radio_lease_engine = existing
+        existing.busy_checks = [self._radio_busy_reason]
+        existing._stop_holder = self._stop_lease_holder
+        existing._validate_holder = self._validate_lease_holder
+        # Nested /api/radio_lease/* routes.
+        self.radio_lease = RadioLeaseAPIEndpoints(self.radio_lease_engine, self._set_cors_headers)
 
         # Initialize ConfigManager for centralized config management
         from repeater.config_manager import ConfigManager
@@ -309,6 +468,10 @@ class APIEndpoints:
 
         # Create nested plugins object for /api/plugins/* routes
         self.plugins = PluginAPIEndpoints(self.config, self._config_path)
+        # A plugin stopped through the API gives back any radio lease it holds.
+        self.plugins.on_plugin_stopped = self.radio_lease_engine.release_holder
+        if new_engine:
+            self.radio_lease_engine.recover_checkpoint()
 
         # Owner management is separate from the agent-facing MCP listener.
         self.mcp = MCPAdminAPI(self.config, self.config_manager, daemon_instance, self._config_path)
@@ -421,6 +584,47 @@ class APIEndpoints:
                 "error_code": "pending_radio_configuration",
                 "error": "Restart or restore the pending radio configuration before another radio edit.",
             }
+        return None
+
+    def _validate_lease_holder(self, holder):
+        try:
+            status = self.plugins._client_or_raise().status(holder)
+            return (
+                status.get("id") == holder
+                and str(status.get("state")).upper() == "RUNNING"
+                and type(status.get("pid")) is int
+                and status["pid"] > 1
+            )
+        except Exception as exc:
+            raise RadioLeaseError(
+                "Cannot confirm the managed plugin is running", 503, "plugin_manager_unavailable"
+            ) from exc
+
+    def _stop_lease_holder(self, holder):
+        try:
+            client = self.plugins._client_or_raise()
+            client.stop(holder)
+            status = client.status(holder)
+            return status.get("pid") is None and str(status.get("state")).upper() in (
+                "STOPPED",
+                "DISABLED",
+                "FAILED",
+            )
+        except Exception:
+            logger.warning("Could not confirm radio borrower stopped", exc_info=True)
+            return False
+
+    def _radio_busy_reason(self):
+        """Why the radio cannot be lent right now (another in-process user), or None."""
+        cad = getattr(self, "cad_calibration", None)
+        if cad is not None and getattr(cad, "running", False):
+            return "CAD calibration is running"
+        # Spectrum sweep engine, where present (not every build ships one).
+        sweep = getattr(self, "spectrum_sweep", None)
+        if sweep is not None and (
+            getattr(sweep, "running", False) or getattr(sweep, "active", False)
+        ):
+            return "a spectrum sweep is running"
         return None
 
     def _get_params(self, defaults):
@@ -2180,6 +2384,7 @@ class APIEndpoints:
     @cherrypy.expose
     @cherrypy.tools.json_out()
     @cherrypy.tools.json_in()
+    @_radio_exclusive
     def send_advert(self):
         # Enable CORS for this endpoint
         self._set_cors_headers()
@@ -2299,6 +2504,7 @@ class APIEndpoints:
     @cherrypy.expose
     @cherrypy.tools.json_out()
     @cherrypy.tools.json_in(force=False)
+    @_radio_exclusive
     def radio_frontend(self):
         """RF front-end controls of the default radio (KISS or OpenHop modem).
 
@@ -4893,6 +5099,7 @@ class APIEndpoints:
     @cherrypy.expose
     @cherrypy.tools.json_out()
     @cherrypy.tools.json_in()
+    @_radio_exclusive
     def cad_calibration_start(self):
 
         try:
@@ -4951,6 +5158,7 @@ class APIEndpoints:
     @cherrypy.expose
     @cherrypy.tools.json_out()
     @cherrypy.tools.json_in()
+    @_radio_exclusive
     def cad_manual_check(self):
 
         try:
@@ -5066,6 +5274,9 @@ class APIEndpoints:
                 }
 
             future = asyncio.run_coroutine_threadsafe(run_manual_checks(), self.event_loop)
+            engine = getattr(self, "radio_lease_engine", None)
+            if isinstance(engine, RadioLeaseEngine):
+                engine.track_radio_operation(future)
             timeout_seconds = max(2.0, (cad_timeout_seconds * samples) + 2.0)
             payload = future.result(timeout=timeout_seconds)
             return self._success(payload)
@@ -5081,6 +5292,7 @@ class APIEndpoints:
     @cherrypy.expose
     @cherrypy.tools.json_out()
     @cherrypy.tools.json_in()
+    @_radio_exclusive
     def save_cad_settings(self):
         with _CONFIG_WRITE_LOCK:
             if cherrypy.request.method == "POST":
@@ -5177,6 +5389,7 @@ class APIEndpoints:
     @cherrypy.expose
     @cherrypy.tools.json_out()
     @cherrypy.tools.json_in()
+    @_radio_exclusive
     def update_radio_config(self):
         """Update radio and repeater configuration with live updates.
 
@@ -9115,6 +9328,7 @@ class APIEndpoints:
     @cherrypy.tools.json_out()
     @cherrypy.tools.json_in()
     @require_auth
+    @_radio_exclusive
     def cli(self):
         """Execute a CLI command on the running repeater.
         POST /api/cli {"command": "get name"}
@@ -9281,6 +9495,7 @@ class APIEndpoints:
     @cherrypy.expose
     @cherrypy.tools.json_out()
     @cherrypy.tools.json_in()
+    @_radio_exclusive
     def config_import(self):
         """Import a configuration JSON and apply it.
 

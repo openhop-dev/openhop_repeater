@@ -9,6 +9,7 @@ import sys
 import time
 import zipfile
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -18,6 +19,22 @@ from repeater.plugins import storage as storage_module
 from repeater.plugins.manifest import ManifestError, load_manifest_from_wheel, parse_manifest
 from repeater.plugins.runtime import PluginRuntime
 from repeater.plugins.storage import PluginStorage
+
+
+def test_stop_cannot_confirm_a_process_that_survives_sigkill(tmp_path, monkeypatch):
+    runtime = PluginRuntime(PluginStorage(tmp_path), stop_timeout=0)
+
+    def wait(**kwargs):
+        raise subprocess.TimeoutExpired("synthetic-plugin", 0)
+
+    handle = SimpleNamespace(
+        plugin_id="gdfu.updater",
+        process_group=None,
+        process=SimpleNamespace(poll=lambda: None, wait=wait),
+    )
+    monkeypatch.setattr(runtime, "_signal_handle", lambda *args: None)
+    with pytest.raises(RuntimeError):
+        runtime._terminate_handle(handle)
 
 
 def manifest_data(entry="ui/index.html"):
@@ -356,3 +373,21 @@ def test_stop_kills_term_ignoring_descendant_even_after_parent_exit(tmp_path, pa
             proc.kill()
             proc.wait(timeout=5)
         runtime.stop("openhop.demo")
+
+
+def test_stop_retains_handle_until_descendants_are_gone(tmp_path, monkeypatch):
+    runtime = PluginRuntime(PluginStorage(tmp_path), stop_timeout=0)
+    handle = SimpleNamespace(
+        plugin_id="gdfu.updater",
+        process_group=777777,
+        log_thread=None,
+        log_fp=SimpleNamespace(close=lambda: None),
+        process=SimpleNamespace(poll=lambda: 0, wait=lambda **kw: 0, returncode=0),
+    )
+    runtime._handles["gdfu.updater"] = handle
+    monkeypatch.setattr(runtime, "_signal_handle", lambda *args: None)
+    monkeypatch.setattr(runtime, "_group_running", lambda group: True, raising=False)
+    monkeypatch.setattr(runtime_module, "PROCESS_KILL_TIMEOUT_SECONDS", 0)
+    with pytest.raises(RuntimeError, match="descendants"):
+        runtime.stop("gdfu.updater")
+    assert runtime._handles["gdfu.updater"] is handle
