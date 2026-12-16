@@ -74,13 +74,50 @@ def normalize_version(tag_or_version: str) -> str:
     return value
 
 
-def _parse_version_key(version: str):
-    try:
-        from packaging.version import Version
+# X[.Y[.Z...]], then an optional pre-release (a/b/rc, with or without a separator and
+# number), an optional .devN, and an optional +local label. Enough of PEP 440 for plugin
+# release tags, without depending on `packaging` (not installed in the Docker image).
+_VERSION_RE = re.compile(
+    r"^(?P<release>\d+(?:\.\d+)*)"
+    r"(?:[-_.]?(?P<pre>a|alpha|b|beta|rc|c)[-_.]?(?P<pre_n>\d*))?"
+    r"(?:[-_.]?dev[-_.]?(?P<dev_n>\d*))?"
+    r"(?:\+(?P<local>[0-9A-Za-z.]+))?$",
+    re.IGNORECASE,
+)
+_PRE_RANK = {"a": 1, "alpha": 1, "b": 2, "beta": 2, "rc": 3, "c": 3}
 
-        return Version(normalize_version(version))
-    except Exception:
-        return normalize_version(version)
+
+def version_key(version: str) -> tuple:
+    """Sort key that orders release versions numerically (``2.10.0`` > ``2.9.0``).
+
+    Pre-releases sort below their release (``.dev`` < ``a`` < ``b`` < ``rc`` < final)
+    and a ``+local`` build above it, as pip does. A tag that isn't a version
+    (``edge``, ``latest``, ``nightly``) sorts below every version and is never
+    compared with one, so a list mixing them always sorts.
+    """
+    v = normalize_version(version)
+    m = _VERSION_RE.match(v)
+    if not m:
+        return (0, (), 0, 0, 0, 0, v.lower())
+    release = tuple(int(x) for x in m.group("release").split("."))
+    while len(release) > 1 and release[-1] == 0:
+        release = release[:-1]  # 2.10 == 2.10.0
+    pre = m.group("pre")
+    if pre:
+        rank, pre_n = _PRE_RANK[pre.lower()], int(m.group("pre_n") or 0)
+    elif m.group("dev_n") is not None:
+        rank, pre_n = 0, 0  # X.devN sorts before X.a1
+    else:
+        rank, pre_n = 4, 0  # final release
+    dev = m.group("dev_n")
+    dev_rank = (0, int(dev or 0)) if dev is not None else (1, 0)  # .devN before its base
+    local = 1 if m.group("local") else 0
+    return (1, release, rank, pre_n, dev_rank, local, "")
+
+
+def version_gt(left: str, right: str) -> bool:
+    """True when ``left`` is a newer version than ``right`` (see ``version_key``)."""
+    return version_key(left) > version_key(right)
 
 
 @dataclass(frozen=True)
@@ -169,7 +206,7 @@ class GitHubReleaseClient:
         releases = [self._parse_release(item) for item in raw if isinstance(item, dict)]
         # Keep drafts out of cache entirely
         releases = [r for r in releases if not r.draft]
-        releases.sort(key=lambda r: _parse_version_key(r.version), reverse=True)
+        releases.sort(key=lambda r: version_key(r.version), reverse=True)
         self._cache[repo] = (now, releases)
         return self._filter(releases, include_prereleases=include_prereleases)
 
