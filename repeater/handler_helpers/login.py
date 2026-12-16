@@ -105,7 +105,7 @@ class LoginHelper:
                 "guest_password": guest_password,
                 "allow_read_only": settings.get("allow_read_only", True),
                 # Firmware rooms have no read-only password.
-                "ro_password": None,
+                "ro_password": None,  # nosec B105 # unset credential
             }
         else:
             # Repeater uses security from repeater.security in config

@@ -2,7 +2,14 @@ import logging
 
 import cherrypy
 
+from .live import LiveAuthorization, protect_stream
+
 logger = logging.getLogger("HTTPServer")
+
+
+def _protect_live_response(kind, token):
+    # Authentication runs before CherryPy's encoding tool (priority 70).
+    protect_stream(LiveAuthorization(kind, token))
 
 
 def check_auth():
@@ -39,6 +46,7 @@ def check_auth():
         payload = jwt_handler.verify_jwt(token)
 
         if payload:
+            _protect_live_response("jwt", token)
             cherrypy.request.user = {
                 "username": payload.get("sub"),
                 "client_id": payload.get("client_id"),
@@ -53,6 +61,7 @@ def check_auth():
         payload = jwt_handler.verify_jwt(query_token)
 
         if payload:
+            _protect_live_response("jwt", query_token)
             cherrypy.request.user = {
                 "username": payload.get("sub"),
                 "client_id": payload.get("client_id"),
@@ -68,6 +77,7 @@ def check_auth():
         token_info = token_manager.verify_token(api_key)
 
         if token_info:
+            _protect_live_response("api_token", api_key)
             cherrypy.request.user = {
                 "token_id": token_info["id"],
                 "token_name": token_info["name"],

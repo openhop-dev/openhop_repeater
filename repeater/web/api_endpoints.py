@@ -6,6 +6,7 @@ import re
 import secrets
 import time
 from concurrent.futures import TimeoutError as FutureTimeoutError
+from contextlib import nullcontext
 from datetime import datetime, timezone
 from pathlib import Path
 from threading import RLock
@@ -1959,6 +1960,40 @@ class APIEndpoints:
     # ============================================================================
     # SYSTEM ENDPOINTS
     # ============================================================================
+
+    @cherrypy.expose
+    @cherrypy.tools.json_out()
+    @require_auth
+    def password_storage(self):
+        """Preview or commit local password hashing using current owner authority."""
+        from repeater.password_activation import (
+            enable_password_storage,
+            preflight_password_storage,
+        )
+
+        with _CONFIG_WRITE_LOCK:
+            handler = cherrypy.config.get("jwt_handler")
+            if (
+                not is_owner_session()
+                or not handler
+                or not handler.verify_jwt(cherrypy.request.headers["Authorization"][7:])
+            ):
+                return self._owner_session_required("enable password hashing")
+            if cherrypy.request.method == "GET":
+                return self._success(preflight_password_storage(self.config_manager))
+            if cherrypy.request.method != "POST":
+                raise cherrypy.HTTPError(405)
+            try:
+                body = json.loads(cherrypy.request.body.read(4097))
+            except (ValueError, UnicodeError):
+                body = None
+            if not isinstance(body, dict) or body.get("acknowledge_backups") is not True:
+                cherrypy.response.status = 400
+                return {"success": False, "error_code": "backup_acknowledgement_required"}
+            success, data = enable_password_storage(self.config_manager)
+            if not success:
+                cherrypy.response.status = 409
+            return {"success": success, "data": data}
 
     @cherrypy.expose
     @cherrypy.tools.json_out()
@@ -9094,22 +9129,31 @@ class APIEndpoints:
             command = data.get("command", "").strip()
             if not command:
                 return self._error("Missing 'command' field")
-            if self._cli_sets_admin_password(command) and not is_owner_session():
-                # Otherwise an API key could set the password and log in as owner.
-                return self._owner_session_required("change the admin password")
+            password_change = self._cli_sets_admin_password(command)
+            with _CONFIG_WRITE_LOCK if password_change else nullcontext():
+                if password_change:
+                    # Middleware admission can predate a password rotation.
+                    # Recheck current authority and hold it through the save.
+                    handler = cherrypy.config.get("jwt_handler")
+                    if (
+                        not is_owner_session()
+                        or not handler
+                        or not handler.verify_jwt(cherrypy.request.headers["Authorization"][7:])
+                    ):
+                        return self._owner_session_required("change the admin password")
 
-            if not self.daemon_instance or not hasattr(self.daemon_instance, "text_helper"):
-                return self._error("Repeater not initialized")
-            text_helper = self.daemon_instance.text_helper
-            if not text_helper or not hasattr(text_helper, "cli") or not text_helper.cli:
-                return self._error("CLI handler not available")
+                if not self.daemon_instance or not hasattr(self.daemon_instance, "text_helper"):
+                    return self._error("Repeater not initialized")
+                text_helper = self.daemon_instance.text_helper
+                if not text_helper or not hasattr(text_helper, "cli") or not text_helper.cli:
+                    return self._error("CLI handler not available")
 
-            reply = text_helper.cli.handle_command(
-                sender_pubkey=b"api-cli",
-                command=command,
-                is_admin=True,
-                local=True,
-            )
+                reply = text_helper.cli.handle_command(
+                    sender_pubkey=b"api-cli",
+                    command=command,
+                    is_admin=True,
+                    local=True,
+                )
             return self._success({"reply": reply})
         except cherrypy.HTTPError:
             raise

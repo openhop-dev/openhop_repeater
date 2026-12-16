@@ -39,22 +39,40 @@ def test_restricted_server_has_no_login_config_or_radio_endpoints():
             thread.join(3)
 
 
-def test_startup_failure_never_constructs_daemon(tmp_path, monkeypatch):
+@pytest.mark.parametrize(
+    "password_field,encoded_field,error_code",
+    [
+        ("admin_password", None, "invalid_password"),
+        ("guest_password", 4, "invalid_hash"),
+        ("guest_password", 5, "invalid_hash"),
+        ("ro_password", 4, "invalid_hash"),
+        ("ro_password", 5, "invalid_hash"),
+    ],
+)
+def test_startup_failure_never_constructs_daemon(
+    tmp_path, monkeypatch, password_field, encoded_field, error_code
+):
     import sys
     import yaml
     import repeater.main as main_module
     from repeater import password_recovery
+    from repeater.passwords import hash_password
+
+    security = {"hash_passwords": True, "admin_password": "test-admin"}
+    if encoded_field is None:
+        security[password_field] = "oversize-secret-password"
+    else:
+        record = hash_password("test-role")
+        parts = record["argon2id"].split("$")
+        parts[encoded_field] = parts[encoded_field][:-1] + "B"
+        record["argon2id"] = "$".join(parts)
+        security[password_field] = record
 
     path = tmp_path / "config.yaml"
     path.write_text(
         yaml.safe_dump(
             {
-                "repeater": {
-                    "security": {
-                        "hash_passwords": True,
-                        "admin_password": "oversize-secret-password",
-                    }
-                },
+                "repeater": {"security": security},
                 "http": {"enabled": True, "host": "127.0.0.1", "port": 0},
             }
         )
@@ -73,5 +91,5 @@ def test_startup_failure_never_constructs_daemon(tmp_path, monkeypatch):
     )
     monkeypatch.setattr(sys, "argv", ["openhop-repeater", "--config", str(path)])
     main_module.main()
-    assert seen == [({"enabled": True, "host": "127.0.0.1", "port": 0}, "invalid_password")]
+    assert seen == [({"enabled": True, "host": "127.0.0.1", "port": 0}, error_code)]
     assert path.read_bytes() == before

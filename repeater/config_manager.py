@@ -771,7 +771,9 @@ class ConfigManager:
             # Unreadable previous state is treated as a change, never as a match.
             saved = {}
         epoch = saved.get(CREDENTIAL_EPOCH_KEY)
-        if security.get("admin_password") != saved.get("admin_password"):
+        if security.get("admin_password") != saved.get("admin_password") or (
+            security.get("hash_passwords") is True and saved.get("hash_passwords") is not True
+        ):
             security[CREDENTIAL_EPOCH_KEY] = new_credential_epoch()
         elif type(epoch) is str and epoch:
             security[CREDENTIAL_EPOCH_KEY] = epoch

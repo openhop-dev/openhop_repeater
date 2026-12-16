@@ -70,6 +70,17 @@ def test_invalid_records_fail_closed_without_becoming_plaintext(change):
     assert not passwords.password_matches(record, record)
 
 
+@pytest.mark.parametrize("field", [4, 5], ids=["salt", "checksum"])
+def test_noncanonical_hash_encoding_is_rejected(field):
+    record = passwords.hash_password("test-password")
+    parts = record["argon2id"].split("$")
+    # B has nonzero unused trailing bits in both supported field lengths.
+    parts[field] = parts[field][:-1] + "B"
+    record["argon2id"] = "$".join(parts)
+    assert not passwords.is_password_hash(record)
+    assert not passwords.password_matches("test-password", record)
+
+
 def test_local_authentication_accepts_hashes_and_binds_sessions_to_rotations():
     security = {"admin_password": passwords.hash_password("test-password")}
     config = {"repeater": {"security": security}}

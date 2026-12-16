@@ -22,6 +22,8 @@ def _ws(query_string, api_key=None):
     ws.close = MagicMock()
     ws.send = MagicMock()
     ws._teardown = MagicMock()
+    # Mechanical send/teardown tests construct an already-admitted socket.
+    ws._authorization = SimpleNamespace(valid=lambda: True)
     return ws
 
 

@@ -6,9 +6,9 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 
 logger = logging.getLogger(__name__)
 _MESSAGES = {
-    "blank_admin_password": "An administrator password containing only whitespace cannot be migrated safely. Set a valid password locally, or clear it explicitly for first-run setup.",
-    "password_conflict": "Use different passwords for administrator, guest and read-only roles. Correct the indicated field locally.",
-    "invalid_password": "A configured password must be text, fit within 15 UTF-8 bytes and contain no NUL. Correct the indicated field locally.",
+    "blank_admin_password": "An administrator password containing only whitespace cannot be migrated safely. Set a valid password locally, or clear it explicitly for first-run setup.",  # nosec B105 # diagnostic text
+    "password_conflict": "Use different passwords for administrator, guest and read-only roles. Correct the indicated field locally.",  # nosec B105 # diagnostic text
+    "invalid_password": "A configured password must be text, fit within 15 UTF-8 bytes and contain no NUL. Correct the indicated field locally.",  # nosec B105 # diagnostic text
     "invalid_hash": "A configured password hash is invalid or uses unsupported parameters. Repair it locally using a supported verifier or a new compliant password.",
     "core_upgrade_required": "The installed OpenHop Core needs asynchronous login support. Upgrade Core before enabling hashed radio credentials.",
     "conflicting_credentials": "Inline and file-backed credentials disagree. Resolve the credential sources locally before restarting.",
