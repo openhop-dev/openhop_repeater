@@ -67,7 +67,7 @@ WORKDIR ${INSTALL_DIR}
 
 # Copy source
 COPY --chown=${USER}:${GROUP} repeater ./repeater
-COPY pyproject.toml .
+COPY pyproject.toml LICENSE ./
 COPY config.yaml.example .
 COPY radio-presets.json .
 COPY radio-settings.json .

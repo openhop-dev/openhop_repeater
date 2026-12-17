@@ -5,7 +5,7 @@ Maintainer: Rightup <rightup@pymc.dev>
 Build-Depends: debhelper-compat (= 13),
                dh-python,
                python3-all,
-               python3-setuptools,
+               python3-setuptools (>= 77.0.0),
                python3-setuptools-scm,
                python3-wheel,
                python3-pip,
