@@ -21,6 +21,7 @@ from .github_releases import (
     GitHubReleasesError,
     make_download_temp_dir,
     normalize_version,
+    version_gt,
 )
 from .manifest import ManifestError, load_manifest_from_wheel
 from .runtime import PluginRuntime, PluginState
@@ -475,13 +476,8 @@ class PluginManager:
         }
 
     def _version_gt(self, left: str, right: str) -> bool:
-        """Return True if left > right using packaging.version when available."""
-        try:
-            from packaging.version import Version
-
-            return Version(normalize_version(left)) > Version(normalize_version(right))
-        except Exception:
-            return normalize_version(left) > normalize_version(right)
+        """Return True if left is a newer version than right (compared numerically)."""
+        return version_gt(left, right)
 
     def _download_dir(self) -> Path:
         return self.storage.root / ".download"
