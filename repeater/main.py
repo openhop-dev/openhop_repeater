@@ -156,6 +156,9 @@ class RepeaterDaemon:
         self._stop_requested = False
         self.radio_status = "unknown"
         self.radio_error = None
+        # {"holder": ..., "expires_at": ...} while a plugin holds the radio
+        # (see repeater.web.radio_lease). A checkpoint fences borrowers on restart.
+        self.radio_lease = None
         self._periodic_advert_last_sent: dict[str, float] = {}
         self._periodic_advert_state_loaded = False
 
@@ -395,6 +398,14 @@ class RepeaterDaemon:
             )
             logger.info(f"Initializing radio hardware... (radio_type={radio_type})")
             try:
+                if getattr(self, "config_path", None):
+                    from repeater.radio_handover import RadioLeaseStore, stop_managed_holder
+
+                    self._radio_lease_store = RadioLeaseStore(self.config, self.config_path)
+                    await asyncio.to_thread(
+                        self._radio_lease_store.recover,
+                        lambda holder: stop_managed_holder(self.config, self.config_path, holder),
+                    )
                 self.radio, self.radio_stack_meta = build_radio_stack(self.config)
                 meta = getattr(self, "radio_stack_meta", {}) or {}
                 if meta.get("fabric"):
@@ -934,6 +945,18 @@ class RepeaterDaemon:
         Returning ``None`` lets Core use its generic protocol fallback.
         """
         return resolve_max_tx_power_dbm(self.radio, self._get_companion_radio_settings())
+
+    async def suspend_radio(self, holder: str = "") -> None:
+        """Pause the mesh and close the radio so another process can open it."""
+        from repeater.radio_handover import suspend_radio
+
+        await suspend_radio(self, holder=holder)
+
+    async def resume_radio(self) -> str:
+        """Rebuild the radio after a lease; returns the new radio_status."""
+        from repeater.radio_handover import resume_radio
+
+        return await resume_radio(self)
 
     async def _load_companion_identities(self) -> None:
         """Load companion identities from config and create CompanionBridge + frame server for each."""
@@ -1622,6 +1645,8 @@ class RepeaterDaemon:
 
         stats["password_storage"] = password_storage_status(self.config)
         stats["radio_status"] = self.radio_status
+        if self.radio_lease:
+            stats["radio_lease"] = dict(self.radio_lease)
         stats["mcp"] = self.mcp_service.health(details=True)
         stats["modem_disconnected"] = disconnected_modems(self.config, self.radio)
         if self.radio_error:
@@ -2209,6 +2234,9 @@ class RepeaterDaemon:
             return
         self._shutdown_started = True
         logger.info("Shutdown: stopping services and releasing hardware")
+        lease_engine = getattr(self, "radio_lease_engine", None)
+        if lease_engine is not None:
+            lease_engine.shutdown()
 
         if self.observer_polling is not None:
             await self._shutdown_step("observer polling", self.observer_polling.stop())

@@ -1002,7 +1002,30 @@ class ConfigManager:
             logger.error(f"Failed to refresh security for room '{name}': {e}")
             return False
 
-    def update_and_save(
+    def update_and_save(self, updates, live_update=True, live_update_sections=None):
+        # Keep config writers (including mesh CLI and MCP) out of a borrowed radio.
+        from repeater.web.radio_lease import RadioLeaseError, radio_operation
+
+        sections = set(updates) | set(live_update_sections or ())
+        try:
+            from contextlib import nullcontext
+
+            with (
+                radio_operation(self.daemon)
+                if sections.intersection(RADIO_CONFIG_KEYS)
+                else nullcontext()
+            ):
+                return self._update_and_save(updates, live_update, live_update_sections)
+        except RadioLeaseError as exc:
+            return {
+                "success": False,
+                "saved": False,
+                "live_updated": False,
+                "error": str(exc),
+                "error_code": exc.code,
+            }
+
+    def _update_and_save(
         self,
         updates: Dict[str, Any],
         live_update: bool = True,
