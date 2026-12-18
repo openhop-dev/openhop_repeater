@@ -34,6 +34,7 @@ from repeater.companion.utils import (
 )
 from repeater.config import (
     clear_other_enable_pin,
+    modem_tcp_token_status,
     normalize_radio_entry_enable_pins,
     resolve_storage_dir,
     validate_fabric_config,
@@ -2219,6 +2220,7 @@ class APIEndpoints:
                     stats["config"]["mqtt_brokers"]
                 )
             runtime_config = normalize_modem_config(self.config, warn=False)
+            stats["modem_tcp_token_status"] = modem_tcp_token_status(runtime_config)
             redact_modem_tokens_in_place(runtime_config)
             # Include active radio configuration in stats so UI can hydrate
             # directly from this endpoint without additional config fetches.
