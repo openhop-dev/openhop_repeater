@@ -21,6 +21,7 @@ import stat
 import tempfile
 import threading
 import time
+from dataclasses import dataclass
 from typing import Any
 
 from repeater.config import NullRadio, disconnected_modems, get_radio_for_board, resolve_storage_dir
@@ -136,13 +137,13 @@ def radio_type_of(config: dict) -> str:
 
 
 def leasable(config: dict) -> tuple[bool, str | None]:
-    """Whether this configuration's radio can be lent out, and why not."""
+    """Legacy whole-stack eligibility. Fabric requires a live endpoint reservation."""
     config = config or {}
     if isinstance(config.get("radios"), list) and config.get("radios"):
-        return False, "multi-radio (radios:) setups cannot be lent out"
+        return False, "multi-radio setups need live per-radio lease support"
     fabric = config.get("fabric")
     if isinstance(fabric, dict) and fabric.get("use_fabric"):
-        return False, "RF Fabric setups cannot be lent out"
+        return False, "RF Fabric needs live per-radio lease support"
     radio_type = radio_type_of(config)
     if radio_type not in LEASABLE_RADIO_TYPES:
         return False, (
@@ -214,10 +215,18 @@ def _arm_rx(dispatcher) -> None:
         dispatcher.radio.set_rx_callback(dispatcher._on_packet_received)
 
 
-def _release_hardware(radio, radio_type: str) -> None:
+def endpoint_bridge(radio):
+    """The adapter opened for this chip, never the registry's default device."""
+    return getattr(getattr(radio, "_spi_transport", None), "_ch341", None)
+
+
+def _release_hardware(radio, radio_type: str, *, scoped: bool = False) -> None:
     """Sleep the chip and close SPI / GPIO / CH341, as on shutdown."""
     # Legacy native GPIO cleanup joins for only 2 s, although its IRQ poll can
     # block for 30 s. A closed fd still held by poll keeps the line claimed.
+    bridge = endpoint_bridge(radio) if radio_type == "sx1262_ch341" else None
+    if scoped and radio_type == "sx1262_ch341" and bridge is None:
+        raise RuntimeError("No dedicated adapter for this radio")
     manager = getattr(radio, "_gpio_manager", None)
     workers = []
     for kind in ("edge", "led"):
@@ -240,7 +249,9 @@ def _release_hardware(radio, radio_type: str) -> None:
         radio.cleanup()
     elif hasattr(radio, "sleep"):
         radio.sleep()
-    if radio_type == "sx1262_ch341":
+    if bridge is not None:
+        bridge.close()  # drops just this adapter from the Core registry
+    elif radio_type == "sx1262_ch341":
         try:
             from openhop_core.hardware.ch341.ch341_async import CH341Async
 
@@ -279,6 +290,8 @@ async def suspend_radio(
     reopen_delay: float = DEFAULT_REOPEN_DELAY_S,
     *,
     gfsk_tx: bool = False,
+    target=None,
+    pause_all: bool = False,
 ) -> None:
     """Pause the mesh and lend exclusive radio access.
 
@@ -289,6 +302,9 @@ async def suspend_radio(
     calls ``cleanup()``. Raises :class:`RadioHandoverError` and leaves the
     radio running if the TX path does not drain in time.
     """
+    if target is not None:
+        await _borrow_endpoint(daemon, target, pause_all, gfsk_tx, drain_timeout, reopen_delay)
+        return
     radio = daemon.radio
     dispatcher = getattr(daemon, "dispatcher", None)
     radio_type = radio_type_of(getattr(daemon, "config", {}))
@@ -343,6 +359,9 @@ async def resume_radio(daemon) -> str:
     """
     config = getattr(daemon, "config", {}) or {}
     dispatcher = getattr(daemon, "dispatcher", None)
+    loan = getattr(daemon, "_fabric_loan", None)
+    if loan is not None:
+        return await _return_endpoint(daemon, loan)
     try:
         old_radio = getattr(daemon, "_leased_radio", None)
         receiver = getattr(daemon, "_modem_session", None)
@@ -390,3 +409,97 @@ async def resume_radio(daemon) -> str:
         daemon.radio_error = None
     logger.info("Radio back with the repeater (status: %s)", daemon.radio_status)
     return daemon.radio_status
+
+
+@dataclass(repr=False)
+class _EndpointLoan:
+    target: Any
+    token: object
+    radio: Any
+    rebuild: bool = False
+
+
+async def _borrow_endpoint(daemon, target, pause_all, gfsk_tx, drain_timeout, reopen_delay):
+    fabric = target.fabric
+    if (
+        getattr(daemon.radio, "fabric", None) is not fabric
+        or fabric.radios.get(target.radio_id) is not target.physical
+        or not target.describe(daemon.config)["supported"]
+    ):
+        raise RadioHandoverError("Radio selection changed")
+    try:
+        token = await asyncio.wait_for(
+            fabric.reserve_radio(target.radio_id, pause_all=pause_all), drain_timeout
+        )
+    except (asyncio.TimeoutError, RuntimeError, KeyError) as exc:
+        raise RadioHandoverError("Selected mesh traffic could not be drained") from exc
+    radio = target.physical
+    loan = daemon._fabric_loan = _EndpointLoan(target, token, radio)
+    if pause_all:
+        daemon.radio_status = "leased"
+    if radio_type_of(target.board) in MODEM_RADIO_TYPES:
+        opener = radio.open_gfsk_duplex if gfsk_tx else radio.open_gfsk_rx
+        daemon._modem_session = await opener()
+    else:
+        loan.rebuild = True
+        await _close_endpoint(loan)
+        if reopen_delay > 0:
+            await asyncio.sleep(reopen_delay)
+
+
+async def _close_endpoint(loan):
+    if loan.radio is None:
+        return
+    await _stop_radio_tasks(loan.radio)
+    await asyncio.to_thread(
+        _release_hardware, loan.radio, radio_type_of(loan.target.board), scoped=True
+    )
+    loan.radio = None
+
+
+async def _rebuild_endpoint(loan):
+    await _close_endpoint(loan)
+    board = loan.target.board
+    radio = loan.radio = await asyncio.to_thread(
+        get_radio_for_board, board, initialize_native=False
+    )
+    if isinstance(radio, NullRadio) or disconnected_modems(board, radio):
+        raise RuntimeError("Replacement is not connected")
+    if (
+        radio_type_of(board) not in MODEM_RADIO_TYPES
+        and hasattr(radio, "_initialized")
+        and not radio._initialized
+    ):
+        await asyncio.to_thread(_begin_native_radio, radio)
+    if hasattr(radio, "set_event_loop"):
+        radio.set_event_loop(asyncio.get_running_loop())
+    _apply_cad_config(radio, board)
+    loan.rebuild = False
+
+
+async def _return_endpoint(daemon, loan):
+    target = loan.target
+    try:
+        receiver = getattr(daemon, "_modem_session", None)
+        if receiver is not None:
+            try:
+                await receiver.close()
+            except Exception:
+                loan.rebuild = True
+                raise
+            finally:
+                daemon._modem_session = None
+        if (
+            loan.rebuild
+            or disconnected_modems(target.board, loan.radio)
+            or getattr(loan.radio, "_initialized", True) is False
+        ):
+            loan.rebuild = True
+            await _rebuild_endpoint(loan)
+        target.fabric.return_radio(loan.token, loan.radio)
+    except Exception:  # noqa: BLE001 - keep the reservation on any driver failure; omit private details
+        logger.error("Could not restore reserved fabric endpoint")
+        return "degraded"
+    daemon._fabric_loan = None
+    daemon.radio_status, daemon.radio_error = "ok", None
+    return "ok"

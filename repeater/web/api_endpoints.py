@@ -343,7 +343,7 @@ class RadioLeaseAPIEndpoints:
     @cherrypy.tools.json_out()
     @cherrypy.tools.json_in(force=False)
     def acquire(self, **kwargs):
-        """POST /api/radio_lease/acquire {holder, ttl_s, confirm_mesh_suspend}."""
+        """POST /api/radio_lease/acquire: select a single endpoint or a legacy radio."""
         if cherrypy.request.method == "OPTIONS":
             return ""
         self._require_post()
@@ -361,6 +361,8 @@ class RadioLeaseAPIEndpoints:
                 ttl_s=body.get("ttl_s", DEFAULT_TTL_S),
                 confirm_mesh_suspend=body.get("confirm_mesh_suspend", False),
                 gfsk_tx=body.get("gfsk_tx", False),
+                radio_id=body.get("radio_id"),
+                pause_all=body.get("pause_all", False),
                 owner=self._principal(),
             )
         )

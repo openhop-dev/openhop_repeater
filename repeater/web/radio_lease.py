@@ -32,6 +32,7 @@ from repeater.radio_handover import (
     leasable,
     radio_type_of,
 )
+from repeater.radio_selection import fabric_targets, modem_tx_policy
 
 logger = logging.getLogger("RadioLease")
 
@@ -93,6 +94,8 @@ class RadioLeaseEngine:
         self._store = store
         self._stopping = False
         self._radio_restored = False
+        self._target = None
+        self._pause_all = False
         self._watchdog_interval = watchdog_interval
         self._lock = threading.RLock()
         self._op_lock = threading.Lock()
@@ -141,6 +144,15 @@ class RadioLeaseEngine:
             return "this repeater cannot hand its radio over"
         if self.state == STATE_IDLE and getattr(self.daemon_instance, "radio_status", "ok") != "ok":
             return "the radio is not ready"
+        targets = fabric_targets(self.daemon_instance)
+        if targets is not None:
+            if not targets:
+                return "RF Fabric stack does not support per-radio reservations"
+            if self.state == STATE_IDLE and not any(
+                t.describe(self._config())["supported"] for t in targets.values()
+            ):
+                return "No supported radio is available in this fabric"
+            return None
         if self.state == STATE_IDLE and radio_type_of(self._config()) in MODEM_RADIO_TYPES:
             radio = getattr(self.daemon_instance, "radio", None)
             if disconnected_modems(self._config(), radio):
@@ -173,8 +185,17 @@ class RadioLeaseEngine:
             }
             if owner is not None and owner == self._owner:
                 data["lease_id"] = self.lease_id
-            if reason is None:
-                data["hardware"] = hardware_block(self._config())
+            targets = fabric_targets(self.daemon_instance)
+            if targets is not None:
+                data["requires_radio_id"] = True
+                data["radio_type"] = "fabric"
+                data["radios"] = [t.describe(self._config()) for t in targets.values()]
+                if self._target is not None:
+                    data.update(self._selection_view())
+            if reason is None and (targets is None or self._target is not None):
+                data["hardware"] = hardware_block(
+                    self._target.board if self._target else self._config()
+                )
                 if data["radio_type"] in MODEM_RADIO_TYPES:
                     data["gfsk_tx"] = self._duplex_active()
                     data["gfsk_tx_allowed"] = self._tx_allowed()
@@ -225,6 +246,8 @@ class RadioLeaseEngine:
             self.state = STATE_IDLE
             self.lease_id = self.holder = self.expires_at = self.acquired_at = None
             self._owner = self._deadline = None
+            self._target = None
+            self._pause_all = False
             self.last_error = None
             self._borrower_closed = False
         self._publish()
@@ -256,19 +279,49 @@ class RadioLeaseEngine:
         session = getattr(self.daemon_instance, "_modem_session", None)
         return self.state == STATE_LEASED and getattr(session, "duplex", False) is True
 
+    def _selection_view(self):
+        if self._target is None:
+            return {}
+        return {
+            "radio_id": self._target.radio_id,
+            "pause_all": self._pause_all,
+            "radio_type": radio_type_of(self._target.board),
+        }
+
     def _tx_allowed(self):
-        cfg = self._config()
-        mode = (cfg.get("repeater") or {}).get("mode", "forward")
-        if mode not in ("forward", "monitor"):
-            return False
-        kind = radio_type_of(cfg)
-        if kind == "modem_usb":
-            # Local device access belongs to Repeater, not the API caller.
-            return bool((cfg.get(kind) or {}).get("port"))
-        return kind == "modem_tcp" and bool((cfg.get(kind) or {}).get("token"))
+        return modem_tx_policy(
+            self._config(), self._target.board if self._target else self._config()
+        )
+
+    def _select_target(self, radio_id, pause_all):
+        if type(pause_all) is not bool:
+            raise RadioLeaseError("pause_all must be a boolean", 400, "invalid_pause_all")
+        if radio_id is not None and (not isinstance(radio_id, str) or not radio_id.strip()):
+            raise RadioLeaseError("Expected a non-empty radio ID", 400, "invalid_radio_id")
+        targets = fabric_targets(self.daemon_instance)
+        if targets is None:
+            if radio_id is not None:
+                raise RadioLeaseError("No such configured radio", 404, "unknown_radio")
+            return None
+        if radio_id is None:
+            raise RadioLeaseError("Choose a fabric radio by ID", 400, "radio_id_required")
+        if radio_id not in targets:
+            raise RadioLeaseError("No such configured radio", 404, "unknown_radio")
+        target = targets[radio_id]
+        if not target.describe(self._config())["supported"]:
+            raise RadioLeaseError("Selected radio is unavailable", code="unsupported_radio")
+        return target
 
     def acquire(
-        self, holder, ttl_s=DEFAULT_TTL_S, confirm_mesh_suspend=False, owner=None, *, gfsk_tx=False
+        self,
+        holder,
+        ttl_s=DEFAULT_TTL_S,
+        confirm_mesh_suspend=False,
+        owner=None,
+        *,
+        gfsk_tx=False,
+        radio_id=None,
+        pause_all=False,
     ):
         if type(gfsk_tx) is not bool:
             raise RadioLeaseError("gfsk_tx must be a boolean", 400, "invalid_gfsk_tx")
@@ -281,18 +334,23 @@ class RadioLeaseEngine:
         reason = self.unsupported_reason()
         if reason:
             raise RadioLeaseError(reason, code="unsupported_radio")
-        if radio_type_of(self._config()) in MODEM_RADIO_TYPES and (
-            holder != "gdfu.updater" or not owner or owner[0] != "api_token"
-        ):
-            raise RadioLeaseError(
-                "Modem lease requires a managed GDFU API token", 403, "invalid_holder"
-            )
         with self.radio_operation("lease_held"):
+            target = self._select_target(radio_id, pause_all)
+            board = target.board if target else self._config()
+            driver = target.physical if target else getattr(self.daemon_instance, "radio", None)
+            if radio_type_of(board) in MODEM_RADIO_TYPES and (
+                holder != "gdfu.updater" or not owner or owner[0] != "api_token"
+            ):
+                raise RadioLeaseError(
+                    "Modem lease requires a managed GDFU API token", 403, "invalid_holder"
+                )
             if gfsk_tx:
-                if not self._tx_allowed() or self._validate_holder is None:
+                if not modem_tx_policy(self._config(), board) or self._validate_holder is None:
                     raise RadioLeaseError("Modem TX is not allowed", 403, "gfsk_tx_denied")
-                if not callable(getattr(self.daemon_instance.radio, "open_gfsk_duplex", None)):
-                    raise RadioLeaseError("Core lacks GFSK TX support", code="unsupported_radio")
+                if not callable(getattr(driver, "open_gfsk_duplex", None)) or (
+                    target and target.describe(self._config())["gfsk_tx_capable"] is False
+                ):
+                    raise RadioLeaseError("Modem duplex is unavailable", code="unsupported_radio")
             for check in self.busy_checks:
                 busy = check()
                 if busy:
@@ -302,6 +360,8 @@ class RadioLeaseEngine:
                     "The holder must be a running managed plugin", code="invalid_holder"
                 )
             with self._lock:
+                self._target = target
+                self._pause_all = bool(target and (pause_all or len(target.fabric.radios) == 1))
                 self.state = STATE_ACQUIRING
                 self.holder, self._owner = holder, owner
                 self.lease_id = secrets.token_hex(16)
@@ -312,6 +372,8 @@ class RadioLeaseEngine:
                         self._store.write(holder, self.lease_id, owner)
                     except OSError as exc:
                         self.state = STATE_IDLE
+                        self._target = None
+                        self._pause_all = False
                         self.lease_id = self.holder = self._owner = None
                         raise RadioLeaseError(
                             "Could not checkpoint the radio lease", 503, "lease_checkpoint_error"
@@ -323,15 +385,18 @@ class RadioLeaseEngine:
 
     async def _acquire(self, holder, ttl, gfsk_tx):
         try:
+            selection = (
+                {"target": self._target, "pause_all": self._pause_all} if self._target else {}
+            )
             if gfsk_tx:
-                await self.daemon_instance.suspend_radio(holder=holder, gfsk_tx=True)
+                await self.daemon_instance.suspend_radio(holder=holder, gfsk_tx=True, **selection)
                 if (
                     getattr(getattr(self.daemon_instance, "_modem_session", None), "duplex", False)
                     is not True
                 ):
                     raise RuntimeError("Duplex borrow not confirmed")
             else:
-                await self.daemon_instance.suspend_radio(holder=holder)
+                await self.daemon_instance.suspend_radio(holder=holder, **selection)
         except RadioHandoverError as exc:
             self._radio_restored = True
             self._clear()  # Suspend guarantees the original radio is still running.
@@ -550,7 +615,8 @@ class RadioLeaseEngine:
             "expires_at": self.expires_at,
             "ttl_s": ttl,
             "radio_type": radio_type_of(self._config()),
-            "hardware": hardware_block(self._config()),
+            **self._selection_view(),
+            "hardware": hardware_block(self._target.board if self._target else self._config()),
             "protocol_version": 2,
         }
 
@@ -573,6 +639,7 @@ class RadioLeaseEngine:
                     "holder": self.holder,
                     "expires_at": self.expires_at,
                     "acquired_at": self.acquired_at,
+                    **self._selection_view(),
                     "error_code": self.last_error,
                 }
             )

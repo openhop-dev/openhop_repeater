@@ -1,15 +1,15 @@
-# GFSK packet leases on USB and TCP modems
+# GFSK packet leases and radio selection
 
-This is a **single-radio, experimental** extension to radio lease protocol 2.
+This is an experimental extension to radio lease protocol 2. Each lease owns one radio.
 Repeater keeps its configured USB serial handle or TCP socket. It does not expose
 credentials, an address, a serial port, raw commands or the session cookie.
-The mesh is paused for the full lease. The caller owns all application framing,
+Only the selected mesh endpoint pauses by default. The caller owns all application framing,
 target selection, ACK matching, retry decisions and update policy.
 
 ## Prerequisites
 
-- One `modem_usb` or `modem_tcp` radio, no `radios:` list or RF Fabric.
-  Use matching Core with `open_gfsk_rx()` and `open_gfsk_duplex()` on that
+- For a `modem_usb` or `modem_tcp` endpoint (standalone or in a fabric),
+  use matching Core with `open_gfsk_rx()` and `open_gfsk_duplex()` on that
   driver. Installing Repeater alone with an older Core is not enough.
 - Firmware with the matching GFSK extension (RF capability `0x10` RX, `0x30`
   RX and TX). The only preset is **3, 915 MHz**. Use suitable RF hardware,
@@ -28,7 +28,7 @@ target selection, ACK matching, retry decisions and update policy.
 | `modem_usb` | Brokered packet calls below. No port opening, serial settings or TCP token in the plugin. |
 | `modem_tcp` | Same packet calls; Repeater keeps the authenticated connection. |
 | `sx1262`, `sx1262_ch341` | Native handover: omit `gfsk_tx`; use the native SPI or CH341 driver after acquisition. Close the chip and adapter before release. |
-| KISS, multi-radio and RF fabric | No matching single-owner GFSK transport. Do not bypass the lease. |
+| KISS or disabled radio | No matching single-owner GFSK transport. Do not bypass the lease. |
 
 `modem_usb` speaks the openHop binary modem protocol. An SX1262 connected
 through a CH341 USB-to-SPI bridge is **not** a serial modem. Select the path
@@ -40,6 +40,54 @@ connection generation; never replay a command or resume a transfer on a
 reopened handle. Release, wait for a healthy radio and acquire a new lease.
 The modem may need to expire the old USB session first.
 
+## Radio selector for a plugin
+
+Read `GET /api/radio_lease` using the same principal as the acquisition.
+Check `success`, `data.protocol_version == 2`, `data.supported` and `data.state == "idle"`.
+
+- **Legacy standalone radio:** `requires_radio_id` is absent. Keep the old
+  flow, omit `radio_id` and use the top-level `radio_type` and `hardware`.
+- **RF Fabric / `radios:`:** `requires_radio_id` is true. While idle the
+  top-level `radio_type` is `fabric`, not a driver. Populate the picker from
+  `data.radios`, using the literal `radio_id` as the value. Show `radio_type`,
+  configured LoRa `frequency_hz` (may be null), and `is_default`. Disable
+  entries with `supported: false` and show `reason`. No token, serial path or
+  modem host is needed. This list describes the running stack, not pending edits.
+  Even a one-entry fabric needs its ID; select that ID automatically if desired.
+- Modem rows include `gfsk_rx_capable` and `gfsk_tx_capable` (cached, null
+  until known) and `gfsk_tx_allowed` (host policy and API availability).
+  A null flag is not proof of incompatibility. Do not enable TX on a known
+  RX-only entry or when TX is forbidden. Acquisition checks the actual link.
+  Native entries use direct handover; omit `gfsk_tx` even for native TX.
+
+Example request for a duplex modem in a fabric:
+
+```json
+{"protocol_version":2,"holder":"gdfu.updater","ttl_s":120,"confirm_mesh_suspend":true,"radio_id":"bench","pause_all":false,"gfsk_tx":true}
+```
+
+The server accepts one lease at a time. Missing, invalid or unknown selectors
+are rejected (`radio_id_required`, `invalid_radio_id`, `unknown_radio`); it
+never falls back to the default. Pass `pause_all: true` for a full mesh pause.
+This suspends **mesh RX delivery and TX**, not power to the other receivers.
+The effective `pause_all` is always true for a one-member fabric. With a
+selective pause, peers keep their existing routes. Warn before borrowing a
+default radio or a bridge leg: traffic selecting it is not redirected or queued
+by the fabric for later replay. Configuration writes remain serialized.
+
+Verify the acquired `data.radio_id`, `data.radio_type`, `data.hardware`,
+`data.pause_all` and, for a duplex modem, `data.gfsk_tx` before starting work.
+A successful renewal repeats the selection. Only send `radio_id` on acquisition;
+all subsequent operations use the owner-bound `lease_id`. To switch endpoints,
+finish and release before reacquiring. On `restore_failed`, wait for recovery;
+never open a replacement connection or fall back to a different radio.
+
+For `sx1262_ch341` use a dedicated adapter with an explicit serial number or
+USB bus/address in multi-radio configurations. Shared bridges are not lent.
+For a multi-chip modem, each ID must correspond to an independently addressable
+endpoint with the required firmware support. This API does not add a selector
+to a primary-only USB protocol or enable extra modem firmware targets.
+
 ## Calls
 
 All paths below are under `/api/radio_lease`. Send JSON. Success envelopes
@@ -47,8 +95,9 @@ are `{"success":true,"data":{...}}`. On failure, inspect HTTP status,
 `error_code` and `error`. Never log request bodies, payloads or lease identifiers.
 
 1. **GET** `/api/radio_lease`: require `supported`, `protocol_version: 2`,
-   `state: "idle"`, `radio_type` of `modem_usb` or `modem_tcp`, and
-   `hardware.gfsk_rx: {"preset":3,"frequency_hz":915000000}`.
+   `state: "idle"` and a `modem_usb` or `modem_tcp` endpoint for this path.
+   Check `hardware.gfsk_rx: {"preset":3,"frequency_hz":915000000}` on the
+   selected acquisition response (also available while idle for standalone).
    `gfsk_tx_allowed` describes host policy, **not** negotiated hardware support.
 2. **POST** `/acquire` with explicit mesh suspension confirmation:
 

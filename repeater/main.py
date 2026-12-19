@@ -945,11 +945,15 @@ class RepeaterDaemon:
         """
         return resolve_max_tx_power_dbm(self.radio, self._get_companion_radio_settings())
 
-    async def suspend_radio(self, holder: str = "", *, gfsk_tx: bool = False) -> None:
+    async def suspend_radio(
+        self, holder: str = "", *, gfsk_tx: bool = False, target=None, pause_all: bool = False
+    ) -> None:
         """Pause the mesh and lend a native radio or a brokered modem session."""
         from repeater.radio_handover import suspend_radio
 
-        await suspend_radio(self, holder=holder, gfsk_tx=gfsk_tx)
+        await suspend_radio(
+            self, holder=holder, gfsk_tx=gfsk_tx, target=target, pause_all=pause_all
+        )
 
     async def resume_radio(self) -> str:
         """Rebuild the radio after a lease; returns the new radio_status."""

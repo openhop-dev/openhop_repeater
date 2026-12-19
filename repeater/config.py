@@ -1829,6 +1829,24 @@ def _describe_radio_config(board_config: dict) -> str:
     return " ".join(parts)
 
 
+def _lease_board(board: dict) -> dict:
+    """Keep the applied endpoint, not editable settings, for private lease recovery."""
+    normalized = normalize_modem_config(board, warn=False)
+    kind = str(normalized.get("radio_type") or "none").strip().lower()
+    fields = ["radio"]
+    if kind in ("sx1262", "sx1262_ch341"):
+        fields.append("sx1262")
+        if kind == "sx1262_ch341":
+            fields.append("ch341")
+    elif kind in ("modem_tcp", "modem_usb"):
+        fields.append(kind)
+    return {
+        "radio_type": kind,
+        "_ch341_per_instance": True,
+        **{k: copy.deepcopy(normalized[k]) for k in fields if k in normalized},
+    }
+
+
 def build_radio_stack(config: dict):
     """Build single- or multi-radio stack for the repeater.
 
@@ -1874,6 +1892,7 @@ def build_radio_stack(config: dict):
 
         pairs = []
         profiles = []
+        applied_boards = {}
         for entry in radios_cfg:
             merged = _merge_radio_entry(config, entry)
             rid = merged.pop("_radio_id")
@@ -1881,12 +1900,15 @@ def build_radio_stack(config: dict):
                 logger.debug("Resolved radio %r: %s", rid, _describe_radio_config(merged))
             physical = get_radio_for_board(merged)
             pairs.append((physical, rid))
+            applied_boards[rid] = _lease_board(merged)
             profile = _radio_air_profile(merged, rid)
             if profile is not None:
                 profiles.append(profile)
 
         default_id = str(default_radio) if default_radio else pairs[0][1]
         radio = FabricRadio(radios=pairs, default_radio_id=default_id)
+        # Private only: meta is published and must not contain device settings.
+        radio._lease_boards = applied_boards
         _apply_fabric_tx_mode(radio.fabric, tx_mode)
 
         meta.update(
@@ -1915,6 +1937,7 @@ def build_radio_stack(config: dict):
             ) from exc
         rid = str(default_radio or "radio0")
         radio = FabricRadio(radio=physical, radio_id=rid, default_radio_id=rid)
+        radio._lease_boards = {rid: _lease_board(config)}
         _apply_fabric_tx_mode(radio.fabric, tx_mode)
         if single_profile is not None:
             single_profile = dict(single_profile, radio_id=rid)
