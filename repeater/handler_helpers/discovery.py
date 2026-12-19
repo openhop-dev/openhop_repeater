@@ -168,6 +168,11 @@ class DiscoveryHelper:
         self.control_handler.set_request_callback(self._on_discovery_request)
         logger.debug("Discovery handler initialized")
 
+    def in_progress(self) -> bool:
+        """Scheduled polling yields to active neighbour discovery."""
+        with self._sessions_lock:
+            return any(session["status"] == "running" for session in self._sessions.values())
+
     def create_session(
         self,
         *,

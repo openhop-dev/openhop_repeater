@@ -2293,6 +2293,54 @@ def test_gps_default_snapshot_does_not_expose_modem_credentials(cherrypy_ctx):
     assert "hunter2" not in repr(out)
 
 
+def test_mqtt_status_marks_only_the_live_polling_connection_for_the_owner(cherrypy_ctx):
+    from repeater.observer_polling.service import PollingService
+
+    request, _ = cherrypy_ctx
+    request.method = "GET"
+    request.user = {"auth_type": "jwt"}
+    request.headers = {"Authorization": "Bearer test-session"}
+    request.params = {}
+    api = _make_api()
+
+    def connection(name, neighbors):
+        return SimpleNamespace(
+            enabled=True,
+            broker={"name": name, "host": "shared.example"},
+            is_connected=lambda: True,
+            has_pending_reconnect=lambda: False,
+            format="letsmesh",
+            neighbors_enabled=neighbors,
+            sent={"messages": 0, "payload_bytes": 0},
+        )
+
+    first, second = connection("main", True), connection("other", False)
+    _attach_storage(api, SimpleNamespace(mqtt_handler=SimpleNamespace(connections=[first, second])))
+    poller = PollingService(api.daemon_instance)
+    api.daemon_instance.observer_polling = poller
+    poller.options.update(enabled=True, broker="")
+    poller.state = "waiting"
+    poller.slot = second
+
+    def rows():
+        return api.mqtt_status()["data"]["brokers"]
+
+    assert [(b["neighbors"], b["polling"]) for b in rows()] == [(True, False), (False, True)]
+    poller.slot = first
+    poller.state = "active"
+    assert [b["polling"] for b in rows()] == [True, False]
+    first.is_connected = lambda: False
+    assert not any(b["polling"] for b in rows())
+    first.is_connected = lambda: True
+    poller.slot = connection("main", True)  # Same name and host, different connection.
+    assert not any(b["polling"] for b in rows())
+    poller.slot = None
+    assert not any(b["polling"] for b in rows())
+    poller.slot = second
+    request.user = {"auth_type": "api_key"}
+    assert all("polling" not in b for b in rows())
+
+
 def test_check_pymc_console_and_mqtt_status_and_broker_presets(cherrypy_ctx):
     request, _ = cherrypy_ctx
     api = _make_api()

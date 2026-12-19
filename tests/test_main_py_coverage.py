@@ -220,7 +220,7 @@ async def test_raw_rx_and_duplicate_logging_hooks():
     daemon.repeater_handler = engine
 
     pkt = SimpleNamespace(_rssi=-77, _snr=1.5)
-    daemon._on_dispatcher_duplicate(pkt)
+    await daemon._on_dispatcher_duplicate(pkt)
     engine.record_duplicate.assert_called_once_with(pkt, rssi=-77, snr=1.5)
 
 

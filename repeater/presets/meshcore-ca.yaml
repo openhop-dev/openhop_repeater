@@ -5,10 +5,8 @@
 # protocol with the "letsmesh" format flavor, which today shares the
 # canonical MC2MQTT topic structure (meshcore/{IATA}/{PUBLIC_KEY}/...).
 #
-# Reference all MeshCore Canada endpoints with: brokers: [{preset: letsmesh}]
-#
-# Note: order matters for backward compatibility with the legacy
-# letsmesh.broker_index field. Index 0 is Europe, index 1 is US West.
+# Reference both MeshCore Canada brokers with: brokers: [{preset: meshcore-ca}]
+# Both endpoints are eligible for the same optional polling coordinator.
 #
 # Optional UI metadata. Consumed by the GET /api/broker_presets endpoint
 # so the React/Vue admin can render this preset in the "From Template"
@@ -16,6 +14,7 @@
 # never read by the runtime broker connection code.
 display_name: "MeshCore.CA"
 website: "https://meshcore.ca"
+polling_url: "https://live.meshcore.ca"
 brokers:
   - name: "MeshCore.CA Primary"
     enabled: true

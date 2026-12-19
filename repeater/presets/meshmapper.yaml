@@ -18,6 +18,8 @@
 # never read by the runtime broker connection code.
 display_name: "MeshMapper"
 website: "https://meshmapper.net"
+# Offered in the owner editor only. Adding the broker does not enable polling.
+polling_url: "https://analyzer.meshmapper.net/"
 brokers:
   - name: "MeshMapper"
     enabled: true

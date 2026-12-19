@@ -13,6 +13,8 @@
 # never read by the runtime broker connection code.
 display_name: "Meshat.se"
 website: "https://meshat.se"
+# Optional suggestion for the owner editor. Adding this broker never enables polling.
+polling_url: "https://beacon.meshat.se"
 brokers:
   - name: "Meshat.se"
     enabled: true
