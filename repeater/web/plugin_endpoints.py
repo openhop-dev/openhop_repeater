@@ -369,7 +369,7 @@ class PluginAPIEndpoints:
             yield event({"type": "connected", "id": plugin_id})
             cursor, last_state, quiet, stale = since, None, 0, None
             opened = clock()
-            while True:
+            while cherrypy.engine.state is not cherrypy.engine.states.STOPPING:
                 try:
                     snap = self._client_or_raise().progress(plugin_id, since=cursor)
                 except GeneratorExit:

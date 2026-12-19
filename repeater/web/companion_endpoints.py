@@ -243,6 +243,14 @@ class CompanionAPIEndpoints:
             data[k] = _to_json_safe(v)
         return data
 
+    def wake_event_streams(self):
+        with self._sse_lock:
+            for client in self._sse_clients:
+                try:
+                    client.put_nowait(None)
+                except queue.Full:
+                    pass  # Already readable. The loop checks STOPPING before its next wait.
+
     def _broadcast_sse(self, payload: dict):
         """Put *payload* into the queue of every SSE client of its companion."""
         with self._sse_lock:
@@ -819,13 +827,17 @@ class CompanionAPIEndpoints:
                 payload["companion_hash"] = companion_hash
                 yield f"data: {json.dumps(payload)}\n\n"
 
-                while True:
+                while cherrypy.engine.state is not cherrypy.engine.states.STOPPING:
+                    # Overflow removes the queue from both broadcast and shutdown.
+                    # Deliver its remaining events, then reconnect without another wait.
+                    if client_queue not in self._sse_clients and client_queue.empty():
+                        return
                     try:
                         item = client_queue.get(timeout=float(self._sse_keepalive_sec))
+                        if item is None:
+                            return
                         yield f"data: {json.dumps(item)}\n\n"
                     except queue.Empty:
-                        if client_queue not in self._sse_clients:
-                            return  # dropped for overflowing; ending lets the client reconnect
                         # Keep-alive comment frame keeps EventSource connected
                         # without allocating additional JSON payload objects.
                         yield ": keepalive\n\n"

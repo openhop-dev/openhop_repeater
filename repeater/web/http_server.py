@@ -186,6 +186,11 @@ class LogBuffer(logging.Handler):
             self._subscribers.append(subscriber)
         return subscriber
 
+    def wake_event_streams(self):
+        with self._lock:
+            for subscriber in self._subscribers:
+                subscriber.put_nowait(None)
+
     def unsubscribe(self, subscriber):
         with self._lock:
             self._subscribers = [item for item in self._subscribers if item is not subscriber]
@@ -862,13 +867,21 @@ class HTTPStatsServer:
             cherrypy.log.access_log.propagate = False
             cherrypy.log.error_log.setLevel(logging.ERROR)
 
+            # Wake blocked readers before CherryPy's ServerAdapter.stop (priority 25)
+            # joins the HTTP workers. New readers see STOPPING before they wait.
+            cherrypy.engine.subscribe("stop", self._wake_event_streams, priority=20)
             cherrypy.engine.start()
             server_url = "http://{}:{}".format(self.host, self.port)
             logger.info(f"HTTP stats server started on {server_url}")
 
         except Exception as e:
+            cherrypy.engine.unsubscribe("stop", self._wake_event_streams)
             logger.error(f"Failed to start HTTP server: {e}")
             raise
+
+    def _wake_event_streams(self):
+        _log_buffer.wake_event_streams()
+        self.app.api.companion.wake_event_streams()
 
     def stop(self):
         try:
@@ -877,7 +890,10 @@ class HTTPStatsServer:
                     shutdown_websocket()
                 except Exception as e:
                     logger.debug(f"WebSocket shutdown skipped/failed: {e}")
-            cherrypy.engine.exit()
+            try:
+                cherrypy.engine.exit()
+            finally:
+                cherrypy.engine.unsubscribe("stop", self._wake_event_streams)
             logger.info("HTTP stats server stopped")
         except Exception as e:
             logger.warning(f"Error stopping HTTP server: {e}")
