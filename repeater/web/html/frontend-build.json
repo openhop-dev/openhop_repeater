@@ -5,7 +5,7 @@
     "assets/ChartCard-CnMxPO1e.js": "78e95c376015d14339f8e5020aa28e2829af5fd010fe780b581f24323bc3b96d",
     "assets/Companions-Bvsf3Y_w.js": "cfc7cebe6f3e572766136f592c3eedb7273530f3bff6c79f5da00aff0f518911",
     "assets/Companions-CTuV7ZyL.css": "d2b3984008618376ecf15048464435a3c25ad46c12da0bf093eda52c0d0f0a3a",
-    "assets/Configuration-Dvp4AhlC.js": "cdd5ad0db0fae1d08903700eebd185c791d29e30c957c86884d5026ec7b1510b",
+    "assets/Configuration-BOIEeynl.js": "868580ffc8177a4c84305e7371775d0d221c0c8b24669215674574dee270c014",
     "assets/Configuration-qLDGdx-d.css": "7b8027b3330910d584915360d5ae553e292013ca857e958aa1dd9ddc2bf9fd90",
     "assets/ConfirmDialog-DnO9dWme.js": "187036f7edd16ed2ac9f720af1e1e218f6afd69cec4bcb41631d5fc444be0d46",
     "assets/CopyLabel-gQnqzaDA.js": "b5fae92c5e040ae4129776415aea3f101fb11a82cce2a8a075a491389f827f76",
@@ -83,12 +83,12 @@
     "assets/useNeighborLocale-BRShuICE.js": "4384e50bd8f9972664541477c3d4b54dd8da1e2bedf48843371444b68a190e0c",
     "assets/useScreenMessages-BT-FpWXI.js": "36dca4f8eca4bd6469cc92d4df5f99a86d4dd32331ae7c07223f388def505e42",
     "favicon.ico": "9f5d28377086cc6e7a5d51ca462f5aaa3dfc9ed95d2af2f57279b6f2da6be78f",
-    "importmap.json": "ebd30e057523272a09a6f177a4af007d508a22fb51d304b50372c2f46d47934e",
-    "index.html": "51e162eac6bb074a0750d60fd9edc5bc19cbb5fe603689e2658dbbe5e6592dcd"
+    "importmap.json": "7af21ada2a2d6420641e29ac4e7903c249d1d1241aa59b24796cd8acfaf7aec3",
+    "index.html": "ccfbd097862e37023db745128981a31f4fac12ba7fbbe176c940475d12615bc9"
   },
   "schema_version": 1,
   "source": {
-    "commit": "89b6d709992dc075b0350e16bb03d1482477b647",
+    "commit": "a0b405e2922336aa64ac0c114f628bd5d0e62466",
     "package_lock_sha256": "a7c1011065a3bae8cfdd92418b96b297783a7219dde352b91fcd626e0f336c15",
     "repository": "https://github.com/openhop-dev/openHop_RepeaterUI"
   }
