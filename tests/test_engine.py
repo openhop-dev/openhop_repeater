@@ -17,6 +17,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+import pytest_asyncio
 from openhop_core.node.dispatcher import Dispatcher
 from openhop_core.protocol import Packet, PacketBuilder
 from openhop_core.protocol.constants import (
@@ -2047,6 +2048,205 @@ class TestTxMode:
 # ===================================================================
 # 16. Airtime calculation correctness
 # ===================================================================
+
+
+class _CadFailureSPI:
+    """Fake wire boundary: real SDK framing, CAD IRQs and verified TX_DONE."""
+
+    def __init__(self):
+        self.radio = None
+        self.irq = 0
+        self.cad_errors_remaining = 1  # None means every CAD transfer fails.
+        self.fail_tx = False
+        self.cad_outcomes = []
+        self.tx_attempts = 0
+        self.tx_completions = 0
+        self.tx_times = []
+        self.opcodes = []
+
+    def _complete_irq(self, irq):
+        self.irq |= irq
+        if irq == 0x0001:
+            self.tx_completions += 1
+        self.radio._handle_interrupt()
+
+    def xfer2(self, data):
+        opcode = data[0]
+        self.opcodes.append(opcode)
+        if opcode == 0xC5:  # SetCad
+            if self.cad_errors_remaining is None or self.cad_errors_remaining > 0:
+                if self.cad_errors_remaining is not None:
+                    self.cad_errors_remaining -= 1
+                self.cad_outcomes.append("error")
+                raise OSError("synthetic CAD SPI failure")
+            self.cad_outcomes.append("clear")
+            asyncio.get_running_loop().call_soon(self._complete_irq, 0x0080)
+        elif opcode == 0x83:  # SetTx
+            self.tx_attempts += 1
+            self.tx_times.append(time.monotonic())
+            if self.fail_tx:
+                raise OSError("synthetic SetTx SPI failure")
+            asyncio.get_running_loop().call_soon(self._complete_irq, 0x0001)
+        elif opcode == 0x12:  # GetIrqStatus: RFU, status, high byte, low byte.
+            return [0, 0x24, self.irq >> 8, self.irq & 0xFF]
+        elif opcode == 0x02:  # ClearIrqStatus
+            self.irq &= ~((data[1] << 8) | data[2])
+        elif opcode == 0x11:  # GetPacketType
+            return [0, 0x24, 1]
+        elif opcode == 0xC0:  # GetStatus
+            return [0, 0x24]
+        return [0] * len(data)
+
+
+@pytest_asyncio.fixture
+async def cad_engine():
+    """Real Core radio/dispatcher and repeater; only hardware/storage are fake."""
+    from openhop_core.hardware.lora.LoRaRF.SX126x import SX126x
+    from openhop_core.hardware.sx1262_wrapper import SX1262Radio
+
+    from repeater.engine import RepeaterHandler
+
+    config = _make_config(
+        radio_type="sx1262",
+        radio={"frequency": 869618000, "bandwidth": 62500, "preamble_length": 32},
+        delays={"tx_delay_factor": 0.0, "direct_tx_delay_factor": 0.0},
+    )
+    gpio = SimpleNamespace(
+        _backend="periphery", read_pin=lambda pin: False, blink_led=lambda pin: None
+    )
+    spi = _CadFailureSPI()
+    radio = SX1262Radio(
+        **config["radio"],
+        gpio_manager=gpio,
+        spi_transport=spi,
+        busy_pin=-1,
+        irq_pin=-1,
+        txen_pin=-1,
+        rxen_pin=-1,
+        lbt_max_wait_seconds=0.1,
+        lbt_retry_interval_ms=10,
+    )
+    chip = SX126x()
+    chip.set_spi_transport(spi)
+    chip.set_gpio_manager(gpio)
+    chip._busy = chip._irq = chip._txen = chip._rxen = chip._wake = -1
+    chip._cs_define = -1
+    radio.lora = chip
+    radio._initialized = True
+    radio._interrupt_setup = True
+    radio._event_loop = asyncio.get_running_loop()
+    radio.RADIO_TIMING_DELAY = 0  # No hardware settling is needed at the fake boundary.
+    # The normal constructor enforces a longer production floor; keep the
+    # finite-budget integration checks short without replacing LBT itself.
+    radio.lbt_max_wait_seconds = 0.1
+    radio.lbt_retry_interval_ms = 10
+    spi.radio = radio
+    dispatcher = Dispatcher(radio, tx_delay=0)
+    with (
+        patch("repeater.engine.StorageCollector", return_value=None),
+        patch.object(RepeaterHandler, "_start_background_tasks"),
+    ):
+        engine = RepeaterHandler(config, dispatcher, LOCAL_HASH)
+    try:
+        yield engine, radio, spi
+    finally:
+        dispatcher._disarm_rx()
+        engine.cleanup()
+        radio.cleanup()
+        if radio._rx_irq_task is not None:
+            await asyncio.gather(radio._rx_irq_task, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+class TestCadFailureIntegration:
+    async def test_cad_error_retries_until_verified_clear_before_forwarding(
+        self, cad_engine, caplog
+    ):
+        engine, radio, spi = cad_engine
+        with caplog.at_level(logging.DEBUG, logger="SX1262_wrapper"):
+            assert await engine(_make_flood_packet(), {"rssi": -80, "snr": 4.0}) is True
+
+        assert spi.cad_outcomes == ["error", "clear"]
+        assert spi.tx_attempts == spi.tx_completions == 1
+        assert engine.forwarded_count == engine.sent_flood_count == 1
+        assert engine.rx_count == 1 and engine.dropped_count == 0
+        assert engine.airtime_mgr.total_airtime_ms > 0
+        assert engine.recent_packets[-1]["transmitted"] is True
+        assert engine.recent_packets[-1]["lbt_attempts"] >= 1
+        assert engine.recent_packets[-1]["lbt_backoff_delays_ms"]
+        assert engine.recent_packets[-1]["lbt_channel_busy"] is True
+        assert engine.dispatcher._flood_tx == 1
+        assert any("[LBT] Summary: outcome=clear" in r.message for r in caplog.records)
+        assert not radio._tx_lock.locked() and not engine._tx_lock.locked()
+        assert not radio._tx_buffer_busy
+
+    async def test_persistent_cad_errors_force_bounded_tx_without_claiming_clear(
+        self, cad_engine, caplog
+    ):
+        engine, radio, spi = cad_engine
+        spi.cad_errors_remaining = None
+        started = time.monotonic()
+        with caplog.at_level(logging.DEBUG, logger="SX1262_wrapper"):
+            assert (
+                await asyncio.wait_for(
+                    engine(_make_flood_packet(), {"rssi": -80, "snr": 4.0}), timeout=2
+                )
+                is True
+            )
+
+        assert len(spi.cad_outcomes) >= 2 and set(spi.cad_outcomes) == {"error"}
+        assert spi.tx_times[0] - started >= radio.lbt_max_wait_seconds
+        assert spi.tx_attempts == spi.tx_completions == 1
+        assert engine.forwarded_count == engine.sent_flood_count == 1
+        assert engine.airtime_mgr.total_airtime_ms > 0
+        assert engine.recent_packets[-1]["transmitted"] is True
+        assert engine.recent_packets[-1]["lbt_attempts"] >= 1
+        assert any("[LBT] Summary: outcome=forced" in r.message for r in caplog.records)
+        assert not any("[LBT] Summary: outcome=clear" in r.message for r in caplog.records)
+        assert engine.pending_tx_count == 0
+
+    async def test_forced_settx_failure_is_not_counted_sent_and_next_packet_recovers(
+        self, cad_engine, caplog
+    ):
+        engine, radio, spi = cad_engine
+        spi.cad_errors_remaining = None
+        spi.fail_tx = True
+        with caplog.at_level(logging.DEBUG, logger="SX1262_wrapper"):
+            assert (
+                await asyncio.wait_for(
+                    engine(_make_flood_packet(), {"rssi": -80, "snr": 4.0}), timeout=2
+                )
+                is False
+            )
+
+        assert len(spi.cad_outcomes) >= 2 and set(spi.cad_outcomes) == {"error"}
+        assert spi.tx_attempts == 1 and spi.tx_completions == 0
+        assert engine.rx_count == engine.dropped_count == 1
+        assert engine.forwarded_count == engine.sent_flood_count == 0
+        assert engine.dispatcher._flood_tx == 0
+        assert engine.airtime_mgr.total_airtime_ms == 0
+        assert engine.recent_packets[-1]["transmitted"] is False
+        assert engine.recent_packets[-1]["drop_reason"] == "TX failed"
+        assert engine.dispatcher.state.value == "IDLE"
+        assert engine.pending_tx_count == 0
+        assert not radio._tx_lock.locked() and not engine._tx_lock.locked()
+        assert not radio._tx_buffer_busy and spi.opcodes[-1] == 0x82
+        assert any("[LBT] Summary: outcome=forced" in r.message for r in caplog.records)
+        assert not any("[LBT] Summary: outcome=clear" in r.message for r in caplog.records)
+
+        spi.cad_errors_remaining = 0
+        spi.fail_tx = False
+        assert (
+            await engine(_make_flood_packet(payload=b"fresh packet"), {"rssi": -80, "snr": 4.0})
+            is True
+        )
+        assert spi.tx_attempts == 2 and spi.tx_completions == 1
+        assert engine.rx_count == 2 and engine.dropped_count == 1
+        assert engine.forwarded_count == engine.sent_flood_count == 1
+        assert engine.dispatcher._flood_tx == 1
+        assert engine.airtime_mgr.total_airtime_ms > 0
+        assert engine.recent_packets[-1]["transmitted"] is True
+        assert engine.pending_tx_count == 0
 
 
 class TestAirtimeCalculation:
