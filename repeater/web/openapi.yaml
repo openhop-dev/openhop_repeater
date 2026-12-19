@@ -2345,7 +2345,8 @@ paths:
         5 s, later sends fail), sleeps the chip and closes its SPI device, GPIO
         lines and CH341 handle so the caller can open them. Replies with the
         hardware block to open the chip with for `sx1262` or `sx1262_ch341`.
-        A single `modem_tcp` uses the existing socket with a managed GDFU API token.
+        A single `modem_usb` or `modem_tcp` uses its existing serial handle or socket
+        with a managed GDFU API token.
         Modem sessions are RX only unless the owner explicitly requests TX. The lease ends when it is released, when
         it expires without renewal, or when the holder plugin is stopped through
         the plugin API. Expiry stops the managed borrower and confirms closure before
@@ -2465,7 +2466,7 @@ paths:
       summary: Receive one packet on a managed RX or duplex modem lease
       description: |
         Only the acquiring API token for the active gdfu.updater lease can poll.
-        The repeater keeps the TCP connection. A quiet poll returns packet null.
+        Repeater keeps the USB serial handle or TCP socket. An empty poll returns packet null.
         No timestamps, raw modem commands or endpoint credentials are accepted.
       security:
         - ApiKeyAuth: []
@@ -6990,7 +6991,7 @@ components:
           type: integer
         radio_type:
           type: string
-          enum: [sx1262, sx1262_ch341, modem_tcp]
+          enum: [sx1262, sx1262_ch341, modem_tcp, modem_usb]
         hardware:
           type: object
           description: |

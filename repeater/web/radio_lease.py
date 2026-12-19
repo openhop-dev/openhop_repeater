@@ -2,7 +2,7 @@
 
 Plugins run out of process. A plugin that needs the chip in a mode the mesh
 cannot share (GFSK firmware updates, sweeps, test transmissions) asks for a
-lease. For TCP modems the repeater proxies packets on the existing connection.
+lease. For USB/TCP modems the repeater proxies packets on the existing connection.
 For native radios it pauses the mesh, closes the SPI / GPIO / CH341 handles and
 replies with the hardware block the plugin opens the chip with. Releasing the
 lease, letting it expire, or stopping the holder plugin gives the radio back.
@@ -24,7 +24,14 @@ from collections.abc import Callable
 from concurrent.futures import TimeoutError as FutureTimeoutError
 from contextlib import contextmanager, nullcontext
 
-from repeater.radio_handover import RadioHandoverError, hardware_block, leasable, radio_type_of
+from repeater.config import disconnected_modems
+from repeater.radio_handover import (
+    MODEM_RADIO_TYPES,
+    RadioHandoverError,
+    hardware_block,
+    leasable,
+    radio_type_of,
+)
 
 logger = logging.getLogger("RadioLease")
 
@@ -134,8 +141,10 @@ class RadioLeaseEngine:
             return "this repeater cannot hand its radio over"
         if self.state == STATE_IDLE and getattr(self.daemon_instance, "radio_status", "ok") != "ok":
             return "the radio is not ready"
-        if self.state == STATE_IDLE and radio_type_of(self._config()) == "modem_tcp":
+        if self.state == STATE_IDLE and radio_type_of(self._config()) in MODEM_RADIO_TYPES:
             radio = getattr(self.daemon_instance, "radio", None)
+            if disconnected_modems(self._config(), radio):
+                return "The modem is disconnected"
             if not callable(getattr(radio, "open_gfsk_rx", None)):
                 return "Core does not support modem GFSK reception"
         ok, reason = leasable(self._config())
@@ -166,7 +175,7 @@ class RadioLeaseEngine:
                 data["lease_id"] = self.lease_id
             if reason is None:
                 data["hardware"] = hardware_block(self._config())
-                if data["radio_type"] == "modem_tcp":
+                if data["radio_type"] in MODEM_RADIO_TYPES:
                     data["gfsk_tx"] = self._duplex_active()
                     data["gfsk_tx_allowed"] = self._tx_allowed()
         if reason:
@@ -250,11 +259,13 @@ class RadioLeaseEngine:
     def _tx_allowed(self):
         cfg = self._config()
         mode = (cfg.get("repeater") or {}).get("mode", "forward")
-        return (
-            radio_type_of(cfg) == "modem_tcp"
-            and mode in ("forward", "monitor")
-            and bool((cfg.get("modem_tcp") or {}).get("token"))
-        )
+        if mode not in ("forward", "monitor"):
+            return False
+        kind = radio_type_of(cfg)
+        if kind == "modem_usb":
+            # Local device access belongs to Repeater, not the API caller.
+            return bool((cfg.get(kind) or {}).get("port"))
+        return kind == "modem_tcp" and bool((cfg.get(kind) or {}).get("token"))
 
     def acquire(
         self, holder, ttl_s=DEFAULT_TTL_S, confirm_mesh_suspend=False, owner=None, *, gfsk_tx=False
@@ -270,7 +281,7 @@ class RadioLeaseEngine:
         reason = self.unsupported_reason()
         if reason:
             raise RadioLeaseError(reason, code="unsupported_radio")
-        if radio_type_of(self._config()) == "modem_tcp" and (
+        if radio_type_of(self._config()) in MODEM_RADIO_TYPES and (
             holder != "gdfu.updater" or not owner or owner[0] != "api_token"
         ):
             raise RadioLeaseError(
@@ -543,7 +554,7 @@ class RadioLeaseEngine:
             "protocol_version": 2,
         }
 
-        if data["radio_type"] == "modem_tcp":
+        if data["radio_type"] in MODEM_RADIO_TYPES:
             data["gfsk_tx"] = self._duplex_active()
         return data
 

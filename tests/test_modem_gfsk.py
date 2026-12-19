@@ -18,13 +18,24 @@ CFG = {
 }
 
 
+USB = {
+    "radio_type": "modem_usb",
+    "modem_usb": {"port": "/dev/test-only", "baudrate": 921600},
+    "radio": CFG["radio"],
+}
+
+
 def test_allowlisted():
     assert rh.leasable(CFG)[0]
     data = rh.hardware_block(CFG)
     assert data["gfsk_rx"] == {"preset": 3, "frequency_hz": 915000000}
     assert "private-test" not in json.dumps(data) and "example.invalid" not in json.dumps(data)
     assert not rh.leasable(dict(CFG, radios=[{}]))[0]
-    assert not rh.leasable(dict(CFG, radio_type="modem_usb"))[0]
+    assert not rh.leasable(dict(CFG, radio_type="kiss"))[0]
+    assert not rh.leasable(dict(USB, fabric={"use_fabric": True}))[0]
+    assert not rh.leasable(dict(USB, radios=[{}]))[0]
+    assert rh.leasable(USB)[0]
+    assert rh.hardware_block(USB) == {**data, "radio_type": "modem_usb"}
 
 
 class Radio:
@@ -107,14 +118,14 @@ class Duplex(Radio):
 OWNER = ("api_token", 11)
 
 
-@pytest.fixture
-def bench():
+@pytest.fixture(params=[CFG, USB], ids=["tcp", "usb"])
+def bench(request):
     loop = asyncio.new_event_loop()
     thread = threading.Thread(target=loop.run_forever, daemon=True)
     thread.start()
     daemon = Daemon()
     radio = daemon.radio = Duplex()
-    daemon.config = {**CFG, "repeater": {"mode": "monitor"}}
+    daemon.config = {**request.param, "repeater": {"mode": "monitor"}}
     clock = [100.0]
     engine = RadioLeaseEngine(
         daemon,
@@ -140,6 +151,9 @@ def borrow(e, **kw):
 
 def test_tx_lease_explicit_and_owner_only(bench):
     e, radio, d, _ = bench
+    assert e.status(OWNER)["gfsk_tx_allowed"]
+    assert e.status(OWNER)["hardware"]["radio_type"] == d.config["radio_type"]
+    assert "/dev/test-only" not in json.dumps(e.status(OWNER))
     key = borrow(e)["lease_id"]
     with pytest.raises(RadioLeaseError) as err:
         e.gfsk_tx(key, OWNER, 1, "01")
@@ -197,10 +211,12 @@ def test_denied_duplex_does_not_stop_rx(bench):
         borrow(e, gfsk_tx=True)
     assert e.state == "idle" and d.radio is radio and not radio.duplex
     d.config["repeater"]["mode"] = "forward"
-    d.config["modem_tcp"] = {}
+    transport = d.config["radio_type"]
+    saved = d.config[transport]
+    d.config[transport] = {}
     with pytest.raises(RadioLeaseError):
         borrow(e, gfsk_tx=True)
-    d.config["modem_tcp"] = CFG["modem_tcp"]
+    d.config[transport] = saved
     d.radio = Radio()
     with pytest.raises(RadioLeaseError):
         borrow(e, gfsk_tx=True)
@@ -265,3 +281,53 @@ def test_api_explicit_duplex_and_principal(bench, monkeypatch):
         assert endpoint.gfsk_rx()["data"]["packet"] == "73616d706c65"
     finally:
         engine.release(key, owner=OWNER)
+
+
+def test_modem_principal_required_for_discovery_too(bench):
+    engine, radio, d, _ = bench
+    for holder, owner in [
+        ("gdfu.updater", None),
+        ("gdfu.updater", ("jwt", "user", "c")),
+        ("other", OWNER),
+    ]:
+        with pytest.raises(RadioLeaseError) as err:
+            engine.acquire(holder, 120, True, owner)
+        assert err.value.status == 403
+    d.config["repeater"]["mode"] = "no_tx"
+    assert engine.status(OWNER)["gfsk_tx_allowed"] is False
+    key = borrow(engine)["lease_id"]
+    assert engine.gfsk_rx(key, OWNER)["rssi"] == -31.5
+    engine.release(key, owner=OWNER)
+    assert d.radio is radio and radio.closed
+
+
+@pytest.mark.parametrize("kind", ["sx1262", "sx1262_ch341"])
+def test_native_hardware_stays_on_direct_path(bench, kind):
+    e, radio, d, _ = bench
+    d.config = {
+        "radio_type": kind,
+        "sx1262": {"reset_pin": 16, "gdfu_max_tx_dbm": 10},
+        "ch341": {"vid": 0x1A86, "pid": 0x5512, "bus": 3, "address": 5, "unknown": "private"},
+    }
+    status = e.status(OWNER)
+    assert status["supported"] and "gfsk_tx" not in status and "gfsk_rx" not in status["hardware"]
+    assert status["hardware"]["sx1262"] == d.config["sx1262"]
+    if kind == "sx1262_ch341":
+        assert status["hardware"]["ch341"] == {"vid": 0x1A86, "pid": 0x5512, "bus": 3, "address": 5}
+    else:
+        assert "ch341" not in status["hardware"]
+    with pytest.raises(RadioLeaseError):
+        borrow(e, gfsk_tx=True)
+    assert d.radio is radio and not radio.duplex
+
+
+def test_disconnected_usb_is_not_lendable(bench):
+    engine, radio, d, _ = bench
+    d.config = USB
+    radio._connected_event = threading.Event()
+    assert engine.status(OWNER)["supported"] is False
+    with pytest.raises(RadioLeaseError):
+        borrow(engine, gfsk_tx=True)
+    assert d.radio is radio and not radio.duplex
+    radio._connected_event.set()
+    assert engine.status(OWNER)["supported"] is True

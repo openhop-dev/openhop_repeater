@@ -213,7 +213,7 @@ curl -H "Authorization: Bearer $TOKEN" \
 
 ## Modem radio leases
 
-See [GFSK packet leases on a TCP modem](modem-gfsk.md) for the protocol-2
+See [GFSK packet leases on USB and TCP modems](modem-gfsk.md) for the protocol-2
 RX and explicit duplex contracts, timing, errors and release requirements.
 
 ## Plugin configuration

@@ -1,24 +1,44 @@
-# GFSK packet leases on a TCP modem
+# GFSK packet leases on USB and TCP modems
 
 This is a **single-radio, experimental** extension to radio lease protocol 2.
-Repeater keeps its authenticated TCP connection; it does not expose modem
-credentials, an address, a raw command interface or the firmware session cookie.
+Repeater keeps its configured USB serial handle or TCP socket. It does not expose
+credentials, an address, a serial port, raw commands or the session cookie.
 The mesh is paused for the full lease. The caller owns all application framing,
 target selection, ACK matching, retry decisions and update policy.
 
 ## Prerequisites
 
-- `radio_type: modem_tcp`, no `radios:` list or RF Fabric. Native leases are
-  unchanged. USB modems are not covered. Use Core with `open_gfsk_rx()` and
-  `open_gfsk_duplex()`; installing Repeater alone with an older Core is not enough.
+- One `modem_usb` or `modem_tcp` radio, no `radios:` list or RF Fabric.
+  Use matching Core with `open_gfsk_rx()` and `open_gfsk_duplex()` on that
+  driver. Installing Repeater alone with an older Core is not enough.
 - Firmware with the matching GFSK extension (RF capability `0x10` RX, `0x30`
   RX and TX). The only preset is **3, 915 MHz**. Use suitable RF hardware,
   antenna/load and authorized power, frequency and airtime. The bench firmware
   chooses the power; there is no host power, frequency or CAD override here.
 - A running managed `gdfu.updater` holder. Use the same `X-API-Key` principal
   throughout; never pass the modem token. A JWT alone cannot acquire a modem
-  session. TX also requires an authenticated modem, host-configured LoRa, and
-  a mode permitting local TX (`monitor` or `forward`, never `no_tx`).
+  session. TX requires host-configured LoRa and a mode permitting local TX
+  (`monitor` or `forward`, never `no_tx`). TCP duplex requires a modem token;
+  USB uses Repeater's configured, open serial port and device permissions.
+
+## Choose the transport
+
+| `radio_type` | Integration |
+| --- | --- |
+| `modem_usb` | Brokered packet calls below. No port opening, serial settings or TCP token in the plugin. |
+| `modem_tcp` | Same packet calls; Repeater keeps the authenticated connection. |
+| `sx1262`, `sx1262_ch341` | Native handover: omit `gfsk_tx`; use the native SPI or CH341 driver after acquisition. Close the chip and adapter before release. |
+| KISS, multi-radio and RF fabric | No matching single-owner GFSK transport. Do not bypass the lease. |
+
+`modem_usb` speaks the openHop binary modem protocol. An SX1262 connected
+through a CH341 USB-to-SPI bridge is **not** a serial modem. Select the path
+from the returned `radio_type`, not a USB product name or device filename.
+
+The transport does not imply radio firmware support. RX-only firmware may
+allow discovery but refuse duplex. A serial disconnect retires the lease's
+connection generation; never replay a command or resume a transfer on a
+reopened handle. Release, wait for a healthy radio and acquire a new lease.
+The modem may need to expire the old USB session first.
 
 ## Calls
 
@@ -27,7 +47,7 @@ are `{"success":true,"data":{...}}`. On failure, inspect HTTP status,
 `error_code` and `error`. Never log request bodies, payloads or lease identifiers.
 
 1. **GET** `/api/radio_lease`: require `supported`, `protocol_version: 2`,
-   `state: "idle"`, `radio_type: "modem_tcp"`, and
+   `state: "idle"`, `radio_type` of `modem_usb` or `modem_tcp`, and
    `hardware.gfsk_rx: {"preset":3,"frequency_hz":915000000}`.
    `gfsk_tx_allowed` describes host policy, **not** negotiated hardware support.
 2. **POST** `/acquire` with explicit mesh suspension confirmation:

@@ -23,11 +23,12 @@ import threading
 import time
 from typing import Any
 
-from repeater.config import NullRadio, get_radio_for_board, resolve_storage_dir
+from repeater.config import NullRadio, disconnected_modems, get_radio_for_board, resolve_storage_dir
 
 logger = logging.getLogger("RadioHandover")
 
-LEASABLE_RADIO_TYPES = frozenset({"sx1262", "sx1262_ch341", "modem_tcp"})
+MODEM_RADIO_TYPES = frozenset({"modem_tcp", "modem_usb"})
+LEASABLE_RADIO_TYPES = MODEM_RADIO_TYPES | {"sx1262", "sx1262_ch341"}
 
 # How long an in-flight transmission may take to finish before suspend gives up.
 DEFAULT_DRAIN_TIMEOUT_S = 5.0
@@ -164,8 +165,8 @@ def hardware_block(config: dict) -> dict[str, Any]:
         source = config.get(section) or {}
         return {key: copy.deepcopy(source[key]) for key in fields if key in source}
 
-    if radio_type == "modem_tcp":
-        # The service owns the only socket. Neither host nor token leaves it.
+    if radio_type in MODEM_RADIO_TYPES:
+        # The service owns the link. Never pass a host, credential or serial port.
         return {
             "radio_type": radio_type,
             "radio": selected("radio", {"frequency"}),
@@ -281,7 +282,7 @@ async def suspend_radio(
 ) -> None:
     """Pause the mesh and lend exclusive radio access.
 
-    For TCP the modem session remains on the original connection. Native radios:
+    For USB/TCP modems, retain the original reader. For native radios:
 
     Stops RX, waits (bounded) for an in-flight transmission, swaps in a
     :class:`LeasedRadio` so later sends fail fast, then sleeps the chip and
@@ -311,8 +312,8 @@ async def suspend_radio(
             tx_lock.release()
 
     daemon.radio_status = "leased"
-    if radio_type == "modem_tcp":
-        # Keep Core's authenticated reader and use the same connection generation.
+    if radio_type in MODEM_RADIO_TYPES:
+        # Borrow the current connection generation, including on serial devices.
         # The lease engine owns rollback if the modem rejects the borrow.
         opener = radio.open_gfsk_duplex if gfsk_tx else radio.open_gfsk_rx
         daemon._modem_session = await opener()
@@ -363,7 +364,7 @@ async def resume_radio(daemon) -> str:
         # off the loop. The RX IRQ task starts when the dispatcher re-arms below.
         radio = await asyncio.to_thread(get_radio_for_board, config, initialize_native=False)
         daemon._leased_radio = radio  # Includes partial post-factory initialization.
-        if radio_type_of(config) == "modem_tcp" and not getattr(radio, "_sock", None):
+        if radio_type_of(config) in MODEM_RADIO_TYPES and disconnected_modems(config, radio):
             raise RuntimeError("Modem link is still disconnected")
         if hasattr(radio, "_initialized") and not radio._initialized:
             await asyncio.to_thread(_begin_native_radio, radio)
