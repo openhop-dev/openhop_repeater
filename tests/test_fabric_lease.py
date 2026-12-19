@@ -357,3 +357,47 @@ def test_failed_open_does_not_swap_or_close_healthy_fabric(rig):
         take(e, radio_id="bench", pause_all=True)
     assert d.radio is mesh and d.radio_status == "ok" and e.status()["state"] == "idle"
     assert all(callable(p.callback) and not p.closed for p in links.values())
+
+
+@pytest.mark.parametrize("rid,other", [("roof", "bench"), ("bench", "roof")])
+@pytest.mark.parametrize("full", [False, True])
+def test_busy_fabric_handback_retains_selected_and_peer(rig, rid, other, full):
+    from openhop_core.hardware.gfsk import GfskCommandRejected
+
+    d, e, links = rig(MIXED[:2])
+    mesh = d.radio
+    selected, peer = links[rid], links[other]
+    selected._rf_generation = 5
+
+    async def busy(*, permitted):
+        assert permitted()
+        assert selected.callback is None
+        assert (peer.callback is None) is full
+        error = GfskCommandRejected(0xA0, 14, 5)
+        error.restored = True
+        raise error
+
+    selected.open_gfsk_duplex = busy
+    with pytest.raises(RadioLeaseError) as err:
+        take(e, radio_id=rid, pause_all=full, gfsk_tx=True)
+    assert (err.value.status, err.value.code) == (409, "radio_busy")
+    assert e.status()["state"] == "idle" and d.radio is mesh and d.radio_status == "ok"
+    assert all(callable(link.callback) and not link.closed for link in links.values())
+    assert not peer.packets and not selected.packets
+    assert invoke(e, mesh.send(b"back", radio_id=rid))["radio_id"] == rid
+
+
+def test_cancelled_fabric_open_cannot_leave_mesh_suspended(rig):
+    import concurrent.futures
+
+    d, e, links = rig(MIXED[:2])
+
+    async def cancelled(*, permitted):
+        assert permitted()
+        raise asyncio.CancelledError
+
+    links["bench"].open_gfsk_rx = cancelled
+    with pytest.raises(concurrent.futures.CancelledError):
+        take(e, radio_id="bench", pause_all=True)
+    assert e.status()["state"] == "idle" and d.radio_status == "ok"
+    assert all(callable(link.callback) and not link.closed for link in links.values())

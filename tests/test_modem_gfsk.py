@@ -331,3 +331,108 @@ def test_disconnected_usb_is_not_lendable(bench):
     assert d.radio is radio and not radio.duplex
     radio._connected_event.set()
     assert engine.status(OWNER)["supported"] is True
+
+
+def _refusal(code=14, command=0xA0, restored=True):
+    from openhop_core.hardware.gfsk import GfskCommandRejected
+
+    error = GfskCommandRejected(command, code, 7)
+    error.restored = restored
+    return error
+
+
+@pytest.mark.parametrize("code", [14, 9, 3, 6])
+def test_rejected_enter_restores_same_modem_without_factory(bench, monkeypatch, code):
+    engine, radio, d, _ = bench
+    radio._rf_generation = 7
+    radio._sock = object()
+    radio._connected_event = threading.Event()
+    radio._connected_event.set()
+    changes = []
+    d.dispatcher = SimpleNamespace(
+        radio=radio,
+        _arm_rx=lambda: changes.append("armed"),
+        _disarm_rx=lambda: changes.append("disarmed"),
+    )
+
+    async def refused(*, permitted):
+        raise _refusal(code)
+
+    def no_reopen(*a, **kw):
+        changes.append("factory")
+        raise RuntimeError("unexpected modem open")
+
+    monkeypatch.setattr(rh, "get_radio_for_board", no_reopen)
+    radio.open_gfsk_duplex = refused
+    req = SimpleNamespace(
+        method="POST",
+        user={"auth_type": "api_token", "token_id": 11},
+        json={
+            "protocol_version": 2,
+            "holder": "gdfu.updater",
+            "gfsk_tx": True,
+            "confirm_mesh_suspend": True,
+        },
+    )
+    resp = SimpleNamespace(status=200, headers={})
+    monkeypatch.setattr(cherrypy, "request", req)
+    monkeypatch.setattr(cherrypy, "response", resp)
+    result = RadioLeaseAPIEndpoints(engine, lambda: None).acquire()
+    assert not result["success"]
+    if code == 14:
+        assert (resp.status, result["error_code"]) == (409, "radio_busy")
+        assert "retry" in result["error"].lower()
+    else:
+        assert result["error_code"] != "radio_busy"
+    assert changes == ["disarmed", "armed"]
+    assert d.radio is d.dispatcher.radio is radio and d.radio_status == "ok"
+    assert engine.status()["state"] == "idle" and not engine.active and not radio.closed
+
+
+@pytest.mark.parametrize("bad", ["unconfirmed", "generation_changed", "restore_failed"])
+def test_busy_never_masks_failed_restoration(bench, monkeypatch, bad):
+    e, radio, d, _ = bench
+    radio._rf_generation = 8 if bad == "generation_changed" else 7
+
+    async def refused(*, permitted):
+        raise _refusal(restored=bad != "unconfirmed")
+
+    async def broken():
+        return "degraded"
+
+    def cannot_reopen(*a, **kwargs):
+        raise RuntimeError("recovery failed")
+
+    radio.open_gfsk_rx = refused
+    monkeypatch.setattr(rh, "get_radio_for_board", cannot_reopen)
+    if bad == "restore_failed":
+        d.resume_radio = broken
+    with pytest.raises(RadioLeaseError) as err:
+        borrow(e)
+    assert (err.value.status, err.value.code) == (503, "restore_failed")
+    assert e.status()["state"] == "restore_failed" and e.active
+
+
+def test_owner_stop_revokes_permission_during_enter_wait(bench):
+    e, radio, d, _ = bench
+    started = threading.Event()
+
+    async def waiting(*, permitted):
+        assert permitted()
+        started.set()
+        await asyncio.to_thread(radio.go.wait, 2)
+        radio.after_stop = permitted()
+        raise _refusal()
+
+    radio.go.clear()
+    radio.open_gfsk_duplex = waiting
+    radio._rf_generation = 7
+    with ThreadPoolExecutor() as pool:
+        job = pool.submit(borrow, e, gfsk_tx=True)
+        assert started.wait(1)
+        assert e.release_holder("gdfu.updater")
+        radio.go.set()
+        with pytest.raises(RadioLeaseError) as err:
+            job.result(timeout=3)
+    assert not radio.after_stop and err.value.code == "lease_cancelled"
+    assert e.status()["state"] == "idle" and d.radio is radio

@@ -24,9 +24,12 @@ from collections.abc import Callable
 from concurrent.futures import TimeoutError as FutureTimeoutError
 from contextlib import contextmanager, nullcontext
 
+from openhop_core.hardware.protocol_constants import ERR_CHANNEL_BUSY
+
 from repeater.config import disconnected_modems
 from repeater.radio_handover import (
     MODEM_RADIO_TYPES,
+    ModemEnterRefused,
     RadioHandoverError,
     hardware_block,
     leasable,
@@ -384,10 +387,28 @@ class RadioLeaseEngine:
         return self._wait(future)
 
     async def _acquire(self, holder, ttl, gfsk_tx):
+        lease_id, owner = self.lease_id, self._owner
+
+        def permitted():
+            # Rechecked on the modem writer after any wait, without I/O.
+            with self._lock:
+                return (
+                    self.state == STATE_ACQUIRING
+                    and not self._abandoned
+                    and not self._stopping
+                    and self.lease_id == lease_id
+                    and self._owner == owner
+                    and self.holder == holder
+                    and (not gfsk_tx or self._tx_allowed())
+                )
+
         try:
             selection = (
                 {"target": self._target, "pause_all": self._pause_all} if self._target else {}
             )
+            board = self._target.board if self._target else self._config()
+            if radio_type_of(board) in MODEM_RADIO_TYPES:
+                selection["permitted"] = permitted
             if gfsk_tx:
                 await self.daemon_instance.suspend_radio(holder=holder, gfsk_tx=True, **selection)
                 if (
@@ -401,16 +422,25 @@ class RadioLeaseEngine:
             self._radio_restored = True
             self._clear()  # Suspend guarantees the original radio is still running.
             raise RadioLeaseError(str(exc), code="suspend_failed") from exc
-        except Exception as exc:
+        except (Exception, asyncio.CancelledError) as exc:
             with self._lock:
                 self._borrower_closed = True  # No successful handover was returned.
-            try:
-                await self._resume()
-            except RadioLeaseError:
-                pass  # Keep restore_failed and its retry handle visible.
+                cancelled = self._abandoned
+            # Handback or checkpoint failure outranks an earlier busy response.
+            await self._resume()
+            if isinstance(exc, asyncio.CancelledError):
+                raise
+            if cancelled:
+                raise RadioLeaseError("Radio request cancelled", 409, "lease_cancelled") from exc
+            if isinstance(exc, ModemEnterRefused) and exc.code == ERR_CHANNEL_BUSY:
+                raise RadioLeaseError(
+                    "Modem reported LoRa RX busy. Mesh restored; wait and retry discovery.",
+                    409,
+                    "radio_busy",
+                ) from exc
             raise RadioLeaseError("Could not suspend the radio", 500, "suspend_failed") from exc
         with self._lock:
-            abandoned = self._abandoned
+            abandoned = self._abandoned or self._stopping or (gfsk_tx and not self._tx_allowed())
             if abandoned:
                 self._borrower_closed = True
             else:
@@ -420,7 +450,8 @@ class RadioLeaseEngine:
                 self._deadline = self._monotonic() + ttl
                 lease = self._lease_view(ttl)
         if abandoned:
-            return await self._resume()
+            await self._resume()
+            raise RadioLeaseError("Radio request cancelled", 409, "lease_cancelled")
         self._publish()
         logger.warning("Radio lent to %s for %d s", holder, ttl)
         return lease
@@ -547,6 +578,9 @@ class RadioLeaseEngine:
         with self._lock:
             if self.holder != holder or self.state == STATE_IDLE:
                 return False
+            if self.state == STATE_ACQUIRING:
+                self._abandoned = True
+                return True  # The in-flight coroutine still owns rollback.
             lease_id = self.lease_id
         try:
             self._restore(reason, expected_lease_id=lease_id)

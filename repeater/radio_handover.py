@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import inspect
 import json
 import logging
 import os
@@ -283,6 +284,31 @@ def _apply_cad_config(radio, config: dict) -> None:
         radio.set_custom_cad_symbol_num(symbol_num if symbol_num in {1, 2, 4, 8, 16} else 2)
 
 
+class ModemEnterRefused(RuntimeError):
+    """Core verified idle mode and the original LoRa config after rejecting ENTER."""
+
+    def __init__(self, code: int, generation: int):
+        self.code = code
+        self.generation = generation
+        super().__init__(f"Modem refused ENTER (0x{code:02X})")
+
+
+async def _open_modem(radio, duplex, permitted):
+    opener = radio.open_gfsk_duplex if duplex else radio.open_gfsk_rx
+    # Older Core deployments have neither the new exception nor host retries.
+    # Inspect before calling: a TypeError after a write must never cause replay.
+    if "permitted" not in inspect.signature(opener).parameters:
+        return await opener()
+    from openhop_core.hardware.gfsk import ENTER, GfskCommandRejected
+
+    try:
+        return await opener(permitted=permitted)
+    except GfskCommandRejected as exc:
+        if exc.command == ENTER and exc.restored and radio._rf_generation == exc.generation:
+            raise ModemEnterRefused(exc.code, exc.generation) from exc
+        raise
+
+
 async def suspend_radio(
     daemon,
     holder: str = "",
@@ -292,6 +318,7 @@ async def suspend_radio(
     gfsk_tx: bool = False,
     target=None,
     pause_all: bool = False,
+    permitted=None,
 ) -> None:
     """Pause the mesh and lend exclusive radio access.
 
@@ -303,7 +330,9 @@ async def suspend_radio(
     radio running if the TX path does not drain in time.
     """
     if target is not None:
-        await _borrow_endpoint(daemon, target, pause_all, gfsk_tx, drain_timeout, reopen_delay)
+        await _borrow_endpoint(
+            daemon, target, pause_all, gfsk_tx, drain_timeout, reopen_delay, permitted
+        )
         return
     radio = daemon.radio
     dispatcher = getattr(daemon, "dispatcher", None)
@@ -331,8 +360,12 @@ async def suspend_radio(
     if radio_type in MODEM_RADIO_TYPES:
         # Borrow the current connection generation, including on serial devices.
         # The lease engine owns rollback if the modem rejects the borrow.
-        opener = radio.open_gfsk_duplex if gfsk_tx else radio.open_gfsk_rx
-        daemon._modem_session = await opener()
+        daemon._refused_generation = None
+        try:
+            daemon._modem_session = await _open_modem(radio, gfsk_tx, permitted)
+        except ModemEnterRefused as exc:
+            daemon._refused_generation = exc.generation
+            raise
         return
     await asyncio.to_thread(_release_hardware, radio, radio_type)
     daemon._leased_radio = None
@@ -365,11 +398,20 @@ async def resume_radio(daemon) -> str:
     try:
         old_radio = getattr(daemon, "_leased_radio", None)
         receiver = getattr(daemon, "_modem_session", None)
-        if receiver is not None:
-            try:
-                await receiver.close()
-            finally:
-                daemon._modem_session = None
+        refused = getattr(daemon, "_refused_generation", None)
+        daemon._refused_generation = None
+        if receiver is not None or refused is not None:
+            if receiver is not None:
+                try:
+                    await receiver.close()
+                finally:
+                    daemon._modem_session = None
+            elif (
+                old_radio is None
+                or old_radio._rf_generation != refused
+                or disconnected_modems(config, old_radio)
+            ):
+                raise RuntimeError("Modem connection changed during handback")
             _swap_radio(daemon, old_radio)
             _arm_rx(dispatcher)
             daemon._leased_radio = None
@@ -419,7 +461,9 @@ class _EndpointLoan:
     rebuild: bool = False
 
 
-async def _borrow_endpoint(daemon, target, pause_all, gfsk_tx, drain_timeout, reopen_delay):
+async def _borrow_endpoint(
+    daemon, target, pause_all, gfsk_tx, drain_timeout, reopen_delay, permitted
+):
     fabric = target.fabric
     if (
         getattr(daemon.radio, "fabric", None) is not fabric
@@ -438,8 +482,7 @@ async def _borrow_endpoint(daemon, target, pause_all, gfsk_tx, drain_timeout, re
     if pause_all:
         daemon.radio_status = "leased"
     if radio_type_of(target.board) in MODEM_RADIO_TYPES:
-        opener = radio.open_gfsk_duplex if gfsk_tx else radio.open_gfsk_rx
-        daemon._modem_session = await opener()
+        daemon._modem_session = await _open_modem(radio, gfsk_tx, permitted)
     else:
         loan.rebuild = True
         await _close_endpoint(loan)

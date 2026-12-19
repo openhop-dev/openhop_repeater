@@ -88,6 +88,27 @@ For a multi-chip modem, each ID must correspond to an independently addressable
 endpoint with the required firmware support. This API does not add a selector
 to a primary-only USB protocol or enable extra modem firmware targets.
 
+## Busy on acquisition
+
+The host retries **only** a one-byte `ERR_CHANNEL_BUSY` (`0x0E`) response to
+modem ENTER. It allows at most five attempts on the same session, with waits
+of 100, 200, 400 and 800 ms and a two-second window for starting attempts.
+This is not the total HTTP timeout: handback and verification can take longer.
+Other refusals, malformed replies and missing confirmations are not retried.
+No application packet, START or GFSK transmit is automatically replayed.
+
+A confirmed refusal has no session to EXIT. Core reads idle status and the
+saved LoRa configuration before allowing reuse. A lost or conflicting response
+is different: the host must reconcile possible ownership before resuming.
+
+- `409 radio_busy`: when the modem reports RX busy, the message confirms mesh
+  restoration. Let the operator retry discovery later. Do not change credentials
+  or immediately loop on acquire. The modem may also report busy when an IRQ
+  read is unreliable; this response is not proof of on-air traffic.
+- `409 lease_cancelled`: the pending acquisition was withdrawn. Check status.
+- `503 restore_failed`: handback is not confirmed. Leave the checkpoint and
+  recovery to Repeater. Never start an independent modem connection.
+
 ## Calls
 
 All paths below are under `/api/radio_lease`. Send JSON. Success envelopes

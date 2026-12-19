@@ -2418,6 +2418,9 @@ paths:
           description: |
             Already lent, CAD calibration or a spectrum sweep running, radio type
             that cannot be lent, or a transmission that did not drain in time.
+            radio_busy also covers a definitive modem channel-busy rejection after
+            bounded ENTER retries and confirmed LoRa handback. lease_cancelled
+            indicates that the borrower lost permission while acquiring.
           content:
             application/json:
               schema:
@@ -7044,6 +7047,7 @@ components:
             - unsupported_radio
             - lease_held
             - lease_busy
+            - lease_cancelled
             - radio_busy
             - suspend_failed
             - lease_not_found
