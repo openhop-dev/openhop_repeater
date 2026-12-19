@@ -10,7 +10,9 @@ import asyncio
 import base64
 import logging
 import struct
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -3026,6 +3028,7 @@ class TestEngineTransmissionAndBackgroundLifecycle:
 
     @pytest.mark.asyncio
     async def test_background_timer_loop_runs_tasks_and_handles_cancel(self, handler):
+        handler.storage.cleanup_old_data_async = AsyncMock()
         handler.last_noise_measurement = 0
         handler.noise_floor_interval = 1
         handler.send_advert_interval_hours = 1
@@ -3053,7 +3056,9 @@ class TestEngineTransmissionAndBackgroundLifecycle:
         handler._record_crc_errors_async.assert_awaited_once()
         handler._send_periodic_advert_async.assert_awaited_once()
         handler.cleanup_cache.assert_called_once()
-        handler.storage.cleanup_old_data.assert_called_once_with(days=31, companion_events_days=31)
+        handler.storage.cleanup_old_data_async.assert_awaited_once_with(
+            days=31, companion_events_days=31
+        )
 
     @pytest.mark.asyncio
     async def test_background_timer_loop_continues_when_db_cleanup_fails(self, handler):
@@ -3065,7 +3070,9 @@ class TestEngineTransmissionAndBackgroundLifecycle:
         handler.cleanup_cache = MagicMock()
         handler._record_noise_floor_async = AsyncMock()
         handler._record_crc_errors_async = AsyncMock()
-        handler.storage.cleanup_old_data.side_effect = RuntimeError("cleanup error")
+        handler.storage.cleanup_old_data_async = AsyncMock(
+            side_effect=RuntimeError("cleanup error")
+        )
 
         with (
             patch("repeater.engine.time.time", return_value=100000.0),
@@ -3078,7 +3085,47 @@ class TestEngineTransmissionAndBackgroundLifecycle:
             with pytest.raises(asyncio.CancelledError):
                 await handler._background_timer_loop()
 
-        handler.storage.cleanup_old_data.assert_called_once()
+        handler.storage.cleanup_old_data_async.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_retention_cleanup_keeps_radio_event_loop_responsive(self, handler):
+        from repeater.data_acquisition.storage_collector import StorageCollector
+
+        ack_processed = threading.Event()
+        cleanup_finished = threading.Event()
+        observations = []
+
+        def cleanup(days, companion_events_days=None):
+            try:
+                assert (days, companion_events_days) == (31, 31)
+                observations.append((ack_processed.wait(0.5), threading.get_ident()))
+            finally:
+                cleanup_finished.set()
+
+        storage = StorageCollector.__new__(StorageCollector)
+        storage.sqlite_handler = SimpleNamespace(cleanup_old_data=cleanup)
+        storage.close = lambda: None  # This test owns the executor; no other resources were opened.
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            storage._db_executor = executor
+            worker_id = executor.submit(threading.get_ident).result()
+            handler.storage = storage
+            handler.last_noise_measurement = time.time()
+            handler.last_cache_cleanup = time.time()
+            handler.last_db_cleanup = 0
+            handler.send_advert_interval_hours = 0
+            handler.periodic_advert_tick_func = None
+            loop = asyncio.get_running_loop()
+            ack_timer = loop.call_later(0.01, ack_processed.set)
+            timer_task = asyncio.create_task(handler._background_timer_loop())
+            try:
+                assert await asyncio.to_thread(cleanup_finished.wait, 2.0)
+                assert observations == [(True, worker_id)]
+            finally:
+                ack_timer.cancel()
+                ack_processed.set()
+                timer_task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await timer_task
 
     @pytest.mark.asyncio
     async def test_background_timer_loop_exception_restarts_task(self, handler):

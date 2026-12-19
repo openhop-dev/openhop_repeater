@@ -874,6 +874,16 @@ class StorageCollector:
     def cleanup_old_data(self, days: int = 7, companion_events_days: Optional[int] = None):
         self.sqlite_handler.cleanup_old_data(days, companion_events_days=companion_events_days)
 
+    async def cleanup_old_data_async(
+        self, days: int = 7, companion_events_days: Optional[int] = None
+    ):
+        """Prune on the storage writer without blocking radio interrupt handling."""
+        await asyncio.wrap_future(
+            self._db_executor.submit(
+                self.cleanup_old_data, days, companion_events_days=companion_events_days
+            )
+        )
+
     def get_noise_floor_history(
         self,
         hours: int = 24,

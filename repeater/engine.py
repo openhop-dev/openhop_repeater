@@ -2858,7 +2858,7 @@ class RepeaterHandler(BaseHandler):
                             retention_cfg = self.config.get("storage", {}).get("retention", {})
                             retention_days = retention_cfg.get("sqlite_cleanup_days", 31)
                             companion_events_days = retention_cfg.get("companion_events_days", 31)
-                            self.storage.cleanup_old_data(
+                            await self.storage.cleanup_old_data_async(
                                 days=retention_days,
                                 companion_events_days=companion_events_days,
                             )
