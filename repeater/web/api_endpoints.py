@@ -360,9 +360,34 @@ class RadioLeaseAPIEndpoints:
                 body.get("holder"),
                 ttl_s=body.get("ttl_s", DEFAULT_TTL_S),
                 confirm_mesh_suspend=body.get("confirm_mesh_suspend", False),
+                gfsk_tx=body.get("gfsk_tx", False),
                 owner=self._principal(),
             )
         )
+
+    @cherrypy.expose
+    @cherrypy.tools.json_out()
+    @cherrypy.tools.json_in(force=False)
+    def gfsk_tx(self, **kwargs):
+        """Send one opaque GFSK packet. The response is not a remote ACK."""
+        if cherrypy.request.method == "OPTIONS":
+            return ""
+        self._require_post()
+        return self._run(
+            lambda body: self.engine.gfsk_tx(
+                body.get("lease_id"), self._principal(), body.get("tag"), body.get("packet")
+            )
+        )
+
+    @cherrypy.expose
+    @cherrypy.tools.json_out()
+    @cherrypy.tools.json_in(force=False)
+    def gfsk_rx(self, **kwargs):
+        """Read one GFSK packet using the existing authenticated lease owner."""
+        if cherrypy.request.method == "OPTIONS":
+            return ""
+        self._require_post()
+        return self._run(lambda body: self.engine.gfsk_rx(body.get("lease_id"), self._principal()))
 
     @cherrypy.expose
     @cherrypy.tools.json_out()

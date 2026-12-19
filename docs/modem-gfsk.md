@@ -1,0 +1,88 @@
+# GFSK packet leases on a TCP modem
+
+This is a **single-radio, experimental** extension to radio lease protocol 2.
+Repeater keeps its authenticated TCP connection; it does not expose modem
+credentials, an address, a raw command interface or the firmware session cookie.
+The mesh is paused for the full lease. The caller owns all application framing,
+target selection, ACK matching, retry decisions and update policy.
+
+## Prerequisites
+
+- `radio_type: modem_tcp`, no `radios:` list or RF Fabric. Native leases are
+  unchanged. USB modems are not covered. Use Core with `open_gfsk_rx()` and
+  `open_gfsk_duplex()`; installing Repeater alone with an older Core is not enough.
+- Firmware with the matching GFSK extension (RF capability `0x10` RX, `0x30`
+  RX and TX). The only preset is **3, 915 MHz**. Use suitable RF hardware,
+  antenna/load and authorized power, frequency and airtime. The bench firmware
+  chooses the power; there is no host power, frequency or CAD override here.
+- A running managed `gdfu.updater` holder. Use the same `X-API-Key` principal
+  throughout; never pass the modem token. A JWT alone cannot acquire a modem
+  session. TX also requires an authenticated modem, host-configured LoRa, and
+  a mode permitting local TX (`monitor` or `forward`, never `no_tx`).
+
+## Calls
+
+All paths below are under `/api/radio_lease`. Send JSON. Success envelopes
+are `{"success":true,"data":{...}}`. On failure, inspect HTTP status,
+`error_code` and `error`. Never log request bodies, payloads or lease identifiers.
+
+1. **GET** `/api/radio_lease`: require `supported`, `protocol_version: 2`,
+   `state: "idle"`, `radio_type: "modem_tcp"`, and
+   `hardware.gfsk_rx: {"preset":3,"frequency_hz":915000000}`.
+   `gfsk_tx_allowed` describes host policy, **not** negotiated hardware support.
+2. **POST** `/acquire` with explicit mesh suspension confirmation:
+
+   ```json
+   {"holder":"gdfu.updater","protocol_version":2,"ttl_s":120,"confirm_mesh_suspend":true,"gfsk_tx":true}
+   ```
+
+   Omit `gfsk_tx` for RX only. It must be a boolean. Require `data.gfsk_tx`
+   to be true before sending; older hosts may ignore extra fields. Hold the
+   returned `data.lease_id` in private state. Neither polling nor renewal can
+   upgrade an RX lease. To change modes, release first.
+3. **POST** `/gfsk_rx` with `{"lease_id":"<lease>"}`. An empty poll normally
+   takes 200 ms and returns `{"packet":null}`. A packet is returned as
+   `{"packet":"0102","rssi":-41.5}` (opaque hex and RssiSync in dBm).
+   The modem resumes RX locally before reporting TX completion. The Core FIFO
+   also accepts packets arriving before the HTTP caller receives its TX result.
+   Drain it promptly; it holds 32 events, then discards newer arrivals.
+4. **POST** `/gfsk_tx` with `{"lease_id":"<lease>","tag":1,"packet":"0102"}`.
+   Send 1–255 bytes as an even-length hex string with no spaces. The tag is
+   local to this lease, not sent on air. Start at 1; advance strictly for
+   **every** attempt, including busy results. Do not wrap past 65535. With
+   one TX in flight, concurrent TX is rejected. Core waits at least 100 ms
+   after the prior completion before the next send. Allow for a pending RX
+   poll, modem renewal and local pacing in the HTTP timeout (e.g. 10 seconds).
+
+   ```json
+   {"success":true,"data":{"tag":1,"status":0,"rearm_us":700}}
+   ```
+
+   **Check both the echoed tag and status**, not just `success`. This is an
+   illustrative local result, not a remote ACK. `rearm_us` measures TX_DONE
+   interrupt to checked RX state; `null` means no timing was available.
+
+   | Status | Meaning / action |
+   | --- | --- |
+   | 0 | Local TX and RX rearm confirmed. Read and validate any remote ACK separately. |
+   | 3, 14 | Radio or channel busy. No automatic retry; use a fresh tag if appropriate. |
+   | 4, 16 | TX timeout or radio fault. Stop and release. Outcome may be ambiguous. |
+
+   HTTP 400 means malformed input; 403 means wrong owner or TX denied;
+   404 means no matching lease; 409 includes `lease_busy`, `lease_expired`
+   and `gfsk_tag_reused`. On 503, transport loss, cancellation, a missing or
+   malformed reply, **do not blindly replay**. Reconcile and release. A reused
+   tag is rejected, not a cache of the original result.
+5. **POST** `/renew` with `{"lease_id":"<lease>","ttl_s":120}` every 30 s.
+   The outer lease and modem timer are independent. During discovery/transfer
+   keep polling `/gfsk_rx` even when idle: Core renews the 30 s device timer
+   on RX/TX after 10 s. Only `/renew` extends the Repeater deadline.
+6. Stop issuing requests, then **POST** `/release` with
+   `{"lease_id":"<lease>","radio_closed":true}`. Verify idle and healthy
+   `radio_status` before revoking a temporary key. If the caller loses a
+   response, check status with the same principal before deciding what to do.
+   Release, expiry and shutdown fence new sends. A frame already on air cannot
+   be recalled. Native checkpoint recovery and managed-holder checks still apply.
+
+Do not use a firmware START command as a discovery probe. A real target may
+start erasing before answering. Discovery only needs RX and a beacon source.

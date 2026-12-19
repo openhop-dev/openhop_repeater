@@ -211,6 +211,11 @@ curl -H "Authorization: Bearer $TOKEN" \
   "http://127.0.0.1:8000/api/plugins/logs?id=openhop.nomad&tail=100"
 ```
 
+## Modem radio leases
+
+See [GFSK packet leases on a TCP modem](modem-gfsk.md) for the protocol-2
+RX and explicit duplex contracts, timing, errors and release requirements.
+
 ## Plugin configuration
 
 Each plugin owns `$OPENHOP_PLUGIN_DATA/config.json`. The manager treats it as an
