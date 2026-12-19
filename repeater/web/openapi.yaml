@@ -672,6 +672,17 @@ paths:
                     $ref: '#/components/schemas/SensorSummary'
                   mcp:
                     $ref: '#/components/schemas/MCPHealth'
+                  metrics_storage:
+                    type: object
+                    description: Where packets and statistics are stored (repeater-volatile.db, metrics.rrd).
+                    properties:
+                      volatile:
+                        type: boolean
+                        description: True when stored on a RAM-backed filesystem (tmpfs, ramfs), so the data is lost at restart. False when persistent or when detection is impossible.
+                      since:
+                        type: number
+                        nullable: true
+                        description: Unix timestamp of the oldest data available.
 
   /gps:
     get:
