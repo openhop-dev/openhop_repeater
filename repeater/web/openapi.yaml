@@ -6942,7 +6942,9 @@ components:
             properties:
               key: {type: string}
               requested: {type: boolean}
-              state: {type: string}
+              state:
+                type: string
+                description: Local target state. login_timeout means no valid login reply; password_paused means two timeouts put the supplied password version on hold. Neither proves rejection.
               last_attempt: {type: number, nullable: true, description: Unix seconds}
               last_ok: {type: number, nullable: true, description: Unix seconds}
               misses: {type: integer}
@@ -6956,7 +6958,9 @@ components:
             properties:
               key: {type: string}
               at: {type: number, description: Unix seconds}
-              state: {type: string}
+              state:
+                type: string
+                description: Local attempt result. login_timeout means no valid login reply, no_reply means no reading, and send_failed means the send was not confirmed. MQTT claims use a separate set of states.
               method: {type: string}
               radio: {type: string, description: Local radio selected for this attempt}
               battery_mv: {type: integer}

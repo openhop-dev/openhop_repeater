@@ -3159,9 +3159,9 @@ class APIEndpoints:
             return self._error(str(e))
 
     def _polling_call(self, operation, body=None, mqtt_updates=None):
-        from repeater.observer_polling.settings import Conflict, DEFAULTS
+        from repeater.observer_polling.settings import Conflict, DEFAULTS, revision
 
-        if not is_owner_session():
+        if operation != "inactive_mqtt" and not is_owner_session():
             return self._owner_session_required("manage observer polling")
         service = getattr(self.daemon_instance, "observer_polling", None)
         if not service or not self.event_loop or not self.event_loop.is_running():
@@ -3171,6 +3171,15 @@ class APIEndpoints:
         async def invoke():
             if operation == "status":
                 return await service.refresh()
+            if operation == "inactive_mqtt":
+                # A broker-only save while polling is off needs no polling
+                # authority. Never take a polling draft from this caller or
+                # return an owner snapshot. A racing enable must conflict.
+                current = service.options
+                if current["enabled"]:
+                    raise Conflict
+                await service.update(revision(current), current, mqtt_updates=mqtt_updates)
+                return {"persisted": True, "restart_required": True}
             field = "settings" if operation == "update" else "key"
             if not isinstance(body, dict) or set(body) != {"revision", field}:
                 raise ValueError("Invalid polling request.")
@@ -3801,6 +3810,10 @@ class APIEndpoints:
                         "settings": current,
                     }
                     return self._polling_call("update", preserved, mqtt_updates)
+                if getattr(self.daemon_instance, "observer_polling", None) is not None:
+                    # Record the pending restart even when enabling polling
+                    # and editing the connection are two separate saves.
+                    return self._polling_call("inactive_mqtt", mqtt_updates=mqtt_updates)
             if not mqtt_updates:
                 return self._error("No valid settings provided")
 

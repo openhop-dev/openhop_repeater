@@ -18,7 +18,7 @@ In **Broker Settings**, add a broker **From Template** or use a matching enabled
 | Meshat.se | `meshcore-mqtt.meshat.se` | `https://beacon.meshat.se` |
 | MeshCore.CA | `mqtt1.meshcore.ca` or `mqtt2.meshcore.ca` | `https://live.meshcore.ca` |
 
-Review the draft, add authorized targets or separately opt in to coordinator requests, then choose **Save Settings**. **Cancel** discards the draft. The shortcut never replaces a custom coordinator or enables GPS or community requests. Only one broker is selected, even if both primary and backup are configured.
+Review the draft, add authorized targets or separately opt in to coordinator requests, then choose **Save Settings**. **Cancel** discards the draft. Changing the coordinator, including typing a new URL, clears GPS and community requests in the draft. Opt in again only if you want to share with that destination. Only one broker is selected, even if both primary and backup are configured.
 
 To add support for another network, verify its HTTPS `GET /api/guest-polling/policy` advertises `reading_format: telemetry` and the preset's MQTT hosts in `mqtt_hosts`. Set `polling_url` alongside `website` in its bundled `repeater/presets/*.yaml` file, not inside `brokers`. Use the base URL without `/api`. No frontend network list or runtime discovery is needed. In `config.yaml`, a broker preset alone still configures MQTT only; polling requires its own explicit `mqtt_brokers.polling` settings.
 
@@ -31,7 +31,7 @@ Choose one of these modes:
 
 Leave **Radio** on **All Radios (Auto)** (the default) or choose a specific radio. Auto uses one radio per target, **not** one poll per radio. The recent polls list shows which radio was selected for each attempt.
 
-Set a combined limit from 1 to 8. Configured targets have priority; requested targets use the remaining seats. Keep GPS publishing off unless you have explicit permission to share location. Use **Save Settings**. A polling-only change applies immediately. If the same save changes the MQTT configuration, restart the repeater when prompted; polling waits rather than using an outdated connection. **Cancel** discards the draft.
+Set a combined limit from 1 to 8. Configured targets have priority; requested targets use the remaining seats. Keep GPS publishing off unless you have explicit permission to share location. Use **Save Settings**. Polling-only changes apply immediately unless a broker or IATA change is waiting for a restart. If you defer that restart, enabling polling later still waits for the new connection. **Cancel** discards the draft.
 
 For a YAML-only install, add `polling` under the **existing** `mqtt_brokers` in `config.yaml` and restart the daemon. Here is a disabled example; replace the broker name with an exact match and add an authorized target before enabling:
 
@@ -64,6 +64,12 @@ The first start creates a private device polling identity in `observer-polling/d
 - The coordinator returns policy and assignments over HTTPS. The first poll waits for a claim and a subsequent owners refresh or the startup hold. Refreshes are paced at ten minutes. No valid policy, blocked/paused observer, unsupported format, no matching broker or unavailable radio means no new polls. An observer without approval can still have no assignments. A server-selected target still needs direct evidence. An observer will not poll in `no_tx` mode.
 - The observer publishes to **one existing session**, never to every broker. Expect `meshcore/<IATA>/<OBSERVER>/polling` (signed claims in coordinated mode), `pollkey` (retained, signed by both identities), and `telemetry` (signed v2 readings). The subscriber must receive those topics, and the observer broker account must be allowed to publish them. The analyzer needs no MQTT downlink. A successful local queue handoff does not prove delivery; check subscriber receipt, then analyzer acceptance and the reading timestamp.
 - Requested password envelopes are authenticated against the observer, target and version. They are not saved to YAML or returned by the API. A malformed envelope never triggers a fallback login. The owner panel shows up to 32 recent attempts in memory, including available local measurements. These are radio results, not delivery receipts. For requested targets a reset waits for a fresh coordinator assignment; two consecutive unanswered logins latch a credential version. A passwordless success does not re-enable that version. Disabling polling cancels the worker and discards assignments and unsent readings. A packet already handed to a radio or MQTT library cannot be recalled. Retained public bindings are not deleted by disabling polling.
+
+## Reading a missed poll
+
+**Login timed out** means no valid login reply arrived in time. It does not prove the password was wrong. **No data reply** means the poll timed out without a reading. **Send failed** means openHop could not confirm the send. Check the selected radio in **Recent polls** before changing access settings.
+
+These misses count toward the normal schedule. The signed claim reports `no_reply` for an unanswered guest login, even after repeated misses. Two unanswered logins with the same supplied password version put that version on hold (`login_failed` in the claim). The hold survives unrelated live edits, such as changing the slot limit, and a later guest success. A new version or a dropped assignment clears the hold. An admin response still stops polling immediately.
 
 ## Protocol boundaries
 

@@ -58,11 +58,28 @@ class Schedule:
         self.evidence = OrderedDict()
         self.cooldowns = OrderedDict()
         self.targets = {key: Target(False) for key in settings["targets"]}
+        self._pending_logins: dict[str, Target] = {}
         self.stopped = set()
         self.owner_generation = 0
         self.started = self.hold_from = now
         self.last_poll = self.first_claim = self.last_answer = 0
         self.plan = Plan()
+
+    def inherit_login_failures(self, previous):
+        """Keep version holds through live edits, never assignments or envelopes."""
+        if not self.config["requests"] or self.config["url"] != previous.config["url"]:
+            return
+        # Several saves can precede the next successful owners refresh.
+        self._pending_logins = previous._pending_logins.copy()
+        for key, target in previous.targets.items():
+            if target.requested and target.failures:
+                self._pending_logins[key] = Target(
+                    requested=True,
+                    password_version=target.password_version,
+                    has_password=target.has_password,
+                    failures=target.failures,
+                    misses=target.misses,
+                )
 
     def refresh(self, plan, now):
         if plan.blocked(now) or self.plan.blocked(now):
@@ -82,8 +99,14 @@ class Schedule:
                 entries[key] = entry
         self.plan = replace(plan, nodes=entries)
         self.targets = {
-            key: self.targets.get(key, Target(key not in cfg["targets"])) for key in keys
+            key: self.targets.get(key)
+            or self._pending_logins.get(key)
+            or Target(key not in cfg["targets"])
+            for key in keys
         }
+        # A dropped assignment retires the hold. A reoffered version is
+        # checked by password_changed before it can authorize a login.
+        self._pending_logins.clear()
         for key, t in self.targets.items():
             if t.requested:
                 t.awaiting_owner = False
@@ -231,11 +254,11 @@ class Schedule:
 
     def finish(self, key, status, now, sample):
         t = self.targets[key]
-        t.state = status if status != "send_failed" else "no_reply"
+        t.state = status
         if status == "ok" and sample:
             t.misses = 0
             # Guest success after envelope removal says nothing about the
-            # rejected password. Keep that version latched until replacement.
+            # previous password. Keep that version latched until replacement.
             if t.has_password:
                 t.failures = 0
             t.last_ok = now
@@ -249,24 +272,29 @@ class Schedule:
             t.misses = min(t.misses + 1, 255)
             t.access = ""
             if t.requested and self.plan.nodes[key].has_password:
-                if status == "login_failed":
+                if status == "login_timeout":
                     t.failures += 1
-                    # Beacon treats login_failed as a reason to retire the
-                    # password. A single lost reply is not enough evidence.
-                    if t.failures < 2:
-                        t.state = "no_reply"
                 elif status == "no_reply":
                     # The login succeeded; the subsequent data request timed out.
                     t.failures = 0
 
-    def state(self, key, now):
+    def state(self, key, now, *, for_claim=False):
+        """Keep local diagnostics distinct from Beacon's signed claim states."""
         if key in self.stopped:
             return "admin_stop"
-        if self.targets[key].failures >= 2:
-            return "login_failed"
+        t = self.targets[key]
+        if t.failures >= 2:
+            # Only a latched envelope version warrants retiring a credential.
+            # Keep reporting the latch even if the coordinator withdrew it.
+            if for_claim:
+                return "login_failed"
+            if t.has_password:
+                return "password_paused"
         if not self.direct(key, now):
             return "not_direct"
-        return self.targets[key].state
+        if for_claim and t.state in ("login_timeout", "send_failed"):
+            return "no_reply"
+        return t.state
 
     def claim_nodes(self, now):
         nodes = []
@@ -277,7 +305,7 @@ class Schedule:
             item = dict(
                 node_id=key,
                 key="password" if t.requested and owner.has_password else "own",
-                state=self.state(key, now),
+                state=self.state(key, now, for_claim=True),
                 misses=t.misses,
             )
             radio = self.radio_for(key, now)

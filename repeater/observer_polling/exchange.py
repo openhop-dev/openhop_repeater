@@ -336,7 +336,8 @@ class Exchange:
                 route_type="direct",
             )
             await self._send(attempt, login)
-            await attempt.wait(_LOGIN_SECONDS, "login_failed")
+            # Silence cannot distinguish a lost packet from a refused login.
+            await attempt.wait(_LOGIN_SECONDS, "login_timeout")
             if attempt.flooded:
                 await attempt.wait(_FLOOD_SECONDS)
             teach = PacketBuilder.create_path_return(

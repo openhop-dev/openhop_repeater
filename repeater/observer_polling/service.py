@@ -106,8 +106,10 @@ class PollingService:
             self.detail = "Polling unavailable. Check the saved settings and private storage."
             log.warning("Observer polling could not start. Check polling settings and storage.")
 
-    def _start_worker(self):
+    def _start_worker(self, previous=None):
         self.schedule = Schedule(self.options, time.time(), available_radios=self.available_radios)
+        if previous is not None:
+            self.schedule.inherit_login_failures(previous)
         self.schedule.cooldowns = self.cooldowns
         self.schedule.stopped.update(self.store.stopped)
         self.daemon.advert_helper.polling_observer = self.on_advert
@@ -233,11 +235,16 @@ class PollingService:
                 radio = candidate["radio"]
                 if radio and radio != self.options["radio"] and radio not in self.radios():
                     raise ValueError("Choose an active radio or automatic selection.")
-                names = self.brokers()
-                if mqtt_updates and "brokers" in mqtt_updates:
+                rows = (mqtt_updates or {}).get("brokers")
+                if rows is None and self.restart_pending:
+                    # Validate against the saved route, not the clients that
+                    # will be replaced when the pending restart takes effect.
+                    rows = (self.daemon.config.get("mqtt_brokers") or {}).get("brokers")
+                if rows is None:
+                    names = self.brokers()
+                else:
                     from repeater.data_acquisition.mqtt_handler import MC2MQTT_FORMATS
 
-                    rows = mqtt_updates["brokers"]
                     names = [
                         b.get("name")
                         for b in rows
@@ -265,13 +272,14 @@ class PollingService:
                 # broker list. Never send a new polling draft to an old endpoint.
                 self.restart_pending |= bool(mqtt_updates)
                 if self.options != candidate or self.state == "error" or self.restart_pending:
+                    previous = self.schedule
                     await self._halt()
                     self.options = candidate
                     if candidate["enabled"] and self.restart_pending:
                         self.state = "restart_required"
                         self.detail = "Restart the repeater to load the saved MQTT settings."
                     elif candidate["enabled"]:
-                        self._start_worker()
+                        self._start_worker(previous)
                 return self.snapshot()
             except (settings.Unconfirmed, asyncio.CancelledError):
                 # Never resume the previous worker on uncertain consent, radio,

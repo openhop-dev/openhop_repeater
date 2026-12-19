@@ -277,7 +277,7 @@ async def test_no_retries_or_fallback_for_missing_login_or_missing_data(monkeypa
             await peer.receive(peer.frame(peer.login()))
 
     peer.respond = selective
-    assert await peer.poll(password=supplied) == ("login_failed", None)
+    assert await peer.poll(password=supplied) == ("login_timeout", None)
     assert len(peer.frames) == 1
     assert await asyncio.wait_for(peer.poll(password=supplied), 0.5) == ("no_reply", None)
     assert [r[0] >> 2 for r in peer.frames] == [7, 7, 8, 0]
@@ -472,7 +472,7 @@ async def test_malformed_or_unrelated_login_never_authorizes_a_request(monkeypat
         await peer.receive(peer.frame(peer.login(4)))
 
     peer.respond = respond
-    assert await peer.poll() == ("login_failed", None)
+    assert await peer.poll() == ("login_timeout", None)
     assert not any(p.is_marked_do_not_retransmit() for p in peer.inbound[:5])
     assert len(peer.frames) == 1 and not peer.stops
 
@@ -871,7 +871,7 @@ async def test_login_fingerprint_and_recent_data_tags_cannot_authorize_another_p
 
     peer.respond = replies
     assert (await peer.poll("status"))[0] == "ok"
-    assert await peer.poll("status") == ("login_failed", None)
+    assert await peer.poll("status") == ("login_timeout", None)
     assert len(peer.frames) == 4
 
 

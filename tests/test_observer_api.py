@@ -14,6 +14,8 @@ import yaml
 from repeater.main import RepeaterDaemon
 from openhop_core.protocol import LocalIdentity
 from repeater.config_manager import ConfigManager
+from repeater.handler_helpers.advert import AdvertHelper
+from repeater.identity_manager import IdentityManager
 from repeater.web.api_endpoints import APIEndpoints
 from repeater.web.auth.cherrypy_tool import register_require_auth_tool
 from repeater.web.auth.jwt_handler import JWTHandler
@@ -64,6 +66,8 @@ async def test_owner_http_roundtrip_with_daemon(tmp_path, monkeypatch):
     daemon.config_manager = ConfigManager(str(f), conf, daemon)
     daemon.initialize = AsyncMock()
     daemon.local_identity = LocalIdentity()
+    daemon.identity_manager = IdentityManager(conf)
+    daemon.advert_helper = AdvertHelper(daemon.local_identity, None, conf)
     daemon._arm_exit_watchdog = lambda: None
     daemon._detect_container = lambda: False
     monkeypatch.setattr(asyncio.get_running_loop(), "add_signal_handler", lambda *_: None)
@@ -199,6 +203,38 @@ def exercise(port, token):
         },
     }
     assert call("_combined", {"X-API-Key": "local-test"}, mqtt)[0] == 403
+    # While polling is off, a broker-only save can be made by a legacy
+    # client. It must not grant access to the owner's polling snapshot.
+    code, first = call("_combined", {"X-API-Key": "local-test"}, {"brokers": mqtt["brokers"]})
+    assert code == 200 and first["data"]["restart_required"]
+    assert "polling" not in first["data"]
+    # Defer the restart. Auto and a newly saved, not-yet-loaded broker
+    # must both wait, even when the second save has no connection fields.
+    before = call(headers=owner)[1]["data"]
+    code, second = call(
+        "_update",
+        owner,
+        {
+            "revision": before["revision"],
+            "settings": {**candidate, "enabled": True, "url": "https://example.org"},
+        },
+    )
+    assert code == 200 and second["data"]["restart_required"]
+    assert second["data"]["polling"]["state"] == "restart_required"
+    pending = second["data"]["polling"]
+    named = {**pending["settings"], "broker": "Test"}
+    assert (
+        call(
+            "_update",
+            owner,
+            {"revision": pending["revision"], "settings": {**named, "broker": "unknown"}},
+        )[0]
+        == 400
+    )
+    code, third = call("_update", owner, {"revision": pending["revision"], "settings": named})
+    assert code == 200 and third["data"]["restart_required"]
+    assert third["data"]["polling"]["state"] == "restart_required"
+    mqtt["polling"]["revision"] = third["data"]["polling"]["revision"]
     code, result = call("_combined", owner, mqtt)
     assert code == 200 and result["data"]["restart_required"]
     assert result["data"]["polling"]["state"] == "restart_required"

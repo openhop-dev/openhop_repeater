@@ -86,6 +86,26 @@ def test_coordinated_hold_exclusion_standby_and_expiry():
     assert not s.plan.nodes
 
 
+def test_guest_login_silence_is_not_a_credential_failure_even_after_repeated_misses():
+    for requested in (False, True):
+        s = make(url="https://test.example", requests=True, targets=[] if requested else [A])
+        plan = control.Plan(nodes={A: control.Owner(requested=requested)})
+        s.heard(A, "east", NOW, -2)
+        s.claimed(NOW)
+        for index in range(4):
+            at = NOW + 1 + index * 3600
+            s.refresh(plan, at)
+            assert s.pick(at) == A
+            s.begin(A, at, radio="east")
+            s.finish(A, "login_timeout", at + 10, None)
+            (row,) = s.claim_nodes(at + 10)
+            assert row["state"] == "no_reply"
+            assert row["key"] == "own" and row["misses"] == index + 1
+            assert s.state(A, at + 10) == "login_timeout"
+            assert bool(row.get("requested")) is requested
+            assert s.pick(at + 11) is None
+
+
 def test_envelope_version_latch_and_paused_plan():
     s = make(url="https://test.example", requests=True, targets=[])
     entry = control.Owner(requested=True, has_password=True, envelope={"ver": 2})
@@ -97,7 +117,7 @@ def test_envelope_version_latch_and_paused_plan():
     assert s.pick(NOW + 2) == A
     for t in [NOW + 3, NOW + 3604]:
         s.begin(A, t)
-        s.finish(A, "login_failed", t, None)
+        s.finish(A, "login_timeout", t, None)
     s.refresh(p, NOW + 7205)
     assert s.pick(NOW + 7205) is None
     entry.envelope = {"ver": 3}
@@ -129,9 +149,10 @@ def test_envelope_claim_waits_for_two_unanswered_logins():
         s.refresh(p, at)
         assert s.pick(at) == A
         s.begin(A, at)
-        s.finish(A, "login_failed", at, None)
+        s.finish(A, "login_timeout", at, None)
         (row,) = s.claim_nodes(at)
         assert row["state"] == expected and row["misses"] == index + 1
+        assert s.state(A, at) == ("login_timeout" if index == 0 else "password_paused")
         assert s.eligible(A, at) == (index == 0)
 
 
@@ -140,13 +161,14 @@ def test_success_without_password_does_not_rehabilitate_a_refused_version():
     for at in (NOW + 2, NOW + 3602):
         s.refresh(p, at)
         s.begin(A, at)
-        s.finish(A, "login_failed", at, None)
+        s.finish(A, "login_timeout", at, None)
     guest = control.Plan(nodes={A: control.Owner(requested=True)})
     at = NOW + 7202
     s.refresh(guest, at)
     assert s.pick(at) == A
     s.begin(A, at)
     s.finish(A, "ok", at, {"access": "guest", "battery_mv": 4100})
+    assert s.state(A, at) == "ok"
     assert s.targets[A].last_ok == at and s.claim_nodes(at)[0]["state"] == "login_failed"
     at += 3600
     s.refresh(p, at)
@@ -159,7 +181,7 @@ def test_success_without_password_does_not_rehabilitate_a_refused_version():
 
 def test_answered_login_breaks_the_failure_streak_even_when_data_times_out():
     s, p = envelope_schedule()
-    for index, result in enumerate(("login_failed", "no_reply", "login_failed")):
+    for index, result in enumerate(("login_timeout", "no_reply", "login_timeout")):
         at = NOW + 2 + 3600 * index
         s.refresh(p, at)
         s.begin(A, at)

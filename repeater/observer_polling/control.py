@@ -6,6 +6,7 @@ import re
 import ssl
 from dataclasses import dataclass, field
 from datetime import datetime
+from typing import NoReturn
 from urllib.parse import urlencode, urlsplit
 
 from repeater import __version__
@@ -14,7 +15,7 @@ from .settings import coordinator, target_id
 BODY_LIMIT = 6144
 
 
-def _invalid(*_):
+def _invalid(*_) -> NoReturn:
     raise ValueError("Invalid polling response")
 
 
@@ -131,10 +132,19 @@ def _time(value):
         return 0.0
     if not isinstance(value, str):
         _invalid()
-    dt = datetime.fromisoformat(value.replace("Z", "+00:00"))
-    if dt.tzinfo is None:
+    # Python 3.10 only accepts three or six fractional digits. Normalize
+    # RFC 3339 timestamps to datetime's microsecond precision on all runtimes.
+    match = re.fullmatch(
+        r"(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(?:\.(\d+))?(Z|[+-]\d\d:[0-5]\d)",
+        value,
+        re.ASCII,
+    )
+    if not match:
         _invalid()
-    return dt.timestamp()
+    stamp, fraction, offset = match.groups()
+    micros = (fraction or "")[:6].ljust(6, "0")
+    zone = "+00:00" if offset == "Z" else offset
+    return datetime.fromisoformat(f"{stamp}.{micros}{zone}").timestamp()
 
 
 def _flag(item, field, default=False):

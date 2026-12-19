@@ -6,6 +6,38 @@ from repeater.observer_polling import control
 A, B, C, D = (c * 64 for c in "abcd")
 
 
+@pytest.mark.parametrize("suffix", ["Z", "+00:00", "-05:00"])
+@pytest.mark.parametrize("digits", ["", "1", "12", "123", "1234", "12345", "123456", "123456789"])
+def test_owner_and_pause_times_accept_fractional_seconds(digits, suffix):
+    from datetime import datetime, timezone
+
+    fraction = f".{digits}" if digits else ""
+    hour = "08" if suffix == "-05:00" else "13"
+    stamp = f"2026-12-18T{hour}:38:48{fraction}{suffix}"
+    expected = datetime(
+        2026, 12, 18, 13, 38, 48, int(digits[:6].ljust(6, "0")), tzinfo=timezone.utc
+    ).timestamp()
+    plan = control.parse(
+        {
+            "policy": {"reading_format": "telemetry", "paused": True, "paused_until": stamp},
+            "nodes": {A: {"role": "polling", "requested": True, "latest_ts": stamp}},
+        }
+    )
+    assert plan.nodes[A].latest == plan.until == expected
+    assert plan.blocked(expected - 1) == "paused" and not plan.blocked(expected)
+
+
+@pytest.mark.parametrize("suffix", [".12", ".12xZ", ".Z", ".12+25:00", ".12Zjunk"])
+def test_malformed_or_naive_owner_time_is_rejected(suffix):
+    with pytest.raises(ValueError):
+        control.parse(
+            {
+                "policy": {"reading_format": "telemetry"},
+                "nodes": {A: {"latest_ts": "2026-12-18T13:38:48" + suffix}},
+            }
+        )
+
+
 def test_owners_priority_and_fail_closed():
     policy = {
         "reading_format": "telemetry",

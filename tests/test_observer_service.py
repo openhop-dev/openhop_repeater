@@ -306,6 +306,53 @@ async def test_reset_waits_for_fresh_assignment(tmp_path, monkeypatch, in_flight
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("change_route", [False, True])
+async def test_password_hold_survives_live_edits_only_for_the_same_coordinator(
+    tmp_path, change_route
+):
+    svc = PollingService(station(tmp_path))
+    svc._run = asyncio.Event().wait
+    svc.start()
+    initial = {**svc.options, "url": "https://one.example", "enabled": True, "requests": True}
+    owner = control.Owner(requested=True, has_password=True, envelope={"ver": 7})
+    plan = control.Plan(nodes={KEY: owner})
+    now = time.time()
+    try:
+        saved = await svc.update(svc.snapshot()["revision"], initial)
+        svc.on_advert(KEY, "east", 1)
+        svc.schedule.claimed(now)
+        for at in (now + 1, now + 3602):
+            svc.schedule.refresh(plan, at)
+            assert svc.schedule.pick(at) == KEY
+            svc.schedule.begin(KEY, at, radio="east")
+            svc.schedule.finish(KEY, "login_timeout", at + 10, None)
+        assert svc.schedule.claim_nodes(at + 10)[0]["state"] == "login_failed"
+
+        updated = {**initial, "limit": 7}
+        if change_route:
+            updated["url"] = "https://two.example"
+        for limit in (7, 6):
+            saved = await svc.update(saved["revision"], {**updated, "limit": limit})
+            assert not svc.schedule.plan.nodes and not svc.schedule.targets
+        # Rebuild evidence and wait beyond cooldown before testing eligibility.
+        svc.on_advert(KEY, "east", 2)
+        sch = svc.schedule
+        sch.claimed(now + 7202)
+        sch.refresh(plan, now + 7203)
+        if change_route:
+            assert sch.pick(now + 7203) == KEY
+            return
+        assert sch.pick(now + 7203) is None
+        assert sch.state(KEY, now + 7203) == "password_paused"
+        assert sch.claim_nodes(now + 7203)[0]["state"] == "login_failed"
+        owner.envelope = {"ver": 8}
+        sch.refresh(plan, now + 7204)
+        assert sch.pick(now + 7204) == KEY
+    finally:
+        await svc.stop()
+
+
+@pytest.mark.asyncio
 async def test_requested_target_with_malformed_envelope_never_falls_back(tmp_path, monkeypatch):
     from repeater.observer_polling.worker import Worker
     from repeater.observer_polling.schedule import Schedule
@@ -337,6 +384,40 @@ async def test_requested_target_with_malformed_envelope_never_falls_back(tmp_pat
     assert s.schedule.targets[KEY].invalid_password
     assert s.schedule.claim_nodes(time.time())[0]["state"] != "login_failed"
     assert not s.history
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", ["login_timeout", "send_failed", "no_reply"])
+async def test_requested_miss_keeps_local_reason_but_signs_only_no_reply(tmp_path, outcome):
+    from repeater.observer_polling.schedule import Schedule
+    from repeater.observer_polling.worker import Worker
+
+    s = PollingService(station(tmp_path))
+    s.options = settings.parse(
+        {"enabled": True, "url": "https://example.org", "radio": "east", "requests": True}
+    )
+    s._ensure_store()
+    now = time.time()
+    s.schedule = Schedule(s.options, now - 900)
+    s.schedule.heard(KEY, "east", now - 20, -2)
+    s.schedule.claimed(now - 800)
+    s.schedule.refresh(control.Plan(nodes={KEY: control.Owner(requested=True)}), now - 5)
+    s.next_control = int(time.monotonic()) + 300
+    s.exchange = NS(poll=AsyncMock(return_value=(outcome, None)))
+    worker = Worker(s)
+    await worker.tick()
+    view = s.snapshot()
+    assert view["targets"][0]["state"] == view["history"][0]["state"] == outcome
+    assert view["targets"][0]["misses"] == 1
+    # Exercise the next periodic claim without advancing the RF cooldown.
+    s.next_claim = worker.claim_due = 0
+    await worker.tick()
+    s.exchange.poll.assert_awaited_once_with(KEY, "east", "status", None)
+    _, topic, payload = s.hub().publish_polling.call_args.args
+    assert topic == "polling" and payload["sig"]
+    (node,) = payload["nodes"]
+    assert node["requested"] and node["key"] == "own" and node["misses"] == 1
+    assert node["state"] == "no_reply"
 
 
 @pytest.mark.asyncio
