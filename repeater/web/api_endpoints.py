@@ -9512,7 +9512,8 @@ class APIEndpoints:
         Redacted sentinel values ("*** REDACTED ***") are skipped so that
         existing passwords / keys are preserved.
         Omitted modem TCP tokens are also preserved; radios must match by id
-        and radio_type. An explicit empty token still clears authentication.
+        and radio_type, their own or the inherited top-level one. An explicit
+        empty token still clears authentication.
 
         If the import contains a non-redacted identity_key (from a full backup),
         it will be restored.  Redacted or missing identity keys are left unchanged.
@@ -9595,15 +9596,19 @@ class APIEndpoints:
                 for entry in current_radios
                 if isinstance(entry, dict) and entry.get("id") is not None
             }
+            # An entry without its own radio_type inherits the top-level one.
+            current_root_type = current_config.get("radio_type")
+            imported_root_type = imported_config.get("radio_type", current_root_type)
             imported_radios = imported_config.get("radios")
             if isinstance(imported_radios, list):
                 for entry in imported_radios:
                     if not isinstance(entry, dict):
                         continue
                     current_entry = current_radios_by_id.get(entry.get("id"))
+                    imported_type = entry.get("radio_type", imported_root_type)
                     if current_entry is not None and (
-                        entry.get("radio_type") is None
-                        or current_entry.get("radio_type") != entry.get("radio_type")
+                        imported_type is None
+                        or current_entry.get("radio_type", current_root_type) != imported_type
                     ):
                         current_entry = None
                     current_radio_tcp = (
