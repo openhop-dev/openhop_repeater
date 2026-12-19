@@ -1331,7 +1331,7 @@ class UpdateAPIEndpoints:
             last_idx = 0
             last_state = None
 
-            while True:
+            while cherrypy.engine.state is not cherrypy.engine.states.STOPPING:
                 try:
                     snap = _state.snapshot()
                     current_state = snap["state"]

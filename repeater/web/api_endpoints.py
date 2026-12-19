@@ -2357,7 +2357,7 @@ class APIEndpoints:
                     "\n\n"
                 )
 
-                while True:
+                while cherrypy.engine.state is not cherrypy.engine.states.STOPPING:
                     response = self.gps()
                     if response.get("success"):
                         snapshot = response.get("data")
@@ -4178,12 +4178,14 @@ class APIEndpoints:
 
                 backlog = _log_buffer.snapshot(since_id=cursor)
                 for entry in backlog:
+                    if cherrypy.engine.state is cherrypy.engine.states.STOPPING:
+                        return
                     last_sent_id = entry.get("id", last_sent_id)
                     yield encode_event(
                         {"type": "log", "entry": entry}, event_name="log", event_id=entry.get("id")
                     )
 
-                while True:
+                while cherrypy.engine.state is not cherrypy.engine.states.STOPPING:
                     try:
                         entry = subscriber.get(timeout=15.0)
                     except Exception:
@@ -4192,6 +4194,8 @@ class APIEndpoints:
                         )
                         continue
 
+                    if entry is None:
+                        return
                     entry_id = entry.get("id")
                     if (
                         last_sent_id is not None
@@ -5909,7 +5913,7 @@ class APIEndpoints:
 
                 last_message_index = len(self.cad_calibration.message_queue)
 
-                while True:
+                while cherrypy.engine.state is not cherrypy.engine.states.STOPPING:
                     current_queue_length = len(self.cad_calibration.message_queue)
                     if current_queue_length > last_message_index:
                         for i in range(last_message_index, current_queue_length):
@@ -6802,7 +6806,7 @@ class APIEndpoints:
 
             current_cursor = cursor
             try:
-                while True:
+                while cherrypy.engine.state is not cherrypy.engine.states.STOPPING:
                     event_state = discovery_helper.get_events_since(session_id, current_cursor)
                     if event_state is None:
                         yield self._encode_sse_event(
