@@ -33,7 +33,7 @@ try:
         shutdown_websocket,
     )
 
-    from .companion_ws_proxy import CompanionFrameWebSocket
+    from .companion_ws_proxy import AUTH_SUBPROTOCOL, CompanionFrameWebSocket
     from .companion_ws_proxy import set_daemon as _set_companion_daemon
 
     WEBSOCKET_AVAILABLE = True
@@ -745,6 +745,7 @@ class HTTPStatsServer:
                         config["/ws/companion_frame"] = {
                             "tools.websocket.on": True,
                             "tools.websocket.handler_cls": CompanionFrameWebSocket,
+                            "tools.websocket.protocols": [AUTH_SUBPROTOCOL],
                             "tools.trailing_slash.on": False,
                             "tools.require_auth.on": False,
                             "tools.gzip.on": False,
