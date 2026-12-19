@@ -7,9 +7,12 @@ while a single-radio node stores NULL and gets byte-for-byte the answers it had.
 
 from __future__ import annotations
 
+import asyncio
 import sqlite3
+import threading
 import time
 from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, create_autospec, patch
 
@@ -49,6 +52,88 @@ def _noise(handler: SQLiteHandler, dbm: float, radio_id=None, ago: float = 60.0)
 
 def _crc(handler: SQLiteHandler, count: int, radio_id=None, ago: float = 60.0) -> None:
     handler.store_crc_errors({"timestamp": time.time() - ago, "count": count, "radio_id": radio_id})
+
+
+@pytest.fixture
+def metric_collector(tmp_path):
+    collector = StorageCollector.__new__(StorageCollector)
+    collector.sqlite_handler = SQLiteHandler(tmp_path)
+    collector._pending_tasks = set()
+    collector._last_noise_floor_dbm = None
+    collector.mqtt_handler = None
+    collector.glass_publish_callback = None
+    with ThreadPoolExecutor(max_workers=1) as writer:
+        collector._db_executor = writer
+        yield collector
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("metric", ["noise_floor", "crc_errors"])
+async def test_metric_storage_leaves_event_loop_responsive(metric_collector, monkeypatch, metric):
+    collector = metric_collector
+    writer_id = collector._db_executor.submit(threading.get_ident).result(timeout=2)
+    loop_ran = threading.Event()
+    observations = []
+    original = getattr(collector.sqlite_handler, f"store_{metric}")
+
+    def slow_write(record):
+        observations.append((loop_ran.wait(2), threading.get_ident()))
+        original(record)
+
+    monkeypatch.setattr(collector.sqlite_handler, f"store_{metric}", slow_write)
+    callback = asyncio.get_running_loop().call_soon(loop_ran.set)
+    try:
+        if metric == "noise_floor":
+            collector.record_noise_floor(-118.0, publish=False)
+        else:
+            collector.record_crc_errors(3, publish=False)
+        await asyncio.wrap_future(collector._db_executor.submit(lambda: None))
+        assert observations == [(True, writer_id)]
+    finally:
+        callback.cancel()
+        loop_ran.set()
+
+
+@pytest.mark.asyncio
+async def test_queued_metric_samples_preserve_attribution_and_publishing(metric_collector):
+    collector = metric_collector
+    entered = threading.Event()
+    release = threading.Event()
+    published = []
+    collector.glass_publish_callback = lambda kind, record: published.append((kind, record))
+
+    def hold_writer():
+        entered.set()
+        release.wait(5)
+
+    collector._db_executor.submit(hold_writer)
+    assert entered.wait(2)
+    try:
+        with patch("repeater.data_acquisition.storage_collector.time.time", return_value=1234.5):
+            collector.record_noise_floor(-118.0)
+            collector.record_crc_errors(2)
+            collector.record_noise_floor(-95.0, "link", publish=False)
+            collector.record_crc_errors(7, "link", publish=False)
+        assert collector._last_noise_floor_dbm == -118.0
+        await asyncio.sleep(0)
+        assert published == [
+            ("noise_floor", {"timestamp": 1234.5, "noise_floor_dbm": -118.0}),
+            ("crc_errors", {"timestamp": 1234.5, "count": 2}),
+        ]
+        with sqlite3.connect(collector.sqlite_handler.sqlite_path) as db:
+            assert db.execute("SELECT COUNT(*) FROM noise_floor").fetchone()[0] == 0
+            assert db.execute("SELECT COUNT(*) FROM crc_errors").fetchone()[0] == 0
+    finally:
+        release.set()
+        await asyncio.wrap_future(collector._db_executor.submit(lambda: None))
+
+    with sqlite3.connect(collector.sqlite_handler.sqlite_path) as db:
+        assert db.execute(
+            "SELECT timestamp, noise_floor_dbm, radio_id FROM noise_floor ORDER BY id"
+        ).fetchall() == [(1234.5, -118.0, None), (1234.5, -95.0, "link")]
+        assert db.execute(
+            "SELECT timestamp, count, radio_id FROM crc_errors ORDER BY id"
+        ).fetchall() == [(1234.5, 2, None), (1234.5, 7, "link")]
 
 
 @pytest.fixture

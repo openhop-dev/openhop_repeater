@@ -554,7 +554,7 @@ class StorageCollector:
         *,
         publish: bool = True,
     ):
-        """Record noise floor to storage and defer network publishing to background tasks.
+        """Queue noise floor storage and defer network publishing to background tasks.
 
         ``radio_id`` is the radio the sample was read from, NULL on a
         single-radio node. Only the default radio's sample is published: the
@@ -563,7 +563,9 @@ class StorageCollector:
         work). The published record keeps its existing shape.
         """
         noise_record = {"timestamp": time.time(), "noise_floor_dbm": noise_floor_dbm}
-        self.sqlite_handler.store_noise_floor({**noise_record, "radio_id": radio_id})
+        self._submit_db(
+            self.sqlite_handler.store_noise_floor, {**noise_record, "radio_id": radio_id}
+        )
         if not publish:
             return
         self._last_noise_floor_dbm = noise_floor_dbm
@@ -592,13 +594,13 @@ class StorageCollector:
         *,
         publish: bool = True,
     ):
-        """Record a batch of CRC errors detected since last poll and defer publishing.
+        """Queue a batch of CRC errors detected since last poll and defer publishing.
 
         Publishing follows the same rule as ``record_noise_floor``: every radio's
         delta is stored, only the default radio's is published.
         """
         crc_record = {"timestamp": time.time(), "count": count}
-        self.sqlite_handler.store_crc_errors({**crc_record, "radio_id": radio_id})
+        self._submit_db(self.sqlite_handler.store_crc_errors, {**crc_record, "radio_id": radio_id})
         if not publish:
             return
         self._schedule_background(
