@@ -776,6 +776,35 @@ def test_stats_omits_top_level_and_multi_radio_modem_tokens(cherrypy_ctx):
     assert config["radios"][0]["modem_tcp"]["token"] == "nested-secret"
 
 
+def test_stats_reports_tcp_token_presence_outside_editable_radio_config(cherrypy_ctx):
+    del cherrypy_ctx
+    config = {
+        "radio_type": "pymc_tcp",
+        "pymc_tcp": {"host": "root.local", "token": "root-secret"},
+        "radios": [
+            {"id": "a", "radio_type": "modem_tcp", "modem_tcp": {"token": "a-secret"}},
+            {"id": "b", "radio_type": "modem_tcp", "modem_tcp": {"token": "b-secret"}},
+            {"radio_id": "inherited", "pymc_tcp": {"host": "inherited.local"}},
+            {"id": "open", "modem_tcp": {"token": ""}},
+            {"id": "usb", "radio_type": "modem_usb"},
+        ],
+        "fabric": {"default_radio": "b", "tx_mode": "bridge"},
+    }
+    api = _make_api(config)
+    api.stats_getter = lambda: {}
+
+    result = api.stats()
+
+    assert result["modem_tcp_token_status"] == {
+        "top_level": True,
+        "by_radio": {"a": True, "b": True, "inherited": True, "open": False},
+    }
+    assert result["modem_tcp"] == {"host": "root.local"}
+    assert all("token" not in r.get("modem_tcp", {}) for r in result["radios"])
+    assert "-secret" not in str(result)
+    assert config["radios"][0]["modem_tcp"]["token"] == "a-secret"
+
+
 def test_stats_replaces_mqtt_broker_passwords_with_the_sentinel(cherrypy_ctx):
     del cherrypy_ctx
     mqtt_brokers = {"brokers": [{"name": "lan", "username": "u", "password": "mqtt-pw"}]}
@@ -1167,6 +1196,46 @@ def test_config_import_radio_tokens_follow_ids_when_sections_are_omitted(cherryp
         {"id": radio_id, "radio_type": "modem_tcp", "modem_tcp": {"token": f"{radio_id}-secret"}}
         for radio_id in ("second", "first")
     ]
+
+
+@pytest.mark.parametrize(
+    ("stored_type", "incoming_type", "incoming_root", "kept"),
+    [
+        ({}, {}, {}, True),
+        ({}, {"radio_type": "modem_tcp"}, {}, True),
+        ({"radio_type": "modem_tcp"}, {}, {}, True),
+        ({}, {}, {"radio_type": "modem_usb"}, False),
+    ],
+    ids=["both-inherit", "incoming-explicit", "stored-explicit", "root-type-changed"],
+)
+def test_config_import_radio_token_follows_the_inherited_radio_type(
+    cherrypy_ctx, stored_type, incoming_type, incoming_root, kept
+):
+    request, _ = cherrypy_ctx
+    request.method = "POST"
+    request.user = {"username": "admin", "auth_type": "jwt"}
+    api = _make_api(
+        {
+            "radio_type": "modem_tcp",
+            "radios": [
+                {
+                    "id": "tcp",
+                    **stored_type,
+                    "modem_tcp": {"host": "old.local", "token": "stored-secret"},
+                }
+            ],
+        }
+    )
+    incoming = {
+        "id": "tcp",
+        **incoming_type,
+        "modem_tcp": {"host": "new.local", "token": "*** REDACTED ***"},
+    }
+    request.json = {"config": {**incoming_root, "radios": [incoming]}}
+
+    assert api.config_import()["success"] is True
+    expected = {"host": "new.local", "token": "stored-secret"} if kept else {"host": "new.local"}
+    assert api.config["radios"][0]["modem_tcp"] == expected
 
 
 def test_openapi_success_sets_content_type(cherrypy_ctx):

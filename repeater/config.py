@@ -1191,6 +1191,27 @@ def _merge_radio_entry(global_config: dict, entry: dict) -> dict:
     return merged
 
 
+def modem_tcp_token_status(config: dict) -> dict:
+    """Report presence, never the token, from the normalized config before redaction."""
+
+    def configured(board: dict) -> bool:
+        tcp = board.get("modem_tcp")
+        return isinstance(tcp, dict) and bool(tcp.get("token"))
+
+    by_radio = {}
+    entries = config.get("radios")
+    if isinstance(entries, list):
+        for entry in entries:
+            try:
+                board = _merge_radio_entry(config, entry)
+            except ValueError:
+                # Incomplete entries must not break the rest of the stats response.
+                continue
+            if str(board.get("radio_type")).strip().lower() == "modem_tcp":
+                by_radio[board["_radio_id"]] = configured(board)
+    return {"top_level": configured(config), "by_radio": by_radio}
+
+
 @lru_cache(maxsize=32)
 def _names_rx_radio_id(func) -> bool:
     """Signature check, cached: this runs once per forwarded packet."""
