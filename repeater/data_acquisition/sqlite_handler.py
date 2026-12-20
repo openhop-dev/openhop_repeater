@@ -1359,6 +1359,11 @@ class SQLiteHandler:
                     "CREATE INDEX IF NOT EXISTS idx_packets_timestamp ON packets(timestamp)"
                 )
                 conn.execute("CREATE INDEX IF NOT EXISTS idx_packets_type ON packets(type)")
+                # Retrieve recent packets of one type without sorting its entire history.
+                conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_packets_type_timestamp "
+                    "ON packets(type, timestamp)"
+                )
                 conn.execute("CREATE INDEX IF NOT EXISTS idx_packets_hash ON packets(packet_hash)")
                 # idx_packets_upstream_time is intentionally NOT created here.
                 # It spans upstream_hash / upstream_hash_size, which only exist

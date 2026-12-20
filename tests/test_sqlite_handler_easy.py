@@ -403,6 +403,95 @@ def test_recent_packet_queries_include_ids_and_preserve_duplicate_hash_rows(tmp_
     assert by_id["packet_hash"] == "same-hash"
 
 
+@pytest.mark.parametrize(
+    "filters,expected_timestamps,expected_index",
+    [
+        pytest.param(
+            {"packet_type": 5, "start_timestamp": 1000, "limit": 3},
+            [1050, 1040, 1030],
+            "idx_packets_type_timestamp",
+            id="recent-group-text",
+        ),
+        pytest.param(
+            {"packet_type": 5, "start_timestamp": 1000, "end_timestamp": 1040},
+            [1040, 1030, 1020, 1010, 1000],
+            "idx_packets_type_timestamp",
+            id="inclusive-time-bounds",
+        ),
+        pytest.param(
+            {"packet_type": 5, "route": 2, "start_timestamp": 1000, "limit": 2, "offset": 1},
+            [1030, 1010],
+            "idx_packets_type_timestamp",
+            id="route-filter-and-offset",
+        ),
+        pytest.param(
+            {"packet_type": 5, "limit": 3, "offset": 1},
+            [1040, 1030, 1020],
+            "idx_packets_type_timestamp",
+            id="all-history-type-filter",
+        ),
+        pytest.param({"packet_type": 13}, [250], "idx_packets_type_timestamp", id="rare-old-type"),
+        pytest.param(
+            {"packet_type": 14, "start_timestamp": 1000},
+            [],
+            "idx_packets_type_timestamp",
+            id="absent-type",
+        ),
+        pytest.param(
+            {"start_timestamp": 1000, "end_timestamp": 1050, "limit": 2, "offset": 1},
+            [1045, 1040],
+            "idx_packets_timestamp",
+            id="untyped-time-window",
+        ),
+        pytest.param(
+            {"route": 1, "start_timestamp": 1000, "end_timestamp": 1050, "limit": 2},
+            [1045, 1040],
+            "idx_packets_timestamp",
+            id="route-only-time-window",
+        ),
+    ],
+)
+def test_filtered_packets_use_ordered_index_and_preserve_results(
+    tmp_path, filters, expected_timestamps, expected_index
+):
+    handler = _make_handler(tmp_path)
+    # Historical group text dominates its type index; recent traffic includes
+    # other types, so a small requested window must still be a bounded seek.
+    records = [(-i, 5, 1) for i in range(1, 385)]
+    records += [(1100 + i, 1, 1) for i in range(96)]
+    records += [(1000 + i * 10, 5, 1 + i % 2) for i in range(6)]
+    records += [(1045, 1, 1), (1035, 1, 1), (250, 13, 1)]
+    with handler._connect() as conn:
+        conn.executemany(
+            "INSERT INTO packets (timestamp, type, route, length, transmitted, is_duplicate) "
+            "VALUES (?, ?, ?, 12, 0, 0)",
+            records,
+        )
+
+    queries = []
+    try:
+        conn.set_trace_callback(queries.append)
+        try:
+            packets = handler.get_filtered_packets(**filters)
+        finally:
+            conn.set_trace_callback(None)
+
+        assert [packet["timestamp"] for packet in packets] == expected_timestamps
+        # Inspect the actual query emitted by the public method, including all
+        # projected columns and parameters, rather than a simplified duplicate.
+        selects = [query for query in queries if query.lstrip().startswith("SELECT")]
+        assert len(selects) == 1
+        plan = [row[3] for row in conn.execute("EXPLAIN QUERY PLAN " + selects[0])]
+        assert any(expected_index in detail for detail in plan), plan
+        assert not any("TEMP B-TREE" in detail for detail in plan), plan
+        if "start_timestamp" in filters:
+            assert any("timestamp>?" in detail for detail in plan), plan
+        if "end_timestamp" in filters:
+            assert any("timestamp<?" in detail for detail in plan), plan
+    finally:
+        conn.close()
+
+
 def test_verify_api_token_last_used_throttle(tmp_path, monkeypatch):
     h = _make_handler(tmp_path)
     h._api_token_last_used_interval_sec = 300

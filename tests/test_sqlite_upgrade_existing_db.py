@@ -301,6 +301,30 @@ def _index_columns(path, name):
         con.close()
 
 
+@pytest.mark.parametrize("database", ["fresh", "legacy", "current"])
+def test_packet_type_timestamp_index_is_created_and_restart_safe(tmp_path, database):
+    path = tmp_path / "repeater.db"
+    if database == "legacy":
+        _make_legacy_db(path)
+    elif database == "current":
+        handler = SQLiteHandler(tmp_path)
+        handler.store_packet({"timestamp": 1.0, "type": 1, "length": 10})
+        with handler._connect() as conn:
+            conn.execute("DROP INDEX IF EXISTS idx_packets_type_timestamp")
+        conn.close()
+
+    expected_rows = [] if database == "fresh" else [(1.0, 1, 10)]
+    for _ in range(2):
+        handler = SQLiteHandler(tmp_path)
+        assert _index_columns(path, "idx_packets_type_timestamp") == ("type", "timestamp")
+        assert {"idx_packets_type", "idx_packets_timestamp"} <= _indexes(path)
+        with handler._connect() as conn:
+            assert conn.execute("SELECT timestamp, type, length FROM packets").fetchall() == (
+                expected_rows
+            )
+        conn.close()
+
+
 def test_upgrade_widens_the_existing_airtime_index_to_radio_ids(legacy_db):
     """An install that already built the four-column index gets it rebuilt.
 
