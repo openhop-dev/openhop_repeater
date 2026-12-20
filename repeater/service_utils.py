@@ -5,10 +5,12 @@ Provides functions for service control operations like restart.
 
 import logging
 import os
+import shlex
 import shutil
 import subprocess  # nosec B404
 import threading
 import time
+from pathlib import Path
 from typing import Dict, Optional, Tuple
 
 logger = logging.getLogger("ServiceUtils")
@@ -19,6 +21,73 @@ _SH_BIN = shutil.which("sh") or "sh"
 _SYSTEMCTL_BIN = shutil.which("systemctl") or "systemctl"
 _SUDO_BIN = shutil.which("sudo") or "sudo"
 _SUDO_SYSTEMCTL_BIN = "/usr/bin/systemctl"
+_ALLOCATOR_DEFAULT_DROPIN = Path(
+    "/etc/systemd/system/openhop-repeater.service.d/00-openhop-allocator-default.conf"
+)
+
+
+def ensure_native_allocator_default() -> bool:
+    """Provision the root-run native updater's overridable glibc default."""
+    if os.geteuid() != 0:
+        raise PermissionError("Installing service defaults requires root")
+    result = subprocess.run(
+        [
+            _SUDO_SYSTEMCTL_BIN,
+            "show",
+            "openhop-repeater.service",
+            "--property=Environment",
+            "--value",
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )  # nosec B603
+    environment = dict(item.split("=", 1) for item in shlex.split(result.stdout))
+    if "MALLOC_ARENA_MAX" in environment or any(
+        value.startswith("glibc.malloc.arena_max=")
+        for value in environment.get("GLIBC_TUNABLES", "").split(":")
+    ):
+        return False
+    passed = subprocess.run(
+        [
+            _SUDO_SYSTEMCTL_BIN,
+            "show",
+            "openhop-repeater.service",
+            "--property=PassEnvironment",
+            "--value",
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )  # nosec B603
+    if {"MALLOC_ARENA_MAX", "GLIBC_TUNABLES"}.intersection(shlex.split(passed.stdout)):
+        return False
+    content = (
+        b"# Managed by openHop; later drop-ins may override this default.\n"
+        b"[Service]\nEnvironment=MALLOC_ARENA_MAX=2\n"
+    )
+    target = _ALLOCATOR_DEFAULT_DROPIN
+    target.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
+    created = False
+    try:
+        fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644)
+    except FileExistsError:
+        if target.is_symlink() or not target.is_file() or target.read_bytes() != content:
+            return False
+    else:
+        try:
+            with os.fdopen(fd, "wb") as stream:
+                os.fchmod(stream.fileno(), 0o644)
+                stream.write(content)
+        except OSError:
+            target.unlink(missing_ok=True)
+            raise
+        created = True
+    # Retry a previous failed reload without replacing the managed file.
+    subprocess.run([_SUDO_SYSTEMCTL_BIN, "daemon-reload"], check=True, timeout=10)  # nosec B603
+    return created
 
 
 def is_buildroot() -> bool:

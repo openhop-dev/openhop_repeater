@@ -341,7 +341,9 @@ The web interface can upgrade an installation or switch branches.
 Existing native installations must run the updated `sudo bash ./manage.sh upgrade`
 once as an administrator to replace the privileged OTA helper after the security
 update. Updating only the Python package or using the old web updater does not
-refresh that helper. See [native upgrade prerequisites](docs/plugins.md#native-upgrade-prerequisite).
+refresh that helper. This also applies the native allocator default and enables
+future web upgrades to maintain it. See
+[native upgrade prerequisites](docs/plugins.md#native-upgrade-prerequisite).
 
 ![Upgrade](docs/webui-upgrade.png)
 
@@ -359,6 +361,25 @@ The upgrade script will:
 - Upgrade Python dependencies if needed
 - Restart the service automatically
 - Preserve the existing configuration
+
+### Native memory default
+
+Native systemd installations set `MALLOC_ARENA_MAX=2` before Python starts to
+reduce glibc heap fragmentation. Fresh installs, command-line upgrades and web
+upgrades using the refreshed privileged helper receive this default. Existing
+administrator allocator settings are preserved by the web-upgrade migration.
+Docker, Buildroot and manually launched processes keep their existing behavior.
+
+Fewer arenas can increase allocator contention on some workloads. To restore
+glibc's automatic arena limit, run `sudo systemctl edit openhop-repeater` and add:
+
+```ini
+[Service]
+Environment=MALLOC_ARENA_MAX=0
+```
+
+Then run `sudo systemctl restart openhop-repeater`. Later native upgrades preserve
+this service override. See the [glibc allocator documentation](https://sourceware.org/glibc/manual/latest/html_node/Memory-Allocation-Tunables.html).
 
 ## Proxmox LXC Installation
 

@@ -1,9 +1,140 @@
 import io
+import subprocess
 from unittest.mock import MagicMock
 
 import pytest
 
 from repeater import service_utils as su
+
+
+def _allocator_host(monkeypatch, tmp_path, environment=""):
+    """Keep real drop-in I/O private; replace only the host systemd boundary."""
+    target = tmp_path / "openhop-repeater.service.d" / "00-openhop-allocator-default.conf"
+    monkeypatch.setattr(su, "_ALLOCATOR_DEFAULT_DROPIN", target, raising=False)
+    monkeypatch.setattr(su.os, "geteuid", lambda: 0)
+    state = {"environment": environment, "passed_environment": "", "reload_failure": False}
+
+    def systemctl(command, **kwargs):
+        if command == [
+            "/usr/bin/systemctl",
+            "show",
+            "openhop-repeater.service",
+            "--property=Environment",
+            "--value",
+        ]:
+            return subprocess.CompletedProcess(command, 0, stdout=state["environment"])
+        if command == [
+            "/usr/bin/systemctl",
+            "show",
+            "openhop-repeater.service",
+            "--property=PassEnvironment",
+            "--value",
+        ]:
+            return subprocess.CompletedProcess(command, 0, stdout=state["passed_environment"])
+        assert command == ["/usr/bin/systemctl", "daemon-reload"]
+        if state["reload_failure"]:
+            raise subprocess.CalledProcessError(1, command)
+        state["environment"] = "MALLOC_ARENA_MAX=2"
+        return subprocess.CompletedProcess(command, 0)
+
+    monkeypatch.setattr(su.subprocess, "run", systemctl)
+    return target, state
+
+
+def test_allocator_default_is_private_to_repeater_and_idempotent(tmp_path, monkeypatch):
+    target, state = _allocator_host(monkeypatch, tmp_path, 'OTHER="value with spaces"')
+    target.parent.mkdir()
+    custom = target.parent / "90-operator.conf"
+    custom.write_text("[Service]\nEnvironment=OTHER=preserved\n")
+    assert su.ensure_native_allocator_default() is True
+    assert target.read_text().splitlines()[-2:] == [
+        "[Service]",
+        "Environment=MALLOC_ARENA_MAX=2",
+    ]
+    assert target.stat().st_mode & 0o777 == 0o644
+    previous = target.stat()
+    assert su.ensure_native_allocator_default() is False
+    assert target.stat().st_ino == previous.st_ino
+    assert target.stat().st_mtime_ns == previous.st_mtime_ns
+    assert custom.read_text() == "[Service]\nEnvironment=OTHER=preserved\n"
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["openhop-repeater.service.d"]
+
+
+@pytest.mark.parametrize(
+    "environment",
+    [
+        "MALLOC_ARENA_MAX=0",
+        "MALLOC_ARENA_MAX=8",
+        "MALLOC_ARENA_MAX=",
+        'GLIBC_TUNABLES="glibc.malloc.arena_max=4:glibc.malloc.tcache_count=3"',
+    ],
+)
+def test_allocator_default_preserves_explicit_operator_setting(tmp_path, monkeypatch, environment):
+    target, _ = _allocator_host(monkeypatch, tmp_path, environment)
+    assert su.ensure_native_allocator_default() is False
+    assert not target.parent.exists()
+
+
+@pytest.mark.parametrize("symlink", [False, True])
+def test_allocator_default_preserves_existing_file_or_symlink(tmp_path, monkeypatch, symlink):
+    target, _ = _allocator_host(monkeypatch, tmp_path)
+    target.parent.mkdir()
+    protected = tmp_path / "operator.conf"
+    protected.write_text("[Service]\nEnvironment=MALLOC_ARENA_MAX=8\n")
+    if symlink:
+        target.symlink_to(protected)
+    else:
+        target.write_bytes(protected.read_bytes())
+    before = protected.read_bytes()
+    assert su.ensure_native_allocator_default() is False
+    assert protected.read_bytes() == before
+    assert target.read_bytes() == before
+    assert target.is_symlink() is symlink
+
+
+def test_allocator_default_retries_reload_without_rewriting_file(tmp_path, monkeypatch):
+    target, state = _allocator_host(monkeypatch, tmp_path)
+    state["reload_failure"] = True
+    with pytest.raises(subprocess.CalledProcessError):
+        su.ensure_native_allocator_default()
+    initial = target.stat()
+    state["reload_failure"] = False
+    su.ensure_native_allocator_default()
+    assert state["environment"] == "MALLOC_ARENA_MAX=2"
+    assert target.stat().st_ino == initial.st_ino
+    assert target.stat().st_mtime_ns == initial.st_mtime_ns
+
+
+def test_allocator_default_requires_root_before_host_access(tmp_path, monkeypatch):
+    target, _ = _allocator_host(monkeypatch, tmp_path)
+    monkeypatch.setattr(su.os, "geteuid", lambda: 1000)
+    with pytest.raises(PermissionError):
+        su.ensure_native_allocator_default()
+    assert not target.parent.exists()
+
+
+@pytest.mark.parametrize("variable", ["MALLOC_ARENA_MAX", "GLIBC_TUNABLES"])
+def test_allocator_default_preserves_manager_environment_opt_in(tmp_path, monkeypatch, variable):
+    target, state = _allocator_host(monkeypatch, tmp_path)
+    state["passed_environment"] = variable
+    assert su.ensure_native_allocator_default() is False
+    assert not target.parent.exists()
+
+
+def test_allocator_default_failed_creation_can_retry(tmp_path, monkeypatch):
+    target, _ = _allocator_host(monkeypatch, tmp_path)
+    real_fchmod = su.os.fchmod
+
+    def fail_mode(*_args):
+        raise OSError("simulated mode failure after exclusive creation")
+
+    monkeypatch.setattr(su.os, "fchmod", fail_mode)
+    with pytest.raises(OSError):
+        su.ensure_native_allocator_default()
+    assert not target.exists()
+    monkeypatch.setattr(su.os, "fchmod", real_fchmod)
+    assert su.ensure_native_allocator_default() is True
+    assert "Environment=MALLOC_ARENA_MAX=2" in target.read_text()
 
 
 def test_is_buildroot_via_metadata_file(monkeypatch):

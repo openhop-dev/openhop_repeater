@@ -880,6 +880,7 @@ if "$VENV_PYTHON" -I -m pip install \
     --upgrade \
     --no-cache-dir \
     "openhop_repeater[hardware,mcp] @ git+https://github.com/openhop-dev/openhop_repeater.git@${CHANNEL}"; then
+    "$VENV_PYTHON" -I -c 'from repeater import service_utils; provision = getattr(service_utils, "ensure_native_allocator_default", None); provision and provision()'
     # Use the just-installed distribution, never a caller checkout or cwd.
     PLUGIN_UNIT=$("$VENV_PYTHON" -I -c 'from importlib.metadata import distribution; print(distribution("openhop_repeater").locate_file("repeater/plugins/openhop-plugin-manager.service"))')
     if [[ -f "$PLUGIN_UNIT" ]]; then
@@ -1431,6 +1432,7 @@ if "$VENV_PYTHON" -I -m pip install \
     --upgrade \
     --no-cache-dir \
     "openhop_repeater[hardware,mcp] @ git+https://github.com/openhop-dev/openhop_repeater.git@${CHANNEL}"; then
+    "$VENV_PYTHON" -I -c 'from repeater import service_utils; provision = getattr(service_utils, "ensure_native_allocator_default", None); provision and provision()'
     # Use the just-installed distribution, never a caller checkout or cwd.
     PLUGIN_UNIT=$("$VENV_PYTHON" -I -c 'from importlib.metadata import distribution; print(distribution("openhop_repeater").locate_file("repeater/plugins/openhop-plugin-manager.service"))')
     if [[ -f "$PLUGIN_UNIT" ]]; then

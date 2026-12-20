@@ -205,3 +205,146 @@ def test_trusted_path_guard_accepts_system_python():
         check=False,
     )
     assert result.returncode == 0, result.stderr
+
+
+def _allocator_package_probe(tmp_path, with_helper):
+    """Run installed helper source in a child; fake only root/systemctl boundaries."""
+    package = tmp_path / "repeater"
+    package.mkdir()
+    (package / "__init__.py").write_text("")
+    events = tmp_path / "events"
+    dropin = tmp_path / "units" / "00-openhop-allocator-default.conf"
+    helper = ""
+    if with_helper:
+        helper = (ROOT / "repeater/service_utils.py").read_text()
+        helper += f"""
+os.geteuid = lambda: 0
+_ALLOCATOR_DEFAULT_DROPIN = Path({str(dropin)!r})
+def _probe_systemctl(command, **kwargs):
+    if command == [_SUDO_SYSTEMCTL_BIN, 'show', 'openhop-repeater.service',
+                   '--property=Environment', '--value']:
+        return subprocess.CompletedProcess(command, 0, stdout='', stderr='')
+    if command == [_SUDO_SYSTEMCTL_BIN, 'show', 'openhop-repeater.service',
+                   '--property=PassEnvironment', '--value']:
+        return subprocess.CompletedProcess(command, 0, stdout='', stderr='')
+    if command == [_SUDO_SYSTEMCTL_BIN, 'daemon-reload']:
+        with open({str(events)!r}, 'a') as stream:
+            stream.write('reload\\n')
+        return subprocess.CompletedProcess(command, 0)
+    raise AssertionError('Unexpected privileged command')
+subprocess.run = _probe_systemctl
+"""
+    (package / "service_utils.py").write_text(helper)
+    probe = tmp_path / "probe.py"
+    probe.write_text(f"import sys\nsys.path.insert(0, {str(tmp_path)!r})\nexec(sys.argv[1])\n")
+    return probe, events, dropin
+
+
+@pytest.mark.parametrize("wrapper", wrappers(), ids=["install", "upgrade"])
+@pytest.mark.parametrize("pip_status, with_helper", [(0, True), (0, False), (1, True)])
+def test_wrapper_provisions_allocator_only_from_successfully_installed_package(
+    wrapper, tmp_path, pip_status, with_helper
+):
+    probe, events, dropin = _allocator_package_probe(tmp_path, with_helper)
+    # Execute the real post-install branch only. No updater, pip, network,
+    # installation paths or systemd commands may reach the host.
+    branch = wrapper.split("# ---- Install openhop_repeater from git ----", 1)[1]
+    branch = branch.split("\nCLEANENV", 1)[0]
+    shell = r"""
+set -eu
+VENV_PYTHON=python_probe
+CHANNEL=dev
+python_probe() {
+    [ "$1" = -I ] || return 99
+    if [ "$2" = -m ]; then
+        printf 'pip\n' >> "$PROBE_EVENTS"
+        return "$PROBE_PIP_STATUS"
+    fi
+    [ "$2" = -c ] || return 99
+    case "$3" in
+        *locate_file*)
+            [ "$PROBE_EXPECT_DEFAULT" = 0 ] || [ -f "$PROBE_DEFAULT_DROPIN" ] || return 98
+            printf 'lookup\n' >> "$PROBE_EVENTS"
+            printf '%s\n' "$PROBE_MISSING_UNIT"
+            ;;
+        *) "$PROBE_PYTHON" -I "$PROBE_SCRIPT" "$3" ;;
+    esac
+}
+mkdir() { :; }
+wget() { :; }
+install() { return 99; }
+systemctl() { return 99; }
+require_root_owned() { return 99; }
+"""
+    env = dict(
+        os.environ,
+        PROBE_EVENTS=str(events),
+        PROBE_PIP_STATUS=str(pip_status),
+        PROBE_MISSING_UNIT=str(tmp_path / "missing.service"),
+        PROBE_PYTHON=sys.executable,
+        PROBE_SCRIPT=str(probe),
+        PROBE_DEFAULT_DROPIN=str(dropin),
+        PROBE_EXPECT_DEFAULT=str(int(with_helper)),
+    )
+    env.pop("BASH_ENV", None)
+    result = subprocess.run(
+        ["bash", "--noprofile", "--norc"],
+        input=shell + branch,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=10,
+        check=False,
+    )
+    assert result.returncode == pip_status, result.stdout + result.stderr
+    expected = ["pip"]
+    if not pip_status:
+        if with_helper:
+            expected.append("reload")
+        expected.append("lookup")
+    assert events.read_text().splitlines() == expected
+    assert dropin.exists() is (with_helper and pip_status == 0)
+    if dropin.exists():
+        assert "[Service]\nEnvironment=MALLOC_ARENA_MAX=2\n" in dropin.read_text()
+        assert dropin.stat().st_mode & 0o777 == 0o644
+
+
+@pytest.mark.parametrize("with_helper", [True, False])
+def test_root_web_update_uses_new_allocator_helper_and_accepts_older_packages(
+    monkeypatch, tmp_path, with_helper
+):
+    probe, events, dropin = _allocator_package_probe(tmp_path, with_helper)
+    monkeypatch.setattr(ue.os, "geteuid", lambda: 0)
+    monkeypatch.setattr(ue, "is_container", lambda: False)
+    monkeypatch.setattr(ue, "is_buildroot", lambda: False)
+    from repeater import service_utils
+
+    monkeypatch.setattr(
+        service_utils,
+        "ensure_native_allocator_default",
+        lambda: pytest.fail("Must use the newly installed helper, not the imported old one"),
+    )
+    real_run = subprocess.run
+
+    def run(cmd, **kwargs):
+        assert cmd[:3] == ["/opt/openhop_repeater/venv/bin/python", "-I", "-c"]
+        assert kwargs["cwd"] == "/"
+        # Run the real provisioning prefix against the synthetic new package;
+        # leave existing privileged plugin-unit installation to its own tests.
+        prefix = cmd[3].split("unit = Path(", 1)[0]
+        return real_run(
+            [sys.executable, "-I", str(probe), prefix],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+
+    monkeypatch.setattr(ue.subprocess, "run", run)
+    assert ue._ensure_plugin_manager_service() is True
+    assert (events.read_text().splitlines() if events.exists() else []) == (
+        ["reload"] if with_helper else []
+    )
+    assert dropin.exists() is with_helper
+    if dropin.exists():
+        assert "[Service]\nEnvironment=MALLOC_ARENA_MAX=2\n" in dropin.read_text()

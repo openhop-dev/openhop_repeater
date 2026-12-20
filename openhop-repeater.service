@@ -13,6 +13,9 @@ User=repeater
 Group=repeater
 WorkingDirectory=/var/lib/openhop_repeater
 
+# Reduce glibc heap fragmentation; administrators can override this in a drop-in.
+Environment=MALLOC_ARENA_MAX=2
+
 # Start command - use venv python to avoid system package conflicts
 ExecStart=/opt/openhop_repeater/venv/bin/python -m repeater.main --config /etc/openhop_repeater/config.yaml
 
