@@ -27,6 +27,8 @@ from openhop_core.protocol.constants import (
     ROUTE_TYPE_FLOOD,
 )
 
+from tests.flood_payloads import complete
+
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
@@ -72,6 +74,7 @@ def _make_flood_packet(
     pkt.header = ROUTE_TYPE_FLOOD
     pkt.path = bytearray(path_bytes)
     pkt.path_len = PathUtils.encode_path_len(hash_size, hash_count)
+    payload = complete(payload)
     pkt.payload = bytearray(payload)
     pkt.payload_len = len(payload)
     return pkt
@@ -270,7 +273,7 @@ class TestPacketMultiBytePath:
 
     def test_payload_preserved_after_multibyte_path(self):
         """Payload bytes after a multi-byte path are correctly sliced."""
-        payload = b"\xde\xad\xbe\xef"
+        payload = b"\xde\xad\xbe\xef\x01"
         path = b"\x11\x22\x33\x44\x55\x66"
         pkt = _make_flood_packet(path, hash_size=3, hash_count=2, payload=payload)
         wire = pkt.write_to()
@@ -873,18 +876,19 @@ class TestWireLevelEncoding:
         ROUTE_TYPE_FLOOD (no transport codes):
         [header(1)] [path_len(1)] [path(N)] [payload(M)]
         """
-        pkt = _make_flood_packet(b"\xaa\xbb\xcc\xdd", hash_size=2, hash_count=2, payload=b"\xfe")
+        payload = b"\xfe\xfd\xfc\xfb\xfa"
+        pkt = _make_flood_packet(b"\xaa\xbb\xcc\xdd", hash_size=2, hash_count=2, payload=payload)
         wire = pkt.write_to()
         assert wire[0] == ROUTE_TYPE_FLOOD  # header
         path_len = wire[1]
         assert PathUtils.get_path_hash_size(path_len) == 2
         assert PathUtils.get_path_hash_count(path_len) == 2
         assert wire[2:6] == b"\xaa\xbb\xcc\xdd"  # path bytes
-        assert wire[6:] == b"\xfe"  # payload
+        assert wire[6:] == payload
 
     def test_3_byte_mode_wire_format(self):
         pkt = _make_flood_packet(
-            b"\x11\x22\x33\x44\x55\x66", hash_size=3, hash_count=2, payload=b"\xaa"
+            b"\x11\x22\x33\x44\x55\x66", hash_size=3, hash_count=2, payload=b"\xaa" * 5
         )
         wire = pkt.write_to()
         assert wire[0] == ROUTE_TYPE_FLOOD
@@ -892,7 +896,7 @@ class TestWireLevelEncoding:
         assert PathUtils.get_path_hash_size(path_len) == 3
         assert PathUtils.get_path_hash_count(path_len) == 2
         assert wire[2:8] == b"\x11\x22\x33\x44\x55\x66"
-        assert wire[8:] == b"\xaa"
+        assert wire[8:] == b"\xaa" * 5
 
     def test_1_byte_mode_backward_compat_wire(self):
         """1-byte mode: path_len byte on wire == hop count (legacy format)."""

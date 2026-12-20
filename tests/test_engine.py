@@ -29,6 +29,8 @@ from openhop_core.protocol.constants import (
     ROUTE_TYPE_TRANSPORT_DIRECT,
     ROUTE_TYPE_TRANSPORT_FLOOD,
 )
+
+from tests.flood_payloads import complete
 from openhop_core.protocol.packet_utils import PathUtils
 from openhop_core.protocol.transport_keys import get_auto_key_for
 
@@ -47,6 +49,14 @@ _GENERIC_FORWARD_PAYLOAD_TYPES = [pt for pt in range(16) if pt != PAYLOAD_TYPE_M
 # generic.
 _GENERIC_DIRECT_FORWARD_PAYLOAD_TYPES = [
     pt for pt in _GENERIC_FORWARD_PAYLOAD_TYPES if pt != PAYLOAD_TYPE_ACK
+]
+
+# Flood routing follows MeshCore firmware (Mesh::onRecvPacket): only the payload
+# types it has a branch for are relayed to all. TRACE, CONTROL, RAW_CUSTOM and
+# the reserved types 12 to 14 are not (MULTIPART has its own branch, above).
+_FLOOD_ROUTED_PAYLOAD_TYPES = [0, 1, 2, 3, 4, 5, 6, 7, 8]
+_NOT_FLOOD_ROUTED_PAYLOAD_TYPES = [
+    pt for pt in _GENERIC_FORWARD_PAYLOAD_TYPES if pt not in _FLOOD_ROUTED_PAYLOAD_TYPES
 ]
 
 
@@ -188,6 +198,7 @@ def _make_flood_packet(
     pkt = Packet()
     # header: route=FLOOD(0x01), payload_type shifted, version=0
     pkt.header = ROUTE_TYPE_FLOOD | (payload_type << PH_TYPE_SHIFT)
+    payload = complete(payload, payload_type)
     pkt.payload = bytearray(payload)
     pkt.payload_len = len(payload)
     pkt.path = bytearray(path)
@@ -210,6 +221,14 @@ def _make_direct_packet(
     return pkt
 
 
+def _make_incomplete_flood_packet(payload_type: int, length: int) -> Packet:
+    """A FLOOD packet whose payload stops short of its type's fixed fields."""
+    pkt = _make_flood_packet(payload=bytes(range(64)), payload_type=payload_type)
+    pkt.payload = bytearray(pkt.payload[:length])
+    pkt.payload_len = length
+    return pkt
+
+
 def _make_transport_flood_packet(
     payload: bytes = b"\x01\x02\x03\x04",
     path: bytes = b"",
@@ -219,6 +238,7 @@ def _make_transport_flood_packet(
     """Build a TRANSPORT_FLOOD-routed packet."""
     pkt = Packet()
     pkt.header = ROUTE_TYPE_TRANSPORT_FLOOD | (payload_type << PH_TYPE_SHIFT)
+    payload = complete(payload, payload_type)
     pkt.payload = bytearray(payload)
     pkt.payload_len = len(payload)
     pkt.path = bytearray(path)
@@ -1897,7 +1917,8 @@ class TestEdgeCases:
             pkt = _make_flood_packet(payload=bytes([pt, 0xFF]), payload_type=pt)
             assert pkt.get_payload_type() == pt
             result = handler.flood_forward(pkt)
-            assert result is not None
+            # Relayed to all only when MeshCore firmware relays that type to all.
+            assert (result is not None) == (pt in _FLOOD_ROUTED_PAYLOAD_TYPES)
 
     def test_many_distinct_packets_all_forwarded(self, handler):
         """100 unique packets should all be forwarded (no false duplicates)."""
@@ -2092,8 +2113,8 @@ GOOD_PACKETS = [
     ),
     (
         "good_flood_max_payload_type",
-        "Flood, payload_type=15 (max 4-bit)",
-        lambda: _make_flood_packet(payload=b"\xaa\xbb", payload_type=15),
+        "Flood, payload_type=8 (PATH, the highest type relayed to all)",
+        lambda: _make_flood_packet(payload=b"\xaa\xbb", payload_type=8),
     ),
     (
         "good_flood_payload_type_0",
@@ -2170,6 +2191,30 @@ GOOD_PACKETS = [
 # ---- 19 BAD packets: all should be dropped / return None ----
 BAD_PACKETS = [
     # (id, description, builder)
+    (
+        "bad_flood_reserved_payload_type",
+        "Flood, payload_type=13 (reserved: MeshCore firmware relays no unknown type)",
+        lambda: _make_flood_packet(payload=bytes(range(20)), payload_type=13),
+        "not flood-routed",
+    ),
+    (
+        "bad_flood_raw_custom",
+        "Flood, payload_type=15 (RAW_CUSTOM is never relayed to all)",
+        lambda: _make_flood_packet(payload=bytes(range(20)), payload_type=15),
+        "not flood-routed",
+    ),
+    (
+        "bad_flood_incomplete_text",
+        "Flood TXT_MSG of 4 bytes: the two hashes and the MAC, nothing after",
+        lambda: _make_incomplete_flood_packet(payload_type=2, length=4),
+        "Incomplete packet",
+    ),
+    (
+        "bad_flood_incomplete_ack",
+        "Flood ACK of 3 bytes",
+        lambda: _make_incomplete_flood_packet(payload_type=3, length=3),
+        "Incomplete packet",
+    ),
     (
         "bad_empty_payload",
         "Empty bytearray payload",
@@ -2363,7 +2408,7 @@ class TestGoodPacketArray:
 
 
 class TestBadPacketArray:
-    """All 20 bad packets should be dropped by the engine."""
+    """All 24 bad packets should be dropped by the engine."""
 
     @pytest.mark.parametrize(
         "name, desc, builder, expected_reason",
@@ -2587,7 +2632,28 @@ class TestPacketInjectionRouting:
         assert len(original["duplicates"]) == 1
         assert original["duplicates"][0]["drop_reason"] == "Duplicate"
 
-    @pytest.mark.parametrize("payload_type", _GENERIC_FORWARD_PAYLOAD_TYPES)
+    @pytest.mark.parametrize("payload_type", _NOT_FLOOD_ROUTED_PAYLOAD_TYPES)
+    @pytest.mark.parametrize("builder", [_make_flood_packet, _make_transport_flood_packet])
+    async def test_types_firmware_never_floods_are_not_relayed(
+        self, handler, payload_type, builder
+    ):
+        self._prepare_fast_tx(handler)
+        pkt = _inject_from_wire(
+            builder(payload=bytes(range(20)), path=b"\x11", payload_type=payload_type)
+        )
+
+        with (
+            patch.object(handler, "_check_transport_codes", return_value=(True, "")),
+            patch.object(handler, "_calculate_tx_delay", return_value=0.0),
+            patch("repeater.engine.asyncio.sleep", new_callable=AsyncMock),
+        ):
+            await handler(pkt, {"snr": 4.0, "rssi": -78}, local_transmission=False)
+
+        assert handler.dispatcher.send_packet.call_count == 0
+        reason = handler.recent_packets[-1]["drop_reason"]
+        assert reason == f"Payload type not flood-routed (type {payload_type})"
+
+    @pytest.mark.parametrize("payload_type", _FLOOD_ROUTED_PAYLOAD_TYPES)
     async def test_all_payload_types_flood_injection_forwards(self, handler, payload_type):
         self._prepare_fast_tx(handler)
         pkt = _inject_from_wire(
@@ -2631,7 +2697,7 @@ class TestPacketInjectionRouting:
         assert sent_pkt.get_payload_type() == payload_type
         assert bytes(sent_pkt.path) == b"\x44\x55"
 
-    @pytest.mark.parametrize("payload_type", _GENERIC_FORWARD_PAYLOAD_TYPES)
+    @pytest.mark.parametrize("payload_type", _FLOOD_ROUTED_PAYLOAD_TYPES)
     async def test_all_payload_types_transport_flood_injection_forwards(
         self, handler, payload_type
     ):
