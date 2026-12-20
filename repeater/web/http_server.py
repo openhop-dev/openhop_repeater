@@ -69,7 +69,31 @@ def _looks_like_cheroot_makefile_context(unraisable: object) -> bool:
     return "cheroot" in context and "makefile" in context
 
 
+def _raised_in_cheroot_makefile(unraisable: object) -> bool:
+    """True when the exception was raised by cheroot's socket writer.
+
+    Python 3.13 reports the error of a finalizer's close() through
+    ``sys.unraisablehook``, naming ``IOBase.__del__`` as its object: neither the
+    object nor the message mentions cheroot. The traceback does.
+    """
+    tb = getattr(unraisable, "exc_traceback", None)
+    while tb is not None:
+        filename = tb.tb_frame.f_code.co_filename.replace("\\", "/").lower()
+        if filename.endswith("cheroot/makefile.py"):
+            return True
+        tb = tb.tb_next
+    return False
+
+
 def _install_cheroot_bad_fd_unraisable_filter() -> None:
+    """Keep a client that went away out of the journal.
+
+    A browser that drops its connection in the middle of a response leaves bytes
+    in cheroot's writer. cheroot closes the socket; when the writer is collected,
+    its finalizer tries to send them on the closed socket and fails with "Bad
+    file descriptor". From Python 3.13 on that is printed as "Exception ignored
+    in: <function IOBase.__del__>" with a traceback, once per dropped connection.
+    """
     global _CHEROOT_UNRAISABLE_HOOK_INSTALLED
     if _CHEROOT_UNRAISABLE_HOOK_INSTALLED:
         return
@@ -80,7 +104,10 @@ def _install_cheroot_bad_fd_unraisable_filter() -> None:
             isinstance(exc, OSError)
             and getattr(exc, "errno", None) == 9
             and "bad file descriptor" in str(exc).lower()
-            and _looks_like_cheroot_makefile_context(unraisable)
+            and (
+                _looks_like_cheroot_makefile_context(unraisable)
+                or _raised_in_cheroot_makefile(unraisable)
+            )
         ):
             return
         _ORIGINAL_UNRAISABLEHOOK(unraisable)
