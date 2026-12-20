@@ -14,6 +14,7 @@ from typing import Callable, Optional
 
 import cherrypy
 import cherrypy_cors
+from cherrypy import _json as cherrypy_json
 
 from repeater.authentication import admin_credential_state
 from repeater.config import resolve_storage_dir
@@ -45,6 +46,13 @@ except ImportError:
 logger = logging.getLogger("HTTPServer")
 _ORIGINAL_UNRAISABLEHOOK = sys.unraisablehook
 _CHEROOT_UNRAISABLE_HOOK_INSTALLED = False
+_JSON_ENCODER = cherrypy_json.json.JSONEncoder()
+
+
+def _single_pass_json_handler(*args, **kwargs):
+    """Encode buffered JSON once, avoiding per-chunk UTF-8 buffers and their join."""
+    value = cherrypy.serving.request._json_inner_handler(*args, **kwargs)
+    return _JSON_ENCODER.encode(value).encode("utf-8")
 
 
 def _cors_response_headers(
@@ -683,6 +691,7 @@ class HTTPStatsServer:
             config = {
                 "/": {
                     "tools.sessions.on": False,
+                    "tools.json_out.handler": _single_pass_json_handler,
                     # "tools.gzip.on": True,
                     # "tools.gzip.mime_types": ["application/json", "text/html", "text/plain"],
                     # Ensure proper content types for static files
@@ -824,6 +833,7 @@ class HTTPStatsServer:
             # Mount auth endpoints
             auth_config = {
                 "/": {
+                    "tools.json_out.handler": _single_pass_json_handler,
                     "tools.response_headers.on": True,
                     "tools.response_headers.headers": [
                         ("Content-Type", "application/json"),
