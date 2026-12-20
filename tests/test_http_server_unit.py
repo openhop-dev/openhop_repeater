@@ -1,7 +1,10 @@
 import io
 import json
 import logging
+import sqlite3
 import sys
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -9,6 +12,124 @@ import cherrypy
 import pytest
 
 from repeater.web import http_server as hs
+
+
+def _auth_server(storage_dir, daemon=None, config_path=None):
+    server = hs.HTTPStatsServer.__new__(hs.HTTPStatsServer)
+    server.config = {
+        "repeater": {"security": {"jwt_secret": "test-shared-storage-secret"}},
+        "storage": {"storage_dir": str(storage_dir)},
+    }
+    server.config_path = config_path
+    server.daemon_instance = daemon
+    return server
+
+
+@pytest.mark.parametrize("alias", [False, True])
+def test_auth_reuses_daemon_sqlite_handler(monkeypatch, tmp_path, alias):
+    (tmp_path / "data").mkdir()
+    shared = hs.SQLiteHandler(tmp_path / "data")
+    storage_dir = shared.storage_dir
+    if alias:
+        storage_dir = tmp_path / "alias"
+        storage_dir.symlink_to(shared.storage_dir, target_is_directory=True)
+    server = _auth_server(storage_dir, SimpleNamespace(_get_sqlite_handler=lambda: shared))
+
+    def unexpected_handler(*_args, **_kwargs):
+        pytest.fail("Authentication constructed a duplicate SQLiteHandler")
+
+    monkeypatch.setattr(hs, "SQLiteHandler", unexpected_handler)
+    try:
+        server._init_auth_handlers()
+        assert server.sqlite_handler is shared
+        assert server.token_manager.db is shared
+        monkeypatch.setattr(hs, "WEBSOCKET_AVAILABLE", False)
+        monkeypatch.setattr(cherrypy.engine, "exit", lambda: None)
+        server.stop()
+        assert shared.set_daemon_state("still-open", {"ok": True})
+    finally:
+        shared._connect().close()
+
+
+@pytest.mark.parametrize(
+    "mode", ["standalone", "missing_getter", "noncallable_getter", "no_storage", "other_path"]
+)
+def test_auth_sqlite_handler_fallback(monkeypatch, tmp_path, mode):
+    if mode == "other_path":
+        (tmp_path / "shared").mkdir()
+    shared = hs.SQLiteHandler(tmp_path / "shared") if mode == "other_path" else None
+    daemon = {
+        "standalone": None,
+        "missing_getter": SimpleNamespace(),
+        "noncallable_getter": SimpleNamespace(_get_sqlite_handler=None),
+        "no_storage": SimpleNamespace(_get_sqlite_handler=lambda: None),
+        "other_path": SimpleNamespace(_get_sqlite_handler=lambda: shared),
+    }[mode]
+    server = _auth_server(tmp_path / "auth", daemon)
+    created = []
+    handler_type = hs.SQLiteHandler
+
+    def create_handler(path):
+        handler = handler_type(path)
+        created.append(handler)
+        return handler
+
+    monkeypatch.setattr(hs, "SQLiteHandler", create_handler)
+    try:
+        server._init_auth_handlers()
+        assert created == [server.sqlite_handler]
+        assert server.token_manager.db is server.sqlite_handler
+        assert server.sqlite_handler.sqlite_path == tmp_path / "auth" / "repeater.db"
+        assert server.sqlite_handler is not shared
+    finally:
+        for handler in created:
+            handler._connect().close()
+        if shared is not None:
+            shared._connect().close()
+
+
+def test_shared_auth_storage_thread_isolation_and_revocation(tmp_path):
+    shared = hs.SQLiteHandler(tmp_path)
+    server = _auth_server(tmp_path, SimpleNamespace(_get_sqlite_handler=lambda: shared))
+    try:
+        server._init_auth_handlers()
+        assert server.token_manager.db is shared
+        token_id, key = server.token_manager.create_token("shared-test")
+        ready = threading.Barrier(3, timeout=5)
+        revoked = threading.Barrier(3, timeout=5)
+
+        def worker(number):
+            conn = shared._connect()
+            try:
+                assert server.token_manager.verify_token(key)["id"] == token_id
+                assert not conn.in_transaction
+                assert shared.get_recent_packets(1) == []
+                assert conn.row_factory is sqlite3.Row
+                assert shared.set_daemon_state(str(number), {"value": number})
+                assert shared.get_daemon_state(str(number)) == {"value": number}
+                assert server.token_manager.verify_token(key)["id"] == token_id
+                assert server.token_manager.db._connect() is conn
+                assert not conn.in_transaction
+                ready.wait()
+                revoked.wait()
+                assert server.token_manager.verify_token(key) is None
+                return id(conn)
+            finally:
+                conn.close()
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            futures = [pool.submit(worker, number) for number in range(2)]
+            ready.wait()
+            assert server.token_manager.revoke_token(token_id)
+            revoked.wait()
+            connections = [future.result(timeout=10) for future in futures]
+        assert len(set(connections)) == 2
+        assert id(shared._connect()) not in connections
+    finally:
+        shared._connect().close()
+        auth_handler = getattr(server, "sqlite_handler", shared)
+        if auth_handler is not shared:
+            auth_handler._connect().close()
 
 
 def test_log_buffer_emit_collects_messages():

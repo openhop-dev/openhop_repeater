@@ -641,8 +641,17 @@ class HTTPStatsServer:
         # Ensure storage directory exists
         os.makedirs(storage_dir, exist_ok=True)
 
-        # Initialize SQLiteHandler and APITokenManager
-        self.sqlite_handler = SQLiteHandler(Path(storage_dir))
+        # Reuse storage's per-thread connections when authentication uses the same DB.
+        get_shared_handler = getattr(self.daemon_instance, "_get_sqlite_handler", None)
+        shared_handler = get_shared_handler() if callable(get_shared_handler) else None
+        if (
+            shared_handler is not None
+            and Path(shared_handler.sqlite_path).resolve()
+            == (storage_dir / "repeater.db").resolve()
+        ):
+            self.sqlite_handler = shared_handler
+        else:
+            self.sqlite_handler = SQLiteHandler(Path(storage_dir))
         self.token_manager = APITokenManager(self.sqlite_handler, jwt_secret)
         logger.info(f"API token manager initialized with database at {storage_dir}/repeater.db")
 
