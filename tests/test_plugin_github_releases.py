@@ -18,6 +18,8 @@ from repeater.plugins.github_releases import (
     ReleaseAsset,
     normalize_version,
     select_wheel_asset,
+    version_gt,
+    version_key,
 )
 
 
@@ -172,3 +174,90 @@ def test_cache_behaviour():
     assert calls["n"] == 1
     client.list_releases("org/repo", force_refresh=True)
     assert calls["n"] == 2
+
+
+# --- version ordering -------------------------------------------------------------------
+# Plugin versions used to be compared as strings whenever `packaging` was missing (it is
+# not installed in the Docker image), so "2.9.0" sorted above "2.12.0".
+
+
+def test_version_key_orders_numerically():
+    tags = ["v2.8.0", "v2.12.0", "v2.9.0", "v2.10.0", "v2.11.0", "v1.10.0", "v1.9.0"]
+    ordered = sorted(tags, key=version_key, reverse=True)
+    assert ordered == ["v2.12.0", "v2.11.0", "v2.10.0", "v2.9.0", "v2.8.0", "v1.10.0", "v1.9.0"]
+
+
+@pytest.mark.parametrize(
+    "newer,older",
+    [
+        ("2.12.0", "2.9.0"),
+        ("1.10.0", "1.9.0"),
+        ("10.0.0", "9.99.99"),
+        ("2.13.0", "2.13.0rc1"),
+        ("2.13.0rc2", "2.13.0rc1"),
+        ("2.13.0-rc.1", "2.13.0b2"),
+        ("2.13.0b1", "2.13.0a3"),
+        ("2.13.0a1", "2.13.0.dev5"),
+        ("2.4.1+edge.17", "2.4.1"),
+        ("2.4.2", "2.4.1+edge.17"),
+        ("v2.0.0", "1.99.0"),
+    ],
+)
+def test_version_gt(newer, older):
+    assert version_gt(newer, older)
+    assert not version_gt(older, newer)
+
+
+def test_trailing_zeros_compare_equal():
+    assert not version_gt("2.10", "2.10.0")
+    assert not version_gt("2.10.0", "2.10")
+
+
+def test_tags_that_are_not_versions_sort_below_versions():
+    tags = ["edge", "v0.0.1", "latest", "v2.12.0", "nightly"]
+    ordered = sorted(tags, key=version_key, reverse=True)  # must not raise
+    assert ordered[:2] == ["v2.12.0", "v0.0.1"]
+    assert not version_gt("edge", "0.0.1")
+    assert version_gt("0.0.1", "edge")
+
+
+def test_version_key_agrees_with_packaging_when_installed():
+    packaging_version = pytest.importorskip("packaging.version")
+    versions = [
+        "0.1.0",
+        "0.9.0",
+        "0.10.0",
+        "1.0.0.dev1",
+        "1.0.0a1",
+        "1.0.0b2",
+        "1.0.0rc1",
+        "1.0.0",
+        "1.0.0+local.1",
+        "1.0.1",
+        "1.10.0",
+        "2.0",
+        "2.9.0",
+        "2.12.0",
+    ]
+    ours = sorted(versions, key=version_key)
+    theirs = sorted(versions, key=packaging_version.Version)
+    assert ours == theirs
+
+
+def test_latest_stable_with_two_digit_versions_and_an_edge_prerelease():
+    payload = [
+        _release("v2.8.0"),
+        _release("v2.9.0"),
+        _release("v2.10.0"),
+        _release("v2.12.0"),
+        _release("v2.11.0"),
+        _release("edge", prerelease=True),
+    ]
+
+    def opener(request: Request, timeout: float = 30.0):
+        return _FakeResp(json.dumps(payload).encode())
+
+    client = GitHubReleaseClient(opener=opener)
+    assert client.latest_stable("org/repo").version == "2.12.0"
+    with_pre = client.list_releases("org/repo", include_prereleases=True)
+    assert [r.version for r in with_pre] == ["2.12.0", "2.11.0", "2.10.0", "2.9.0", "2.8.0", "edge"]
