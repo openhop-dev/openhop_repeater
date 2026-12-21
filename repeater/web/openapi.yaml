@@ -2317,9 +2317,9 @@ paths:
       tags: [Radio Lease]
       summary: Radio lease state
       description: |
-        Whether this repeater can lend its radio to a plugin, and who holds it now.
-        A repeater without radio lease support answers 404; plugins fall back to
-        another hand-over method then.
+        On Fabric use data.radios to select by exact radio_id. The idle aggregate
+        has radio_type fabric and no hardware block. Capability flags are cached,
+        not active probes. Check idle state before acquiring. Do not bypass a lease.
       security:
         - BearerAuth: []
         - ApiKeyAuth: []
@@ -2341,11 +2341,13 @@ paths:
       tags: [Radio Lease]
       summary: Borrow the radio
       description: |
-        Pauses the mesh (RX stops, an in-flight transmission may finish for up to
-        5 s, later sends fail), sleeps the chip and closes its SPI device, GPIO
-        lines and CH341 handle so the caller can open them. Replies with the
-        hardware block to open the chip with. Only `sx1262` and `sx1262_ch341`
-        single-radio setups can be lent. The lease ends when it is released, when
+        One lease per repeater. On Fabric name exactly one radio; only that
+        endpoint pauses unless pause_all is true. A legacy single always pauses.
+        In-flight mesh TX gets up to 5 s to drain. Routes are never redirected.
+        Native hardware is closed and handed over via the selected hardware block.
+        A `modem_usb` or `modem_tcp` uses its existing serial handle or socket
+        with a managed GDFU API token.
+        Modem sessions are RX only unless the owner explicitly requests TX. The lease ends when it is released, when
         it expires without renewal, or when the holder plugin is stopped through
         the plugin API. Expiry stops the managed borrower and confirms closure before
         reopening the chip. A private checkpoint fences any old borrower on restart.
@@ -2378,7 +2380,18 @@ paths:
                   description: Lease length in seconds; values outside the range are clamped.
                 confirm_mesh_suspend:
                   type: boolean
-                  description: Must be true. The repeater does not relay anything while the radio is lent.
+                  description: Must be true even when only the selected radio pauses.
+                radio_id:
+                  type: string
+                  description: Exact ID from radios, required when requires_radio_id is true. Omit for legacy single radios.
+                pause_all:
+                  type: boolean
+                  default: false
+                  description: Suspend mesh ingress and transmission across all fabric members. Only the named radio is lent.
+                gfsk_tx:
+                  type: boolean
+                  default: false
+                  description: Opt into authenticated preset-3 modem TX/RX; not supported on native leases or in no_tx mode.
       responses:
         '200':
           description: Radio lent out
@@ -2392,15 +2405,22 @@ paths:
                   data:
                     $ref: '#/components/schemas/RadioLease'
         '400':
-          description: confirm_mesh_suspend missing or holder invalid
+          description: Missing confirmation or required ID, invalid holder, ID or options
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/RadioLeaseError'
+        '404':
+          description: Unknown radio ID
+        '403':
+          description: Principal or modem transmit policy denied the request
         '409':
           description: |
             Already lent, CAD calibration or a spectrum sweep running, radio type
             that cannot be lent, or a transmission that did not drain in time.
+            radio_busy also covers a definitive modem channel-busy rejection after
+            bounded ENTER retries and confirmed LoRa handback. lease_cancelled
+            indicates that the borrower lost permission while acquiring.
           content:
             application/json:
               schema:
@@ -2409,8 +2429,87 @@ paths:
           description: Borrower closure or radio restore failed; lease retained for retry.
         '504':
           description: Operation still pending; query lease state before retrying.
-        '403':
-          description: Lease belongs to another authenticated caller.
+
+  /radio_lease/gfsk_tx:
+    post:
+      tags: [Radio Lease]
+      summary: Send one packet on an explicit GFSK duplex lease
+      description: |
+        Only the acquiring API token may send. Use one request at a time.
+        Status 0 confirms local TX and RX rearm, not a remote ACK. Read replies
+        with gfsk_rx. Do not automatically retry unconfirmed transmissions.
+      security:
+        - ApiKeyAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [lease_id, tag, packet]
+              properties:
+                lease_id: {type: string}
+                tag: {type: integer, minimum: 1, maximum: 65535, description: Strictly increasing for each lease}
+                packet: {type: string, minLength: 2, maxLength: 510, pattern: '^(?:[0-9a-fA-F]{2})+$'}
+      responses:
+        '200':
+          description: Checked local result; inspect data.status even on success
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  success: {type: boolean}
+                  data:
+                    type: object
+                    properties:
+                      tag: {type: integer}
+                      status: {type: integer, enum: [0, 3, 4, 14, 16]}
+                      rearm_us: {type: integer, nullable: true, description: TX_DONE interrupt to RX mode confirmation}
+        '400': {description: Invalid tag or hex payload}
+        '403': {description: Wrong owner or TX not authorized}
+        '404': {description: No matching active lease}
+        '409': {description: Busy, expired, incompatible lease or tag already consumed}
+        '503': {description: Unconfirmed result; release before further TX}
+
+  /radio_lease/gfsk_rx:
+    post:
+      tags: [Radio Lease]
+      summary: Receive one packet on a managed RX or duplex modem lease
+      description: |
+        Only the acquiring API token for the active gdfu.updater lease can poll.
+        Repeater keeps the USB serial handle or TCP socket. An empty poll returns packet null.
+        No timestamps, raw modem commands or endpoint credentials are accepted.
+      security:
+        - ApiKeyAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [lease_id]
+              properties:
+                lease_id:
+                  type: string
+      responses:
+        '200':
+          description: One receive event or a bounded empty poll
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  success: {type: boolean}
+                  data:
+                    type: object
+                    properties:
+                      packet: {type: string, nullable: true, maxLength: 510, description: Hex bytes}
+                      rssi: {type: number, description: RssiSync in dBm}
+        '403': {description: Lease belongs to another principal}
+        '404': {description: No matching active lease}
+        '409': {description: Busy, expired or incompatible lease}
+        '503': {description: Modem disconnected or receive failed}
 
   /radio_lease/renew:
     post:
@@ -6848,9 +6947,30 @@ components:
               type: array
               items:
                 type: string
+    LeaseRadioChoice:
+      type: object
+      required: [radio_id, radio_type, is_default, supported]
+      properties:
+        radio_id: {type: string}
+        radio_type: {type: string}
+        frequency_hz: {type: number, nullable: true, description: Configured LoRa frequency; not the GFSK preset}
+        is_default: {type: boolean}
+        supported: {type: boolean}
+        reason: {type: string}
+        gfsk_tx_allowed: {type: boolean, description: Modem policy and host support only}
+        gfsk_rx_capable: {type: boolean, nullable: true, description: Cached modem capability; null until known}
+        gfsk_tx_capable: {type: boolean, nullable: true, description: Cached modem capability; null until known}
     RadioLeaseStatus:
       type: object
       properties:
+        requires_radio_id: {type: boolean}
+        radios:
+          type: array
+          items: {$ref: '#/components/schemas/LeaseRadioChoice'}
+        radio_id: {type: string, description: Selected fabric radio}
+        pause_all: {type: boolean, description: Effective scope on the current fabric lease}
+        gfsk_tx_allowed: {type: boolean, description: Local modem policy only; hardware checked on acquisition}
+        gfsk_tx: {type: boolean, description: Current modem lease is duplex}
         protocol_version:
           type: integer
           enum: [2]
@@ -6863,7 +6983,7 @@ components:
           nullable: true
         hardware:
           type: object
-          description: Allowlisted native hardware wiring and RF fields only; no credentials.
+          description: Native wiring or modem gfsk_rx receive profile only; no credentials.
         supported:
           type: boolean
           description: Whether this repeater's radio can be lent out.
@@ -6890,6 +7010,9 @@ components:
     RadioLease:
       type: object
       properties:
+        radio_id: {type: string, description: Selected endpoint on a fabric}
+        pause_all: {type: boolean, description: Effective mesh pause scope on a fabric}
+        gfsk_tx: {type: boolean, description: Current modem lease is duplex}
         lease_id:
           type: string
         holder:
@@ -6901,12 +7024,12 @@ components:
           type: integer
         radio_type:
           type: string
-          enum: [sx1262, sx1262_ch341]
+          enum: [sx1262, sx1262_ch341, modem_tcp, modem_usb]
         hardware:
           type: object
           description: |
             Allowlisted `radio_type`, `sx1262`, `radio` and (for CH341) `ch341`
-            wiring and RF fields, so the holder can open the chip itself. No credentials.
+            wiring and RF fields, or modem gfsk_rx preset and frequency. No credentials.
           additionalProperties: true
     RadioLeaseError:
       type: object
@@ -6924,6 +7047,7 @@ components:
             - unsupported_radio
             - lease_held
             - lease_busy
+            - lease_cancelled
             - radio_busy
             - suspend_failed
             - lease_not_found

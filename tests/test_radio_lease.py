@@ -1361,3 +1361,29 @@ def test_checkpoint_rejects_symlink_and_corrupt_records(tmp_path):
     store.path.write_text("{broken")
     with pytest.raises(ValueError):
         store.read()
+
+
+@pytest.mark.asyncio
+async def test_ch341_lease_releases_bridge_before_reopening(monkeypatch):
+    pytest.importorskip("usb.core", reason="CH341 hardware extra requires PyUSB")
+    from openhop_core.hardware.ch341.ch341_async import CH341Async
+
+    config = dict(SX1262_CONFIG, radio_type="sx1262_ch341")
+    daemon, _, log = _hw_daemon(config)
+    bridge = SimpleNamespace(close=lambda: log.append("bridge closed"))
+    monkeypatch.setattr(CH341Async, "_instances", {"fixture": bridge})
+    monkeypatch.setattr(CH341Async, "_instance", bridge)
+
+    def rebuild(cfg, *, initialize_native):
+        assert cfg == config and not initialize_native
+        assert not CH341Async._instances and CH341Async._instance is None
+        log.append("reopened")
+        return FakeHwRadio(log)
+
+    monkeypatch.setattr(radio_handover, "get_radio_for_board", rebuild)
+    await radio_handover.suspend_radio(daemon, holder="gdfu.updater", reopen_delay=0)
+    assert log == ["disarm", "cleanup", "bridge closed"]
+    assert not hasattr(daemon, "_modem_session")
+    assert await radio_handover.resume_radio(daemon) == "ok"
+    assert log[-2:] == ["reopened", ("arm", "FakeHwRadio")]
+    assert daemon.dispatcher.radio is daemon.radio
