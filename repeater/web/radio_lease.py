@@ -2,7 +2,8 @@
 
 Plugins run out of process. A plugin that needs the chip in a mode the mesh
 cannot share (GFSK firmware updates, sweeps, test transmissions) asks for a
-lease; the repeater pauses the mesh, closes the SPI / GPIO / CH341 handles and
+lease. For USB/TCP modems the repeater proxies packets on the existing connection.
+For native radios it pauses the mesh, closes the SPI / GPIO / CH341 handles and
 replies with the hardware block the plugin opens the chip with. Releasing the
 lease, letting it expire, or stopping the holder plugin gives the radio back.
 
@@ -23,7 +24,18 @@ from collections.abc import Callable
 from concurrent.futures import TimeoutError as FutureTimeoutError
 from contextlib import contextmanager, nullcontext
 
-from repeater.radio_handover import RadioHandoverError, hardware_block, leasable, radio_type_of
+from openhop_core.hardware.protocol_constants import ERR_CHANNEL_BUSY
+
+from repeater.config import disconnected_modems
+from repeater.radio_handover import (
+    MODEM_RADIO_TYPES,
+    ModemEnterRefused,
+    RadioHandoverError,
+    hardware_block,
+    leasable,
+    radio_type_of,
+)
+from repeater.radio_selection import fabric_targets, modem_tx_policy
 
 logger = logging.getLogger("RadioLease")
 
@@ -85,9 +97,13 @@ class RadioLeaseEngine:
         self._store = store
         self._stopping = False
         self._radio_restored = False
+        self._target = None
+        self._pause_all = False
         self._watchdog_interval = watchdog_interval
         self._lock = threading.RLock()
         self._op_lock = threading.Lock()
+        self._rx_read = threading.Lock()
+        self._tx_write = threading.Lock()
         self._op_local = threading.local()
         self.state = STATE_IDLE
         self.lease_id = self.holder = self.expires_at = self.acquired_at = None
@@ -131,6 +147,21 @@ class RadioLeaseEngine:
             return "this repeater cannot hand its radio over"
         if self.state == STATE_IDLE and getattr(self.daemon_instance, "radio_status", "ok") != "ok":
             return "the radio is not ready"
+        targets = fabric_targets(self.daemon_instance)
+        if targets is not None:
+            if not targets:
+                return "RF Fabric stack does not support per-radio reservations"
+            if self.state == STATE_IDLE and not any(
+                t.describe(self._config())["supported"] for t in targets.values()
+            ):
+                return "No supported radio is available in this fabric"
+            return None
+        if self.state == STATE_IDLE and radio_type_of(self._config()) in MODEM_RADIO_TYPES:
+            radio = getattr(self.daemon_instance, "radio", None)
+            if disconnected_modems(self._config(), radio):
+                return "The modem is disconnected"
+            if not callable(getattr(radio, "open_gfsk_rx", None)):
+                return "Core does not support modem GFSK reception"
         ok, reason = leasable(self._config())
         return None if ok else reason
 
@@ -157,8 +188,20 @@ class RadioLeaseEngine:
             }
             if owner is not None and owner == self._owner:
                 data["lease_id"] = self.lease_id
-            if reason is None:
-                data["hardware"] = hardware_block(self._config())
+            targets = fabric_targets(self.daemon_instance)
+            if targets is not None:
+                data["requires_radio_id"] = True
+                data["radio_type"] = "fabric"
+                data["radios"] = [t.describe(self._config()) for t in targets.values()]
+                if self._target is not None:
+                    data.update(self._selection_view())
+            if reason is None and (targets is None or self._target is not None):
+                data["hardware"] = hardware_block(
+                    self._target.board if self._target else self._config()
+                )
+                if data["radio_type"] in MODEM_RADIO_TYPES:
+                    data["gfsk_tx"] = self._duplex_active()
+                    data["gfsk_tx_allowed"] = self._tx_allowed()
         if reason:
             data["reason"] = reason
         return data
@@ -206,6 +249,8 @@ class RadioLeaseEngine:
             self.state = STATE_IDLE
             self.lease_id = self.holder = self.expires_at = self.acquired_at = None
             self._owner = self._deadline = None
+            self._target = None
+            self._pause_all = False
             self.last_error = None
             self._borrower_closed = False
         self._publish()
@@ -233,7 +278,56 @@ class RadioLeaseEngine:
                 code="operation_pending",
             ) from exc
 
-    def acquire(self, holder, ttl_s=DEFAULT_TTL_S, confirm_mesh_suspend=False, owner=None):
+    def _duplex_active(self):
+        session = getattr(self.daemon_instance, "_modem_session", None)
+        return self.state == STATE_LEASED and getattr(session, "duplex", False) is True
+
+    def _selection_view(self):
+        if self._target is None:
+            return {}
+        return {
+            "radio_id": self._target.radio_id,
+            "pause_all": self._pause_all,
+            "radio_type": radio_type_of(self._target.board),
+        }
+
+    def _tx_allowed(self):
+        return modem_tx_policy(
+            self._config(), self._target.board if self._target else self._config()
+        )
+
+    def _select_target(self, radio_id, pause_all):
+        if type(pause_all) is not bool:
+            raise RadioLeaseError("pause_all must be a boolean", 400, "invalid_pause_all")
+        if radio_id is not None and (not isinstance(radio_id, str) or not radio_id.strip()):
+            raise RadioLeaseError("Expected a non-empty radio ID", 400, "invalid_radio_id")
+        targets = fabric_targets(self.daemon_instance)
+        if targets is None:
+            if radio_id is not None:
+                raise RadioLeaseError("No such configured radio", 404, "unknown_radio")
+            return None
+        if radio_id is None:
+            raise RadioLeaseError("Choose a fabric radio by ID", 400, "radio_id_required")
+        if radio_id not in targets:
+            raise RadioLeaseError("No such configured radio", 404, "unknown_radio")
+        target = targets[radio_id]
+        if not target.describe(self._config())["supported"]:
+            raise RadioLeaseError("Selected radio is unavailable", code="unsupported_radio")
+        return target
+
+    def acquire(
+        self,
+        holder,
+        ttl_s=DEFAULT_TTL_S,
+        confirm_mesh_suspend=False,
+        owner=None,
+        *,
+        gfsk_tx=False,
+        radio_id=None,
+        pause_all=False,
+    ):
+        if type(gfsk_tx) is not bool:
+            raise RadioLeaseError("gfsk_tx must be a boolean", 400, "invalid_gfsk_tx")
         if confirm_mesh_suspend is not True:
             raise RadioLeaseError("confirm_mesh_suspend must be true", 400, "confirmation_required")
         ttl = clamp_ttl(ttl_s)
@@ -244,6 +338,22 @@ class RadioLeaseEngine:
         if reason:
             raise RadioLeaseError(reason, code="unsupported_radio")
         with self.radio_operation("lease_held"):
+            target = self._select_target(radio_id, pause_all)
+            board = target.board if target else self._config()
+            driver = target.physical if target else getattr(self.daemon_instance, "radio", None)
+            if radio_type_of(board) in MODEM_RADIO_TYPES and (
+                holder != "gdfu.updater" or not owner or owner[0] != "api_token"
+            ):
+                raise RadioLeaseError(
+                    "Modem lease requires a managed GDFU API token", 403, "invalid_holder"
+                )
+            if gfsk_tx:
+                if not modem_tx_policy(self._config(), board) or self._validate_holder is None:
+                    raise RadioLeaseError("Modem TX is not allowed", 403, "gfsk_tx_denied")
+                if not callable(getattr(driver, "open_gfsk_duplex", None)) or (
+                    target and target.describe(self._config())["gfsk_tx_capable"] is False
+                ):
+                    raise RadioLeaseError("Modem duplex is unavailable", code="unsupported_radio")
             for check in self.busy_checks:
                 busy = check()
                 if busy:
@@ -253,6 +363,8 @@ class RadioLeaseEngine:
                     "The holder must be a running managed plugin", code="invalid_holder"
                 )
             with self._lock:
+                self._target = target
+                self._pause_all = bool(target and (pause_all or len(target.fabric.radios) == 1))
                 self.state = STATE_ACQUIRING
                 self.holder, self._owner = holder, owner
                 self.lease_id = secrets.token_hex(16)
@@ -263,32 +375,72 @@ class RadioLeaseEngine:
                         self._store.write(holder, self.lease_id, owner)
                     except OSError as exc:
                         self.state = STATE_IDLE
+                        self._target = None
+                        self._pause_all = False
                         self.lease_id = self.holder = self._owner = None
                         raise RadioLeaseError(
                             "Could not checkpoint the radio lease", 503, "lease_checkpoint_error"
                         ) from exc
             self._publish()
             self._start_watchdog()
-            future = self._start_operation(self._acquire(holder, ttl))
+            future = self._start_operation(self._acquire(holder, ttl, gfsk_tx))
         return self._wait(future)
 
-    async def _acquire(self, holder, ttl):
+    async def _acquire(self, holder, ttl, gfsk_tx):
+        lease_id, owner = self.lease_id, self._owner
+
+        def permitted():
+            # Rechecked on the modem writer after any wait, without I/O.
+            with self._lock:
+                return (
+                    self.state == STATE_ACQUIRING
+                    and not self._abandoned
+                    and not self._stopping
+                    and self.lease_id == lease_id
+                    and self._owner == owner
+                    and self.holder == holder
+                    and (not gfsk_tx or self._tx_allowed())
+                )
+
         try:
-            await self.daemon_instance.suspend_radio(holder=holder)
+            selection = (
+                {"target": self._target, "pause_all": self._pause_all} if self._target else {}
+            )
+            board = self._target.board if self._target else self._config()
+            if radio_type_of(board) in MODEM_RADIO_TYPES:
+                selection["permitted"] = permitted
+            if gfsk_tx:
+                await self.daemon_instance.suspend_radio(holder=holder, gfsk_tx=True, **selection)
+                if (
+                    getattr(getattr(self.daemon_instance, "_modem_session", None), "duplex", False)
+                    is not True
+                ):
+                    raise RuntimeError("Duplex borrow not confirmed")
+            else:
+                await self.daemon_instance.suspend_radio(holder=holder, **selection)
         except RadioHandoverError as exc:
             self._radio_restored = True
             self._clear()  # Suspend guarantees the original radio is still running.
             raise RadioLeaseError(str(exc), code="suspend_failed") from exc
-        except Exception as exc:
+        except (Exception, asyncio.CancelledError) as exc:
             with self._lock:
                 self._borrower_closed = True  # No successful handover was returned.
-            try:
-                await self._resume()
-            except RadioLeaseError:
-                pass  # Keep restore_failed and its retry handle visible.
+                cancelled = self._abandoned
+            # Handback or checkpoint failure outranks an earlier busy response.
+            await self._resume()
+            if isinstance(exc, asyncio.CancelledError):
+                raise
+            if cancelled:
+                raise RadioLeaseError("Radio request cancelled", 409, "lease_cancelled") from exc
+            if isinstance(exc, ModemEnterRefused) and exc.code == ERR_CHANNEL_BUSY:
+                raise RadioLeaseError(
+                    "Modem reported LoRa RX busy. Mesh restored; wait and retry discovery.",
+                    409,
+                    "radio_busy",
+                ) from exc
             raise RadioLeaseError("Could not suspend the radio", 500, "suspend_failed") from exc
         with self._lock:
-            abandoned = self._abandoned
+            abandoned = self._abandoned or self._stopping or (gfsk_tx and not self._tx_allowed())
             if abandoned:
                 self._borrower_closed = True
             else:
@@ -298,7 +450,8 @@ class RadioLeaseEngine:
                 self._deadline = self._monotonic() + ttl
                 lease = self._lease_view(ttl)
         if abandoned:
-            return await self._resume()
+            await self._resume()
+            raise RadioLeaseError("Radio request cancelled", 409, "lease_cancelled")
         self._publish()
         logger.warning("Radio lent to %s for %d s", holder, ttl)
         return lease
@@ -308,6 +461,81 @@ class RadioLeaseEngine:
             raise RadioLeaseError(
                 "The lease belongs to another authenticated caller", 403, "lease_owner_mismatch"
             )
+
+    def _modem(self, lease_id, owner, *, tx=False):
+        with self._lock:
+            if (
+                self._stopping
+                or self.state != STATE_LEASED
+                or not lease_id
+                or lease_id != self.lease_id
+            ):
+                raise RadioLeaseError("No active modem lease", 404, "lease_not_found")
+            self._check_owner(owner)
+            if self._borrower_closed or self._monotonic() >= self._deadline:
+                raise RadioLeaseError("Lease expired or returning", code="lease_expired")
+            session = getattr(self.daemon_instance, "_modem_session", None)
+            if self.holder != "gdfu.updater" or session is None:
+                raise RadioLeaseError("Not a modem lease", code="unsupported_radio")
+            if tx and not (self._duplex_active() and self._tx_allowed()):
+                raise RadioLeaseError("Not a TX-enabled modem lease", 403, "gfsk_tx_denied")
+            return session
+
+    def _exchange(self, lease_id, owner, *, packet=None, tag=None):
+        tx = packet is not None
+        session = self._modem(lease_id, owner, tx=tx)
+        gate = self._tx_write if tx else self._rx_read
+        if not gate.acquire(blocking=False):
+            raise RadioLeaseError("Another request is in progress", code="lease_busy")
+
+        def permitted():
+            # Called by Core on its writer thread, after pacing and queue waits.
+            try:
+                return self._modem(lease_id, owner, tx=True) is session
+            except RadioLeaseError:
+                return False
+
+        try:
+            if tx:
+                operation = session.transmit(packet, tag=tag, permitted=permitted)
+            else:
+                operation = session.receive(0.2)
+            future = asyncio.run_coroutine_threadsafe(operation, self.event_loop)
+            try:
+                result = future.result(timeout=6)
+            except ValueError as exc:
+                raise RadioLeaseError("Tag already consumed", 409, "gfsk_tag_reused") from exc
+            except (RuntimeError, OSError, FutureTimeoutError) as exc:
+                future.cancel()
+                raise RadioLeaseError(
+                    "Unconfirmed modem operation; release the lease", 503, "modem_offline"
+                ) from exc
+            if self._modem(lease_id, owner, tx=tx) is not session:
+                raise RadioLeaseError("Session changed", code="lease_expired")
+            return result
+        finally:
+            gate.release()
+
+    def gfsk_rx(self, lease_id, owner):
+        """One bounded receive on either type of modem session."""
+        sample = self._exchange(lease_id, owner)
+        if sample is None:
+            return {"packet": None}
+        raw, rssi = sample
+        return {"packet": raw.hex(), "rssi": rssi}
+
+    def gfsk_tx(self, lease_id, owner, tag, packet):
+        """Transmit one opaque packet, never a host-supplied modem command."""
+        if type(tag) is not int or not 1 <= tag <= 65535:
+            raise RadioLeaseError("Expected a nonzero uint16 tag", 400, "invalid_gfsk_tag")
+        if (
+            not isinstance(packet, str)
+            or not 2 <= len(packet) <= 510
+            or not re.fullmatch(r"(?:[a-fA-F0-9]{2})+", packet)
+        ):
+            raise RadioLeaseError("Expected 1..255 hex bytes", 400, "invalid_gfsk_packet")
+        result = self._exchange(lease_id, owner, packet=bytes.fromhex(packet), tag=tag)
+        return {"tag": result.tag, "status": result.status, "rearm_us": result.rearm_us}
 
     def renew(self, lease_id, ttl_s=DEFAULT_TTL_S, owner=None):
         ttl = clamp_ttl(ttl_s)
@@ -350,6 +578,9 @@ class RadioLeaseEngine:
         with self._lock:
             if self.holder != holder or self.state == STATE_IDLE:
                 return False
+            if self.state == STATE_ACQUIRING:
+                self._abandoned = True
+                return True  # The in-flight coroutine still owns rollback.
             lease_id = self.lease_id
         try:
             self._restore(reason, expected_lease_id=lease_id)
@@ -412,15 +643,20 @@ class RadioLeaseEngine:
         return {"released": True, "state": STATE_IDLE, "radio_status": status}
 
     def _lease_view(self, ttl):
-        return {
+        data = {
             "lease_id": self.lease_id,
             "holder": self.holder,
             "expires_at": self.expires_at,
             "ttl_s": ttl,
             "radio_type": radio_type_of(self._config()),
-            "hardware": hardware_block(self._config()),
+            **self._selection_view(),
+            "hardware": hardware_block(self._target.board if self._target else self._config()),
             "protocol_version": 2,
         }
+
+        if data["radio_type"] in MODEM_RADIO_TYPES:
+            data["gfsk_tx"] = self._duplex_active()
+        return data
 
     def _radio_status(self):
         return getattr(self.daemon_instance, "radio_status", None)
@@ -437,6 +673,7 @@ class RadioLeaseEngine:
                     "holder": self.holder,
                     "expires_at": self.expires_at,
                     "acquired_at": self.acquired_at,
+                    **self._selection_view(),
                     "error_code": self.last_error,
                 }
             )

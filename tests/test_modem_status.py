@@ -36,6 +36,60 @@ def test_usb_disconnection_recovery_and_failed_init():
     assert disconnected_modems(config, NullRadio()) == ["modem_usb"]
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["modem_tcp", "modem_usb"])
+@pytest.mark.parametrize("duplex", [False, True])
+async def test_leased_modem_tracks_live_transport_without_enabling_mesh_tx(kind, duplex):
+    class Transport:
+        def __init__(self):
+            self._connected_event = Event()
+            self.set_connected(True)
+
+        def set_connected(self, connected):
+            if kind == "modem_tcp":
+                self._sock = object() if connected else None
+            elif connected:
+                self._connected_event.set()
+            else:
+                self._connected_event.clear()
+
+        async def open_gfsk_rx(self):
+            return self
+
+        async def open_gfsk_duplex(self):
+            return self
+
+        async def close(self):
+            pass
+
+    transport = Transport()
+    radio = BaselineCrcCounterRadio(transport)
+    daemon = RepeaterDaemon({"radio_type": kind}, radio=radio)
+    assert daemon.get_stats()["modem_disconnected"] == []
+    vitals = daemon._disconnected_modems  # WebSocket callback bound before the handover.
+    await daemon.suspend_radio("gdfu.updater", gfsk_tx=duplex)
+    try:
+        assert daemon.get_stats()["radio_status"] == "leased"
+        with pytest.raises(RuntimeError, match="mesh traffic is paused"):
+            await daemon.radio.send(b"blocked")
+        for connected in (True, False, True):
+            transport.set_connected(connected)
+            expected = [] if connected else [kind]
+            assert daemon.get_stats()["modem_disconnected"] == expected
+            assert vitals() == expected
+    finally:
+        assert await daemon.resume_radio() == "ok"
+    assert daemon.radio is radio
+    assert daemon.get_stats()["modem_disconnected"] == []
+
+
+def test_degraded_modem_does_not_report_stale_retained_connection():
+    daemon = RepeaterDaemon({"radio_type": "modem_tcp"}, radio=NullRadio())
+    daemon.radio_status = "degraded"
+    daemon._leased_radio = SimpleNamespace(_sock=object())
+    assert daemon.get_stats()["modem_disconnected"] == ["modem_tcp"]
+
+
 def test_fabric_only_reports_disconnected_modems():
     config = {
         "radios": [

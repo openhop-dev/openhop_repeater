@@ -620,9 +620,7 @@ class RepeaterDaemon:
                 self.repeater_handler.storage.advert_stats_getter = (
                     self.advert_helper.get_rate_limit_stats
                 )
-                self.repeater_handler.storage.modem_status_getter = lambda: disconnected_modems(
-                    self.config, self.radio
-                )
+                self.repeater_handler.storage.modem_status_getter = self._disconnected_modems
 
             # Set up discovery handler if enabled
             allow_discovery = self.config.get("repeater", {}).get("allow_discovery", True)
@@ -945,11 +943,26 @@ class RepeaterDaemon:
         """
         return resolve_max_tx_power_dbm(self.radio, self._get_companion_radio_settings())
 
-    async def suspend_radio(self, holder: str = "") -> None:
-        """Pause the mesh and close the radio so another process can open it."""
+    async def suspend_radio(
+        self,
+        holder: str = "",
+        *,
+        gfsk_tx: bool = False,
+        target=None,
+        pause_all: bool = False,
+        permitted=None,
+    ) -> None:
+        """Pause the mesh and lend a native radio or a brokered modem session."""
         from repeater.radio_handover import suspend_radio
 
-        await suspend_radio(self, holder=holder)
+        await suspend_radio(
+            self,
+            holder=holder,
+            gfsk_tx=gfsk_tx,
+            target=target,
+            pause_all=pause_all,
+            permitted=permitted,
+        )
 
     async def resume_radio(self) -> str:
         """Rebuild the radio after a lease; returns the new radio_status."""
@@ -1613,6 +1626,17 @@ class RepeaterDaemon:
             logger.error(f"Failed to register text handler for '{name}': {e}")
             return False
 
+    def _disconnected_modems(self) -> list[str]:
+        """Report transport state, not the mesh TX stand-in, during a modem lease."""
+        from repeater.radio_handover import LeasedRadio
+
+        radio = self.radio
+        if isinstance(radio, LeasedRadio):
+            retained = getattr(self, "_leased_radio", None)
+            if retained is not None:
+                radio = retained
+        return disconnected_modems(self.config, radio)
+
     def get_stats(self) -> dict:
         stats = {}
 
@@ -1639,7 +1663,7 @@ class RepeaterDaemon:
         if self.radio_lease:
             stats["radio_lease"] = dict(self.radio_lease)
         stats["mcp"] = self.mcp_service.health(details=True)
-        stats["modem_disconnected"] = disconnected_modems(self.config, self.radio)
+        stats["modem_disconnected"] = self._disconnected_modems()
         if self.radio_error:
             stats["radio_error"] = self.radio_error
 
