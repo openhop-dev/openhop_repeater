@@ -440,7 +440,7 @@ ensure_venv() {
         run_with_spinner "Creating virtual environment" python3 -m venv "$VENV_DIR"
         info "Bootstrapping pip, setuptools, wheel, and setuptools_scm"
         run_with_spinner "Bootstrapping Python build tools" \
-            "$VENV_PIP" install --upgrade --no-cache-dir pip setuptools wheel setuptools_scm
+            "$VENV_PIP" install --upgrade --no-cache-dir pip "setuptools>=77.0.0" wheel setuptools_scm
         info "Virtual environment is ready"
     else
         info "Using existing virtual environment at $VENV_DIR"
@@ -455,6 +455,18 @@ import setuptools_scm
 import wheel
 PY
     then
+        if ! "$VENV_PYTHON" - <<'PY'
+from importlib.metadata import version
+from packaging.version import Version
+
+raise SystemExit(Version(version("setuptools")) < Version("77.0.0"))
+PY
+        then
+            stage "Upgrading setuptools"
+            run_with_spinner "Upgrading setuptools for SPDX license metadata" \
+                "$VENV_PIP" install --upgrade --no-cache-dir "setuptools>=77.0.0" \
+                || fail "Unable to install setuptools>=77.0.0 in the Buildroot virtual environment."
+        fi
         info "venv build backend is ready"
         return 0
     fi
@@ -464,7 +476,7 @@ PY
     rm -rf "$VENV_DIR"
     run_with_spinner "Recreating virtual environment" python3 -m venv "$VENV_DIR"
     run_with_spinner "Reinstalling Python build tools" \
-        "$VENV_PIP" install --upgrade --no-cache-dir pip setuptools wheel setuptools_scm
+        "$VENV_PIP" install --upgrade --no-cache-dir pip "setuptools>=77.0.0" wheel setuptools_scm
 
     if "$VENV_PYTHON" - <<'PY'
 import setuptools
