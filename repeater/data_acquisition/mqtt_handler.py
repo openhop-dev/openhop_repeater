@@ -278,6 +278,8 @@ class _BrokerConnection:
         self.neighbors_enabled = bool(broker.get("neighbors", False))
         # Payload bytes paho accepted since the service started; topic, protocol overhead,
         # keepalives and resends are not counted. Callers of publish() hold the pusher's _lock.
+        self._poll_lock = threading.Lock()
+        self._bound_poll_key = None
         self._sent_lock = threading.Lock()
         self._sent = {"messages": 0, "payload_bytes": 0}
 
@@ -369,7 +371,9 @@ class _BrokerConnection:
         rc_value = int(getattr(rc, "value", rc)) if rc is not None else -1
         if rc_value == 0:
             logger.debug(f"Connected to {self.broker['name']}")
-            self._running = True
+            with self._poll_lock:
+                self._bound_poll_key = None
+                self._running = True
             self._reconnect_attempts = 0  # Reset counter on success
             # Successful connect can race with a previously scheduled timer; cancel it.
             if self._reconnect_timer:
@@ -1199,6 +1203,49 @@ class MeshCoreToMqttPusher:
             conn.enabled and conn.neighbors_enabled and conn.is_connected()
             for conn in self.connections
         )
+
+    def polling_slots(self):
+        """Only named MC2MQTT sessions with the canonical observer topic are eligible."""
+        return [
+            conn
+            for conn in self.connections
+            if conn.enabled
+            and conn.format in MC2MQTT_FORMATS
+            and conn.broker.get("name")
+            and conn.base_topic == f"meshcore/{self.iata_code}/{self.public_key}"
+        ]
+
+    def polling_slot(self, name, hosts):
+        # Never fail over to a different broker just because this one disconnected.
+        allowed = {host.casefold() for host in hosts}
+        for conn in self.polling_slots():
+            if name:
+                if name == conn.broker["name"]:
+                    return conn
+            elif conn.broker["host"].casefold() in allowed:
+                return conn
+        return None
+
+    def publish_polling(self, slot, topic, message, binding=None):
+        """Queue only on the selected connection. A local handoff is not a PUBACK."""
+        if topic not in ("polling", "telemetry") or (topic == "telemetry" and not binding):
+            return False
+
+        def send(leaf, data, retain=False):
+            payload = json.dumps(data, separators=(",", ":"), allow_nan=False)
+            result = slot.publish(leaf, payload, retain=retain, qos=1)
+            return getattr(result, "rc", None) == mqtt.MQTT_ERR_SUCCESS
+
+        if slot not in self.polling_slots():
+            return False
+        with slot._poll_lock:
+            if not slot.is_connected() or slot._shutdown_requested:
+                return False
+            if binding and topic == "telemetry" and slot._bound_poll_key != binding["poll_key"]:
+                if not send("pollkey", binding, True):
+                    return False
+                slot._bound_poll_key = binding["poll_key"]
+            return slot.is_connected() and send(topic, message)
 
     def publish_neighbors(self, payload: dict):
         """Publish the neighbours table to every broker that opted in.

@@ -10,7 +10,7 @@ import threading
 import time
 
 from openhop_core.companion.radio_capabilities import resolve_max_tx_power_dbm
-from openhop_core.protocol.constants import PAYLOAD_TYPE_RAW_CUSTOM
+from openhop_core.protocol.constants import PAYLOAD_TYPE_ADVERT, PAYLOAD_TYPE_RAW_CUSTOM
 
 from repeater.companion.utils import (
     CompanionContactCapacityError,
@@ -127,6 +127,7 @@ class RepeaterDaemon:
         self.discovery_helper = None
         self.neighbor_scope_helper = None
         self.neighbors_publisher = None
+        self.observer_polling = None
         self.telemetry_pusher = None
         self.login_helper = None
         self.text_helper = None
@@ -1459,12 +1460,20 @@ class RepeaterDaemon:
             return
         configure(self._on_dispatcher_duplicate, delegated_rx_types=FIRST_COPY_ONLY_TYPES)
 
-    def _on_dispatcher_duplicate(self, pkt) -> None:
+    async def _on_dispatcher_duplicate(self, pkt) -> None:
         if not self.repeater_handler:
             return
         rssi = getattr(pkt, "_rssi", 0) or 0
         snr = getattr(pkt, "_snr", 0.0) or 0.0
         self.repeater_handler.record_duplicate(pkt, rssi=rssi, snr=snr)
+        # A duplicate can be the only direct reception on a second radio.
+        # Do not re-enter routing, neighbour storage or the advert limiter.
+        if (
+            self.advert_helper
+            and self.advert_helper.polling_observer
+            and pkt.get_payload_type() == PAYLOAD_TYPE_ADVERT
+        ):
+            await self.advert_helper.observe_polling_advert(pkt, snr)
 
     async def deliver_control_data(
         self,
@@ -2253,6 +2262,9 @@ class RepeaterDaemon:
         if lease_engine is not None:
             lease_engine.shutdown()
 
+        if self.observer_polling is not None:
+            await self._shutdown_step("observer polling", self.observer_polling.stop())
+
         # Drain optional readers before taking away the caches/storage they own.
         self.mcp_service.stop_admission()
         await self._shutdown_step("mcp service", self.mcp_service.stop(), timeout=25)
@@ -2477,6 +2489,11 @@ class RepeaterDaemon:
             await self.initialize()
             if self._stop_requested:
                 return
+
+            from repeater.observer_polling.service import PollingService
+
+            self.observer_polling = PollingService(self)
+            self.observer_polling.start()
 
             # Start HTTP stats server
             http_config = self.config.get("http", {})
