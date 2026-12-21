@@ -21,6 +21,27 @@ target selection, ACK matching, retry decisions and update policy.
   (`monitor` or `forward`, never `no_tx`). TCP duplex requires a modem token;
   USB uses Repeater's configured, open serial port and device permissions.
 
+## Upgrading an existing dev installation
+
+Repeater `1.1.6.dev206` can be installed alongside a pre-GFSK Core. Both the
+older Core and the initial GFSK merge reported `1.1.5.dev7`, so pip could
+resolve the new commit but keep the old files. Fresh installs can differ
+from upgrades even when the displayed versions match.
+
+If you see `RF Fabric stack does not support per-radio reservations`, check
+Core in **Repeater's own Python environment**, not the plugin's virtualenv.
+On the dev channel, update Repeater with Core `1.1.5.dev8` or later, then
+verify support before borrowing a radio:
+
+```sh
+python -c 'from openhop_core.hardware.gfsk import ModemGfskSession; from openhop_core.rf_fabric.fabric import RFFabric; print(RFFabric.reserve_radio, RFFabric.return_radio)'
+```
+
+If the import or attribute check fails, updating the plugin or renaming radios
+will not supply the missing Core functionality. If it passes, check that the
+running service uses that environment and that the loaded Fabric endpoints
+match the configured radio IDs.
+
 ## Choose the transport
 
 | `radio_type` | Integration |
