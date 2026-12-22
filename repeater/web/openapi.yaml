@@ -1672,7 +1672,10 @@ paths:
     get:
       tags: [Packets]
       summary: Get packet type statistics
-      description: Statistics broken down by packet type
+      description: >-
+        Counts retained SQLite packet records by type over the requested window,
+        including the open interval. Uses the same source as /packet_type_graph_data
+        even when RRDtool is enabled for graphs.
       parameters:
         - name: hours
           in: query
@@ -1999,11 +2002,15 @@ paths:
       summary: Get system metrics graph data
       description: |
         Returns time-series data for system metrics like packet counts, RSSI, SNR, etc.
+        For rx_count, tx_count and drop_count, RRDtool returns packets per second
+        and SQLite returns packets per step. Divide bucket counts by step before
+        converting to an hourly rate. Do not difference successive samples.
 
         Available metrics:
         - rx_count: Received packets
         - tx_count: Transmitted packets
         - drop_count: Dropped packets
+        - policy_events: Policy events per step, independent of counter_mode
         - avg_rssi: Average RSSI (dBm)
         - avg_snr: Average SNR (dB)
         - avg_length: Average packet length
@@ -2042,12 +2049,21 @@ paths:
                   data:
                     type: object
                     properties:
+                      data_source:
+                        type: string
+                        enum: [rrd, sqlite]
+                      counter_mode:
+                        type: string
+                        enum: [rate_per_second, bucket_count]
+                        description: Units of the RX, TX and drop series only.
                       start_time:
                         type: integer
                       end_time:
                         type: integer
                       step:
                         type: integer
+                        minimum: 1
+                        description: Source sample duration in seconds.
                       timestamps:
                         type: array
                         items:
@@ -2064,7 +2080,12 @@ paths:
                             data:
                               type: array
                               items:
-                                type: number
+                                type: array
+                                description: Pair of Unix timestamp in milliseconds and sample value.
+                                minItems: 2
+                                maxItems: 2
+                                items:
+                                  type: number
 
   /lbt_diagnostics:
     get:
@@ -2076,6 +2097,8 @@ paths:
 
         Notes:
         - LBT total attempts are derived as `lbt_attempts + 1` from stored packet metadata.
+        - Node-wide RF counts and signal averages use all packet rows in the same
+          time bucket. Only TX-path rows contribute to LBT attempts and retries.
         - Buckets are bounded and aggregated server-side for efficient dashboard refresh.
         - On a node with two or more radios the response also carries `radios`, the same
           summary and bucket shape per radio, counting physical transmissions.
@@ -8553,9 +8576,11 @@ components:
           type: number
           format: float
           nullable: true
+          description: Share of packet records not transmitted, including deliberate drops. Not a measure of over-the-air loss. Null for an empty bucket.
         traffic_volume:
           type: integer
           minimum: 0
+          description: Sum of rx_count and tx_count, not a count of unique packets.
         rx_count:
           type: integer
           minimum: 0
