@@ -35,6 +35,8 @@ from repeater.engine import FanoutTxResult, RadioTxResult, RepeaterHandler
 from repeater.packet_router import PacketRouter
 from repeater.policy_engine import PolicyEngine
 
+from tests.flood_payloads import complete
+
 LOCAL_HASH = 0xAB
 
 
@@ -174,7 +176,7 @@ def _packet(route, payload_type, payload, path, rx=None):
 
 
 def _flood(payload=b"\x10\x20\x30\x40", path=b"", payload_type=PAYLOAD_TYPE_TXT_MSG, rx=None):
-    return _packet(ROUTE_TYPE_FLOOD, payload_type, payload, path, rx)
+    return _packet(ROUTE_TYPE_FLOOD, payload_type, complete(payload, payload_type), path, rx)
 
 
 def _direct(
@@ -364,8 +366,8 @@ async def test_a_single_radio_node_keeps_no_echo_records():
 async def test_egress_follows_captured_ingress_not_the_latest_rx():
     rig = _Rig({"repeat_on_ingress": True})
     rig.handler._calculate_tx_delay = lambda packet, snr=0.0: 0.05
-    first = _flood(payload=b"\xa1\xa2\xa3", rx="local")
-    second = _flood(payload=b"\xb1\xb2\xb3", rx="link")
+    first = _flood(payload=b"\xa1\xa2\xa3\xa4\xa5", rx="local")
+    second = _flood(payload=b"\xb1\xb2\xb3\xb4\xb5", rx="link")
 
     task_first = asyncio.create_task(rig.handler(first, _rx("local")))
     await asyncio.sleep(0.01)
@@ -378,8 +380,8 @@ async def test_egress_follows_captured_ingress_not_the_latest_rx():
     by_payload = {}
     for radio_id, pkt in rig.sent_packets:
         by_payload.setdefault(bytes(pkt.payload), []).append(radio_id)
-    assert by_payload[b"\xa1\xa2\xa3"] == ["link", "local"]
-    assert by_payload[b"\xb1\xb2\xb3"] == ["local", "link"]
+    assert by_payload[b"\xa1\xa2\xa3\xa4\xa5"] == ["link", "local"]
+    assert by_payload[b"\xb1\xb2\xb3\xb4\xb5"] == ["local", "link"]
 
 
 @pytest.mark.asyncio
