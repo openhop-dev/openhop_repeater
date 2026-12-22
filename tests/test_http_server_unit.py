@@ -1,3 +1,4 @@
+import gzip
 import io
 import json
 import logging
@@ -484,12 +485,14 @@ def json_wsgi_server(monkeypatch, tmp_path):
 
     monkeypatch.setattr(cherrypy._cprequest.Response, "collapse_body", observe_body)
 
-    def request(path, *, authenticated=True):
+    def request(path, *, authenticated=True, accept_encoding=None):
         environ = {}
         setup_testing_defaults(environ)
         environ.update(PATH_INFO=path, REQUEST_METHOD="GET", REMOTE_ADDR="127.0.0.1")
         if authenticated:
             environ["HTTP_X_API_KEY"] = key
+        if accept_encoding:
+            environ["HTTP_ACCEPT_ENCODING"] = accept_encoding
         received = {}
 
         def start_response(status, headers, exc_info=None):
@@ -527,3 +530,16 @@ def test_http_json_preserves_auth_and_error_statuses(json_wsgi_server):
     assert json.loads(body)["success"] is False
     assert request("/api/denied")[0] == 403
     assert request("/api/unsupported")[0] == 500
+
+
+def test_stats_are_gzipped_only_for_clients_that_accept_it(json_wsgi_server):
+    request, _, _ = json_wsgi_server
+    status, headers, plain = request("/api/stats")
+    assert status == 200
+    assert "Content-Encoding" not in headers
+
+    status, headers, body = request("/api/stats", accept_encoding="gzip, deflate, br")
+    assert status == 200
+    assert headers["Content-Encoding"] == "gzip"
+    assert int(headers["Content-Length"]) == len(body)
+    assert gzip.decompress(body) == plain
