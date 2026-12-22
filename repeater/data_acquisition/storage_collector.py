@@ -811,19 +811,8 @@ class StorageCollector:
         return True
 
     def get_packet_type_stats(self, hours: int = 24) -> dict:
-        if self.rrd_handler is not None:
-            try:
-                rrd_stats = self.rrd_handler.get_packet_type_stats(hours)
-            except Exception as e:
-                logger.warning(
-                    f"RRDtool packet type stats failed; using SQLite fallback: {e}",
-                    exc_info=True,
-                )
-            else:
-                if rrd_stats:
-                    return rrd_stats
-
-            logger.warning("Falling back to SQLite for packet type stats")
+        # A rolling total includes the open minute. RRD rates cannot reconstruct
+        # that interval or gaps; use the same retained rows as the type chart.
         return self.sqlite_handler.get_packet_type_stats(hours)
 
     def get_route_stats(self, hours: int = 24, radio_profiles: Optional[list] = None) -> dict:

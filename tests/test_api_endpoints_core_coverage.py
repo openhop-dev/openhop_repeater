@@ -246,13 +246,11 @@ def test_fmt_hash_respects_path_hash_mode():
     assert api._fmt_hash(pubkey) == "0x192722"
 
 
-def test_process_counter_and_gauge_data():
+def test_process_gauge_data():
     api = _make_api()
 
-    counter = api._process_counter_data([None, 10, 13, 9], [1000, 2000, 3000, 4000])
     gauge = api._process_gauge_data([1, None, 3], [1000, 2000, 3000])
 
-    assert counter == [[1000, 0], [2000, 0], [3000, 3], [4000, 0]]
     assert gauge == [[1000, 1], [2000, 0], [3000, 3]]
 
 
@@ -2643,6 +2641,33 @@ def test_noise_floor_and_crc_endpoints(cherrypy_ctx):
     assert err["success"] is False
 
 
+def test_metrics_graph_data_keeps_rrd_packet_rates_through_steady_and_falling_traffic():
+    # RRDtool has already differentiated its COUNTER data sources on fetch.
+    api = _make_api()
+    raw = {
+        "data_source": "rrd",
+        "start_time": 0,
+        "end_time": 240,
+        "step": 60,
+        "timestamps": [0, 60, 120, 180],
+        "metrics": {
+            "rx_count": [10 / 60, 10 / 60, 5 / 60, None],
+            "tx_count": [4 / 60, 4 / 60, 1 / 60, None],
+            "drop_count": [6 / 60, 6 / 60, 4 / 60, None],
+            "avg_rssi": [-82, -81, -85, None],
+        },
+    }
+    _attach_storage(api, SimpleNamespace(get_metrics_data=MagicMock(return_value=raw)))
+    result = api.metrics_graph_data(metrics="rx_count,tx_count,drop_count,avg_rssi")
+    assert result["success"] is True
+    data = result["data"]
+    series = {s["type"]: s["data"] for s in data["series"]}
+    for name, values in raw["metrics"].items():
+        assert series[name] == [[i * 60_000, v or 0] for i, v in enumerate(values)]
+    assert data["counter_mode"] == "rate_per_second"
+    assert data["step"] == 60
+
+
 def test_metrics_graph_data_includes_policy_events(cherrypy_ctx):
     del cherrypy_ctx
     api = _make_api()
@@ -2710,6 +2735,8 @@ def test_metrics_graph_data_uses_sqlite_bucket_counts_without_counter_delta(cher
     assert series_by_type["rx_count"]["data"] == [[0, 2], [60000, 4]]
     assert series_by_type["avg_rssi"]["data"] == [[0, 0], [60000, -80.0]]
     assert out["data"]["data_source"] == "sqlite"
+    assert out["data"]["counter_mode"] == "bucket_count"
+    assert out["data"]["step"] == 60
 
 
 def test_metrics_graph_data_empty_sqlite_payload_is_successful(cherrypy_ctx):
@@ -2748,7 +2775,7 @@ def test_metrics_graph_data_empty_sqlite_payload_is_successful(cherrypy_ctx):
     assert out["data"]["data_source"] == "sqlite"
 
 
-def test_lbt_diagnostics_aligns_with_rrd_and_returns_correlations(cherrypy_ctx):
+def test_lbt_diagnostics_aligns_with_packet_history_and_returns_correlations(cherrypy_ctx):
     del cherrypy_ctx
     api = _make_api()
 
@@ -2758,6 +2785,17 @@ def test_lbt_diagnostics_aligns_with_rrd_and_returns_correlations(cherrypy_ctx):
                 "start_time": 60,
                 "end_time": 240,
                 "bucket_seconds": 60,
+                "rf_by_bucket": {
+                    60: {
+                        "rx_count": 10,
+                        "tx_count": 3,
+                        "drop_count": 7,
+                        "traffic_volume": 13,
+                        "packet_loss_rate_pct": 70.0,
+                        "avg_rssi": -80.0,
+                        "avg_snr": 8.0,
+                    },
+                },
                 "summary": {
                     "total_transmissions": 10,
                     "total_attempts": 14,
@@ -2874,18 +2912,6 @@ def test_lbt_diagnostics_aligns_with_rrd_and_returns_correlations(cherrypy_ctx):
                 ],
             }
         ),
-        get_rrd_data=MagicMock(
-            return_value={
-                "timestamps": [100, 160, 220],
-                "metrics": {
-                    "rx_count": [100, 110, 125],
-                    "tx_count": [50, 55, 70],
-                    "drop_count": [10, 11, 14],
-                    "avg_rssi": [-80.0, -90.0, -95.0],
-                    "avg_snr": [8.0, 2.0, -1.0],
-                },
-            }
-        ),
     )
     _attach_storage(api, storage)
 
@@ -2897,8 +2923,9 @@ def test_lbt_diagnostics_aligns_with_rrd_and_returns_correlations(cherrypy_ctx):
     buckets = out["data"]["buckets"]
     assert len(buckets) == 2
     assert "rf" in buckets[0]
-    assert buckets[0]["rf"]["traffic_volume"] >= 0
-    assert buckets[0]["rf"]["avg_snr"] is not None
+    assert buckets[0]["rf"]["traffic_volume"] == 13
+    assert buckets[0]["rf"]["avg_snr"] == 8.0
+    assert buckets[1]["rf"]["packet_loss_rate_pct"] is None
 
     correlations = out["data"]["correlations"]
     assert "retry_rate_vs_avg_snr" in correlations

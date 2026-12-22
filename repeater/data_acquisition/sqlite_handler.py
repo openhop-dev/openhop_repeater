@@ -1172,6 +1172,7 @@ class SQLiteHandler:
 
     def _invalidate_hot_caches(self) -> None:
         self._packet_stats_cache.clear()
+        self._packet_type_stats_cache.clear()
         self._neighbors_cache = {"timestamp": 0.0, "value": None}
 
     def set_transport_keys_changed_callback(self, callback) -> None:
@@ -2846,12 +2847,12 @@ class SQLiteHandler:
 
                 aggregate_rows = conn.execute(
                     """
-                    WITH tx_packets AS (
+                    WITH window_packets AS (
                         SELECT
                             CAST(timestamp / ? AS INTEGER) * ? AS bucket_ts,
-                            CASE
-                                WHEN lbt_attempts IS NULL OR lbt_attempts < 0 THEN 1
-                                ELSE lbt_attempts + 1
+                            rssi, snr,
+                            CASE WHEN transmitted = 1 OR lbt_attempts > 0 OR drop_reason LIKE 'TX failed%'
+                                THEN MAX(0, COALESCE(lbt_attempts, 0)) + 1
                             END AS attempts_total,
                             CASE WHEN transmitted = 1 THEN 1 ELSE 0 END AS tx_success,
                             CASE
@@ -2862,11 +2863,14 @@ class SQLiteHandler:
                         FROM packets INDEXED BY idx_packets_timestamp
                         WHERE timestamp >= ?
                           AND timestamp <= ?
-                                                    AND (transmitted = 1 OR lbt_attempts > 0 OR drop_reason LIKE 'TX failed%')
                     )
                     SELECT
                         bucket_ts,
-                        COUNT(*) AS transmissions,
+                        COUNT(*) AS rx_count,
+                        SUM(tx_success) AS tx_count,
+                        AVG(rssi) AS avg_rssi,
+                        AVG(snr) AS avg_snr,
+                        COUNT(attempts_total) AS transmissions,
                         SUM(attempts_total) AS total_attempts,
                         SUM(CASE WHEN attempts_total = 1 THEN 1 ELSE 0 END) AS attempts_1,
                         SUM(CASE WHEN attempts_total = 2 THEN 1 ELSE 0 END) AS attempts_2,
@@ -2875,10 +2879,10 @@ class SQLiteHandler:
                         SUM(CASE WHEN attempts_total > 1 THEN 1 ELSE 0 END) AS retry_packets,
                         SUM(CASE WHEN tx_success = 1 AND attempts_total = 1 THEN 1 ELSE 0 END) AS first_attempt_success,
                         SUM(failed_tx) AS failed_transmissions,
-                        SUM(busy) AS busy_channel_events,
+                        SUM(CASE WHEN attempts_total IS NOT NULL THEN busy ELSE 0 END) AS busy_channel_events,
                         SUM(CASE WHEN attempts_total >= ? THEN 1 ELSE 0 END) AS severe_contention_count,
                         MAX(attempts_total) AS max_attempts
-                    FROM tx_packets
+                    FROM window_packets
                     GROUP BY bucket_ts
                     ORDER BY bucket_ts ASC
                     """,
@@ -3067,10 +3071,29 @@ class SQLiteHandler:
                     }
                 )
 
+            # Count all packet outcomes on the same boundaries as the LBT query.
+            # Only TX-path records have attempts_total; RX-only rows must not
+            # inflate the retry denominator. RF context is node-wide, not per egress.
+            rf_by_bucket = {}
+            for row in aggregate_rows:
+                rx = int(row["rx_count"])
+                tx = int(row["tx_count"])
+                dropped = rx - tx
+                rf_by_bucket[row["bucket_ts"]] = {
+                    "rx_count": rx,
+                    "tx_count": tx,
+                    "drop_count": dropped,
+                    "traffic_volume": rx + tx,
+                    "packet_loss_rate_pct": dropped * 100.0 / rx,
+                    "avg_rssi": row["avg_rssi"],
+                    "avg_snr": row["avg_snr"],
+                }
+
             diagnostics = {
                 "start_time": int(start_timestamp),
                 "end_time": int(end_timestamp),
                 "bucket_seconds": bucket_seconds,
+                "rf_by_bucket": rf_by_bucket,
                 "summary": summary,
                 "buckets": buckets,
                 "packet_types": packet_types,

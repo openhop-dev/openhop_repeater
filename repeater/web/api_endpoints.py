@@ -881,19 +881,6 @@ class APIEndpoints:
 
         return local_pubkey.startswith(candidate) or candidate.startswith(local_pubkey)
 
-    def _process_counter_data(self, data_points, timestamps_ms):
-        rates = []
-        prev_value = None
-        for value in data_points:
-            if value is None:
-                rates.append(0)
-            elif prev_value is None:
-                rates.append(0)
-            else:
-                rates.append(max(0, value - prev_value))
-            prev_value = value
-        return [[timestamps_ms[i], rates[i]] for i in range(min(len(rates), len(timestamps_ms)))]
-
     def _process_gauge_data(self, data_points, timestamps_ms):
         values = [v if v is not None else 0 for v in data_points]
         return [[timestamps_ms[i], values[i]] for i in range(min(len(values), len(timestamps_ms)))]
@@ -928,106 +915,6 @@ class APIEndpoints:
         target = max(60, int(range_seconds / 120))
         rounded = ((target + 59) // 60) * 60
         return max(60, min(rounded, 3600))
-
-    def _build_rrd_bucket_metrics(self, rrd_data: Optional[dict], bucket_seconds: int) -> dict:
-        if not rrd_data:
-            return {}
-
-        timestamps = rrd_data.get("timestamps") or []
-        metrics = rrd_data.get("metrics") or {}
-        if not isinstance(timestamps, list) or not isinstance(metrics, dict):
-            return {}
-
-        def _counter_delta(values: list) -> list[float]:
-            output = []
-            previous = None
-            for item in values:
-                if item is None:
-                    output.append(0.0)
-                elif previous is None:
-                    output.append(0.0)
-                    previous = item
-                else:
-                    output.append(float(max(0, item - previous)))
-                    previous = item
-            return output
-
-        def _counter_values(values: list) -> list[float]:
-            return [float(item or 0.0) for item in values]
-
-        counter_mode = rrd_data.get("counter_mode")
-        counter_processor = _counter_values if counter_mode == "bucket_count" else _counter_delta
-
-        rx_values = counter_processor(metrics.get("rx_count", []))
-        tx_values = counter_processor(metrics.get("tx_count", []))
-        drop_values = counter_processor(metrics.get("drop_count", []))
-        rssi_values = metrics.get("avg_rssi", []) or []
-        snr_values = metrics.get("avg_snr", []) or []
-
-        bucket_map: dict = {}
-
-        max_len = len(timestamps)
-        for i in range(max_len):
-            ts = int(timestamps[i])
-            bucket_ts = int(ts / bucket_seconds) * bucket_seconds
-            bucket = bucket_map.setdefault(
-                bucket_ts,
-                {
-                    "rx_count": 0.0,
-                    "tx_count": 0.0,
-                    "drop_count": 0.0,
-                    "avg_rssi_sum": 0.0,
-                    "avg_rssi_samples": 0,
-                    "avg_snr_sum": 0.0,
-                    "avg_snr_samples": 0,
-                },
-            )
-
-            if i < len(rx_values):
-                bucket["rx_count"] += float(rx_values[i] or 0.0)
-            if i < len(tx_values):
-                bucket["tx_count"] += float(tx_values[i] or 0.0)
-            if i < len(drop_values):
-                bucket["drop_count"] += float(drop_values[i] or 0.0)
-
-            if i < len(rssi_values) and rssi_values[i] is not None:
-                bucket["avg_rssi_sum"] += float(rssi_values[i])
-                bucket["avg_rssi_samples"] += 1
-
-            if i < len(snr_values) and snr_values[i] is not None:
-                bucket["avg_snr_sum"] += float(snr_values[i])
-                bucket["avg_snr_samples"] += 1
-
-        finalized: dict = {}
-        for bucket_ts, raw in bucket_map.items():
-            rx_count = float(raw["rx_count"])
-            tx_count = float(raw["tx_count"])
-            drop_count = float(raw["drop_count"])
-            tx_drop_total = tx_count + drop_count
-
-            avg_rssi = None
-            if raw["avg_rssi_samples"] > 0:
-                avg_rssi = raw["avg_rssi_sum"] / raw["avg_rssi_samples"]
-
-            avg_snr = None
-            if raw["avg_snr_samples"] > 0:
-                avg_snr = raw["avg_snr_sum"] / raw["avg_snr_samples"]
-
-            packet_loss_rate_pct = None
-            if tx_drop_total > 0:
-                packet_loss_rate_pct = (drop_count * 100.0) / tx_drop_total
-
-            finalized[bucket_ts] = {
-                "rx_count": int(round(rx_count)),
-                "tx_count": int(round(tx_count)),
-                "drop_count": int(round(drop_count)),
-                "traffic_volume": int(round(rx_count + tx_count)),
-                "packet_loss_rate_pct": packet_loss_rate_pct,
-                "avg_rssi": avg_rssi,
-                "avg_snr": avg_snr,
-            }
-
-        return finalized
 
     def _setup_status_from_config(self, config: dict) -> tuple[bool, dict]:
         """Return whether first-run setup should still be available."""
@@ -4874,8 +4761,6 @@ class APIEndpoints:
                 "neighbor_count": "Neighbor Count",
             }
 
-            counter_metrics = ["rx_count", "tx_count", "drop_count"]
-
             if metrics != "all":
                 requested_metrics = [m.strip() for m in metrics.split(",")]
             else:
@@ -4912,19 +4797,11 @@ class APIEndpoints:
                     continue
 
                 if metric_key in metrics_data["metrics"]:
-                    if metric_key in counter_metrics:
-                        if metrics_data.get("counter_mode") == "bucket_count":
-                            chart_data = self._process_gauge_data(
-                                metrics_data["metrics"][metric_key], timestamps_ms
-                            )
-                        else:
-                            chart_data = self._process_counter_data(
-                                metrics_data["metrics"][metric_key], timestamps_ms
-                            )
-                    else:
-                        chart_data = self._process_gauge_data(
-                            metrics_data["metrics"][metric_key], timestamps_ms
-                        )
+                    # RRDtool fetch already turns COUNTERs into per-second rates.
+                    # SQLite returns counts per step. Neither is a running total.
+                    chart_data = self._process_gauge_data(
+                        metrics_data["metrics"][metric_key], timestamps_ms
+                    )
 
                     series.append(
                         {
@@ -4941,6 +4818,7 @@ class APIEndpoints:
                 "timestamps": metrics_data["timestamps"],
                 "series": series,
                 "data_source": metrics_data.get("data_source", "rrd"),
+                "counter_mode": metrics_data.get("counter_mode", "rate_per_second"),
             }
 
             return self._success(graph_data)
@@ -5008,50 +4886,26 @@ class APIEndpoints:
                 radio_profiles=self._active_radio_profiles(),
             )
 
-            rrd_data = storage.get_rrd_data(
-                start_time=int(start_ts),
-                end_time=int(end_ts),
-                resolution="average",
-            )
-            rf_by_bucket = self._build_rrd_bucket_metrics(rrd_data, bucket_s)
+            # Packet rows retain the exact interval and transmission outcome;
+            # trailing RRD samples may still be open or missing entirely.
+            rf_by_bucket = lbt.get("rf_by_bucket", {})
+            empty_rf = {
+                "avg_rssi": None,
+                "avg_snr": None,
+                "packet_loss_rate_pct": None,
+                "traffic_volume": 0,
+                "rx_count": 0,
+                "tx_count": 0,
+                "drop_count": 0,
+            }
 
-            merged_buckets = []
-            for bucket in lbt.get("buckets", []):
-                bucket_ts = int(bucket.get("timestamp", 0))
-                rf = rf_by_bucket.get(bucket_ts, {})
-                merged_buckets.append(
-                    {
-                        **bucket,
-                        "rf": {
-                            "avg_rssi": rf.get("avg_rssi"),
-                            "avg_snr": rf.get("avg_snr"),
-                            "packet_loss_rate_pct": rf.get("packet_loss_rate_pct"),
-                            "traffic_volume": rf.get("traffic_volume", 0),
-                            "rx_count": rf.get("rx_count", 0),
-                            "tx_count": rf.get("tx_count", 0),
-                            "drop_count": rf.get("drop_count", 0),
-                        },
-                    }
-                )
+            def with_rf(bucket):
+                return {**bucket, "rf": rf_by_bucket.get(bucket["timestamp"], empty_rf)}
 
-            merged_packet_type_buckets = []
-            for bucket in lbt.get("packet_type_buckets", []):
-                bucket_ts = int(bucket.get("timestamp", 0))
-                rf = rf_by_bucket.get(bucket_ts, {})
-                merged_packet_type_buckets.append(
-                    {
-                        **bucket,
-                        "rf": {
-                            "avg_rssi": rf.get("avg_rssi"),
-                            "avg_snr": rf.get("avg_snr"),
-                            "packet_loss_rate_pct": rf.get("packet_loss_rate_pct"),
-                            "traffic_volume": rf.get("traffic_volume", 0),
-                            "rx_count": rf.get("rx_count", 0),
-                            "tx_count": rf.get("tx_count", 0),
-                            "drop_count": rf.get("drop_count", 0),
-                        },
-                    }
-                )
+            merged_buckets = [with_rf(bucket) for bucket in lbt.get("buckets", [])]
+            merged_packet_type_buckets = [
+                with_rf(bucket) for bucket in lbt.get("packet_type_buckets", [])
+            ]
 
             def _build_correlation(metric_getter):
                 left = []
@@ -5095,7 +4949,7 @@ class APIEndpoints:
             limitations = [
                 "LBT attempts are derived from stored per-packet retry counts (lbt_attempts + 1).",
                 "Per-attempt RSSI/SNR and channel frequency are not recorded for each LBT attempt.",
-                "Airtime utilisation is not available in the current RRD metric set for direct alignment.",
+                "packet_loss_rate_pct is the share of records not transmitted, not measured RF loss.",
             ]
 
             diagnostics = {
@@ -5112,9 +4966,7 @@ class APIEndpoints:
             }
 
             if "radios" in lbt:
-                # Per-radio buckets carry no rf block: the RRD series behind it is
-                # node-wide, so attaching it to one radio would read as that
-                # radio's own RSSI, SNR and loss.
+                # Node-wide RF observations cannot be assigned to one radio.
                 diagnostics["radios"] = lbt["radios"]
                 diagnostics["unattributed_transmissions"] = lbt.get("unattributed_transmissions", 0)
                 limitations.append(
