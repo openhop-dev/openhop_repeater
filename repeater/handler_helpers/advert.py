@@ -72,9 +72,9 @@ class AdvertHelper:
 
         # Tier thresholds (packets per minute)
         thresholds = adaptive_cfg.get("thresholds", {})
-        self._threshold_normal = float(thresholds.get("normal", 1.0))
-        self._threshold_busy = float(thresholds.get("busy", 5.0))
-        self._threshold_congested = float(thresholds.get("congested", 15.0))
+        self._threshold_normal = float(thresholds.get("quiet_max", 1.0))
+        self._threshold_busy = float(thresholds.get("normal_max", 5.0))
+        self._threshold_congested = float(thresholds.get("busy_max", 15.0))
 
         # --- Base rate limit config (scaled by tier) ---
         rate_cfg = repeater_cfg.get("advert_rate_limit", {})
@@ -488,6 +488,11 @@ class AdvertHelper:
                 "tier_since": round(now - self._tier_since, 1),
                 "pending_tier": self._pending_tier.value if self._pending_tier else None,
                 "tier_changes": self._stats_tier_changes,
+                "thresholds": {
+                    "quiet_max": self._threshold_normal,
+                    "normal_max": self._threshold_busy,
+                    "busy_max": self._threshold_congested,
+                },
             },
             "metrics": {
                 "adverts_per_min_ewma": round(self._adverts_ewma, 2),
@@ -674,9 +679,9 @@ class AdvertHelper:
             )
 
             thresholds = adaptive_cfg.get("thresholds", {})
-            self._threshold_normal = float(thresholds.get("normal", 1.0))
-            self._threshold_busy = float(thresholds.get("busy", 5.0))
-            self._threshold_congested = float(thresholds.get("congested", 15.0))
+            self._threshold_normal = float(thresholds.get("quiet_max", 1.0))
+            self._threshold_busy = float(thresholds.get("normal_max", 5.0))
+            self._threshold_congested = float(thresholds.get("busy_max", 15.0))
 
             # Base rate limit config
             rate_cfg = repeater_cfg.get("advert_rate_limit", {})
