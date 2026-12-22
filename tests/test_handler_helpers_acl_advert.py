@@ -405,7 +405,7 @@ def test_advert_reload_config_and_cleanup_old_state_bounds_memory():
                 "enabled": True,
                 "ewma_alpha": 0.2,
                 "hysteresis_seconds": 10,
-                "thresholds": {"normal": 2, "busy": 7, "congested": 12},
+                "thresholds": {"quiet_max": 2, "normal_max": 7, "busy_max": 12},
             },
             "advert_rate_limit": {
                 "enabled": True,
@@ -428,6 +428,8 @@ def test_advert_reload_config_and_cleanup_old_state_bounds_memory():
 
     helper.reload_config()
     assert helper._ewma_alpha == 0.2
+    helper._adverts_ewma = 6.0
+    assert helper._calculate_target_tier() is MeshActivityTier.NORMAL
     assert helper._base_bucket_capacity == 3.0
     assert helper._advert_dedupe_ttl_seconds == 30.0
 
@@ -460,7 +462,7 @@ def test_advert_limiter_partial_sections_without_enabled_remain_disabled_after_r
         "repeater": {
             "advert_adaptive": {
                 # enabled intentionally omitted
-                "thresholds": {"normal": 2, "busy": 7, "congested": 12}
+                "thresholds": {"quiet_max": 2, "normal_max": 7, "busy_max": 12}
             },
             "advert_rate_limit": {
                 # enabled intentionally omitted
