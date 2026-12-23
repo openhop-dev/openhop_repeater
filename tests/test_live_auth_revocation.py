@@ -93,6 +93,7 @@ def test_packet_socket_stops_replying_after_revocation(authorization):
 class TCPSink:
     def __init__(self):
         self.sent, self.closed = [], False
+        self.shutdown_called = False
 
     def settimeout(self, timeout):
         self.timeout = timeout
@@ -102,6 +103,9 @@ class TCPSink:
 
     def sendall(self, value):
         self.sent.append(value)
+
+    def shutdown(self, how):
+        self.shutdown_called = True
 
     def close(self):
         self.closed = True
@@ -131,7 +135,7 @@ def test_existing_companion_socket_stops_commands_after_revocation(authorization
     authorization.revoke()
     companion.ws.received_message(SimpleNamespace(data=b"after"))
     assert companion.tcp.sent == [b"before"]
-    assert companion.tcp.closed and companion.closes
+    assert companion.tcp.shutdown_called and companion.closes
 
 
 def test_companion_does_not_deliver_data_received_during_revocation(authorization, companion):
