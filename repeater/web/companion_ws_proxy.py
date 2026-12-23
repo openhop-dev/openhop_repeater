@@ -3,11 +3,17 @@ WebSocket proxy for the companion frame protocol.
 
 Bridges browser WebSocket to the companion TCP frame server.
 Raw byte pipe — no parsing, all protocol logic lives in the client.
+
+With the negotiated ``openhop.auth`` subprotocol, send the JWT or API token
+as the first message to keep it out of the upgrade URL and proxy logs.
+Check the server selected this protocol before sending anything: older
+repeaters expect frame bytes from the start.
 """
 
 import logging
 import socket
 import threading
+import time
 from urllib.parse import parse_qs
 
 import cherrypy
@@ -16,6 +22,15 @@ from ws4py.websocket import WebSocket
 from .auth.live import LiveAuthorization
 
 logger = logging.getLogger("CompanionWSProxy")
+
+AUTH_SUBPROTOCOL = "openhop.auth"
+AUTH_TIMEOUT = 10.0  # seconds to send the first message
+
+# Sockets still waiting for that message, oldest first, with their deadlines.
+# A single worker exits when it wakes to an empty queue.
+_awaiting = {}
+_awaiting_lock = threading.Lock()
+_dropping = False
 
 # Set by http_server.py before CherryPy starts
 _daemon = None
@@ -26,9 +41,49 @@ def set_daemon(instance):
     _daemon = instance
 
 
+def _drop_overdue():
+    global _dropping
+    while True:
+        with _awaiting_lock:
+            if not _awaiting:
+                _dropping = False
+                return
+            ws, deadline = next(iter(_awaiting.items()))
+            wait = deadline - time.monotonic()
+            if wait <= 0:
+                del _awaiting[ws]
+        if wait > 0:
+            time.sleep(wait)
+            continue
+        logger.warning("Connection dropped: no token received")
+        try:
+            # Not a close frame: the write could block this thread, and ws4py never
+            # calls closed() once a peer answers one. This ends the read that ws4py
+            # polls, so its own thread terminates the socket.
+            ws.sock.shutdown(socket.SHUT_RDWR)
+        except Exception as exc:
+            logger.debug(f"Dropping a socket without a token failed: {exc}")
+
+
 class CompanionFrameWebSocket(WebSocket):
     def opened(self):
-        """Authenticate, resolve companion, open TCP socket, start reader."""
+        global _dropping
+        if AUTH_SUBPROTOCOL not in (getattr(self, "protocols", None) or []):
+            self._connect()
+            return
+
+        with _awaiting_lock:
+            # ws4py may call opened twice after an in-process HTTP restart.
+            if hasattr(self, "_waiting_for_token"):
+                return
+            if not _dropping:
+                threading.Thread(target=_drop_overdue, daemon=True, name="ws-auth-timeout").start()
+                _dropping = True
+            self._waiting_for_token = True
+            _awaiting[self] = time.monotonic() + AUTH_TIMEOUT
+
+    def _connect(self, token=None):
+        """Authenticate and connect. The TCP dial can take up to 5 seconds."""
         # JWT or API-token auth — same pattern as PacketWebSocket
         jwt_handler = cherrypy.config.get("jwt_handler")
         token_manager = cherrypy.config.get("token_manager")
@@ -38,10 +93,11 @@ class CompanionFrameWebSocket(WebSocket):
             qs = self.environ.get("QUERY_STRING", "")
 
         params = parse_qs(qs)
-        token = params.get("token", [None])[0]
         companion_name = params.get("companion_name", [None])[0]
-
-        api_key = self.environ.get("HTTP_X_API_KEY", "") if hasattr(self, "environ") else ""
+        api_key = None
+        if token is None:
+            token = params.get("token", [None])[0]
+            api_key = getattr(self, "environ", {}).get("HTTP_X_API_KEY")
 
         if not jwt_handler:
             logger.warning("Connection rejected: no JWT handler configured")
@@ -119,6 +175,16 @@ class CompanionFrameWebSocket(WebSocket):
 
     def received_message(self, message):
         """WS → TCP"""
+        if getattr(self, "_waiting_for_token", False):
+            with _awaiting_lock:
+                deadline = _awaiting.get(self)
+                if deadline is None or time.monotonic() >= deadline:
+                    return  # leave expired sockets to the timeout worker
+                del _awaiting[self]
+                self._waiting_for_token = False
+            data = message.data
+            self._connect(data.decode("latin-1") if isinstance(data, bytes) else data)
+            return
         tcp = getattr(self, "_tcp", None)
         if tcp is None or getattr(self, "_closing", True):
             return
@@ -137,6 +203,16 @@ class CompanionFrameWebSocket(WebSocket):
     def closed(self, code, reason=None):
         name = getattr(self, "_companion_name", "?")
         logger.info(f"Companion WS closed: companion={name}, code={code}, reason={reason}")
+        if getattr(self, "_waiting_for_token", False):
+            with _awaiting_lock:
+                _awaiting.pop(self, None)
+            # ws4py gives up before close() when its shutdown() fails, as it does
+            # on a socket already shut down, and would leave the descriptor open.
+            if self.sock:
+                try:
+                    self.sock.close()
+                except OSError as exc:
+                    logger.debug(f"WS proxy socket close failed: {exc}")
         self._teardown()
 
     # ── internal ─────────────────────────────────────────────────────────
