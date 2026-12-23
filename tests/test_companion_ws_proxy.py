@@ -1,3 +1,6 @@
+import json
+import subprocess
+import sys
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -76,6 +79,127 @@ def test_opened_accepts_api_token_in_query_like_packet_ws(cp_cfg, monkeypatch):
     ws.opened()
 
     ws.close.assert_not_called()
+
+
+def test_auth_subprotocol_rejects_invalid_first_message(cp_cfg, monkeypatch):
+    cp_cfg["jwt_handler"] = SimpleNamespace(verify_jwt=lambda t: {"sub": "u"} if t == "t" else None)
+    cp_cfg["token_manager"] = SimpleNamespace(
+        verify_token=lambda t: {"name": "u"} if t == "k" else None
+    )
+    # A negotiated first message is authoritative even with valid upgrade credentials.
+    ws = _ws("token=t&companion_name=c1", api_key="k")
+    ws.protocols = ["openhop.auth"]
+    ws._resolve_tcp_endpoint = MagicMock(return_value=None)
+    monkeypatch.setattr(proxy, "_dropping", True, raising=False)
+
+    ws.opened()
+    ws.opened()  # ws4py opens a socket twice after an in-process HTTP restart
+    ws.close.assert_not_called()
+    ws._resolve_tcp_endpoint.assert_not_called()
+
+    ws.received_message(SimpleNamespace(data=b"bad"))
+    ws.close.assert_called_once_with(code=1008, reason="unauthorized")
+    ws.opened()  # a later callback must not replay the first message
+    ws.close.assert_called_once()
+    ws._resolve_tcp_endpoint.assert_not_called()
+
+
+def test_auth_subprotocol_drops_socket_without_first_message(cp_cfg, monkeypatch):
+    cp_cfg["jwt_handler"] = SimpleNamespace(verify_jwt=lambda _t: {"sub": "u"})
+    ws = _ws("companion_name=c1")
+    ws.protocols = ["openhop.auth"]
+    ws.sock = MagicMock()
+    ws._resolve_tcp_endpoint = MagicMock(return_value=None)
+    monkeypatch.setattr(proxy, "AUTH_TIMEOUT", 0, raising=False)
+    # The test is the one thread that drops overdue sockets.
+    monkeypatch.setattr(proxy, "_dropping", True, raising=False)
+
+    ws.opened()
+    ws.close.assert_not_called()
+    # The deadline holds even when the message beats the timeout thread.
+    ws.received_message(SimpleNamespace(data=b"t"))
+    ws._resolve_tcp_endpoint.assert_not_called()
+    proxy._drop_overdue()
+    ws.sock.shutdown.assert_called_once_with(proxy.socket.SHUT_RDWR)
+    # ws4py's reader then reports the socket closed, and its descriptor is released.
+    ws.closed(1006, "Going away")
+    ws.sock.close.assert_called_once_with()
+
+    ws.received_message(SimpleNamespace(data=b"t"))
+    ws._resolve_tcp_endpoint.assert_not_called()
+
+
+def test_auth_subprotocol_takes_token_from_first_message(tmp_path):
+    script = r"""
+import json, queue, socket, sys, threading
+from types import SimpleNamespace
+from ws4py.client.threadedclient import WebSocketClient
+from repeater.web import http_server as hs
+from repeater.web import companion_ws_proxy as proxy
+
+listener = socket.create_server(("127.0.0.1", 0))
+tcp_port = listener.getsockname()[1]
+with socket.socket() as sock:
+    sock.bind(("127.0.0.1", 0))
+    port = sock.getsockname()[1]
+received = bytearray()
+def companion():
+    conn, _ = listener.accept()
+    with conn:
+        while data := conn.recv(4096):
+            received.extend(data)
+            if len(received) >= 2:
+                conn.sendall(b"ok")
+threading.Thread(target=companion, daemon=True).start()
+config = {"repeater": {"security": {"jwt_secret": "companion-ws-test-only-secret-key"}},
+          "storage": {"storage_dir": sys.argv[1]},
+          "identities": {"companions": [
+              {"name": "c1", "settings": {"tcp_port": tcp_port, "bind_address": "127.0.0.1"}}]}}
+daemon = SimpleNamespace(
+    identity_manager=SimpleNamespace(get_identities_by_type=lambda _type: [
+        ("c1", SimpleNamespace(get_public_key=lambda: b"\x01"), {})]),
+    companion_bridges={1: object()}, config=config)
+server = hs.HTTPStatsServer(host="127.0.0.1", port=port, config=config, daemon_instance=daemon)
+answers, closes = queue.Queue(), queue.Queue()
+class Client(WebSocketClient):
+    def received_message(self, message):
+        answers.put(message.data.decode())
+url = f"ws://127.0.0.1:{port}/ws/companion_frame?companion_name=c1"
+proxy.AUTH_TIMEOUT = 1
+try:
+    server.start()
+    ws = Client(url, protocols=["openhop.auth"])
+    ws.connect()
+    ws.send(server.jwt_handler.create_jwt("admin", "test-client"))
+    silent = Client(url, protocols=["openhop.auth"])
+    silent.closed = lambda code, reason=None: closes.put(code)
+    silent.connect()
+    dropped = closes.get(timeout=5)
+    # Only the silent connection should have been dropped.
+    ws.send(b"\x01\x02", binary=True)
+    answer = answers.get(timeout=5)
+    print(json.dumps({"protocols": [p.decode() for p in ws.protocols],
+                     "answer": answer, "companion": received.hex(), "silent": dropped}))
+finally:
+    server.stop()
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", script, str(tmp_path)],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    facts = json.loads(result.stdout.strip().splitlines()[-1])
+    # The reply names the subprotocol, and the companion receives the frame, not the token.
+    # A socket that sends no token is dropped (1006), not refused with a close frame.
+    assert facts == {
+        "protocols": ["openhop.auth"],
+        "answer": "ok",
+        "companion": "0102",
+        "silent": 1006,
+    }
 
 
 def test_opened_rejects_unknown_api_key(cp_cfg):
