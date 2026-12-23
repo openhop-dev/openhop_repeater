@@ -39,6 +39,7 @@ def create_scoped_advert_packet(
     default_region,
     scope_label: str,
     route_type: Literal["flood", "direct"] = "flood",
+    feature1: int = 0,
 ) -> Tuple[object, Optional[str]]:
     """Create an advert packet and apply flood scoping when configured."""
     packet = PacketBuilder.create_advert(
@@ -46,7 +47,7 @@ def create_scoped_advert_packet(
         name=node_name,
         lat=latitude,
         lon=longitude,
-        feature1=0,
+        feature1=feature1,
         feature2=0,
         flags=flags,
         route_type=route_type,

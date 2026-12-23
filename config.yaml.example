@@ -1069,3 +1069,10 @@ web:
   # If not specified, uses the default built-in path
   # Example: /opt/custom-web-ui or /home/user/my-frontend
   # web_path: null
+
+# Time source for nodes running meshcore-timesync (see docs/timesync.md).
+# While the host clock is synchronised (NTP), this repeater and its room servers mark their
+# adverts as a time source and send one zero-hop every interval. Off by default.
+timesync:
+  enabled: false
+  interval_minutes: 60  # 10-120
