@@ -458,15 +458,19 @@ def test_repeat_on_ingress_accepted_with_bridge_and_two_radios():
 )
 def test_repeat_on_ingress_rejected_with_one_radio(cfg):
     with patch("repeater.config.get_radio_for_board", return_value=_FakeRadio()) as factory:
-        with pytest.raises(ValueError, match="exactly two radios"):
+        with pytest.raises(ValueError, match="at least two radios"):
             build_radio_stack(cfg)
     factory.assert_not_called()  # rejected before any hardware is opened
 
 
-def test_repeat_on_ingress_rejected_with_three_radios():
-    cfg = _fanout_cfg({"tx_mode": "bridge", "repeat_on_ingress": True}, radio_ids=("a", "b", "c"))
-    with pytest.raises(ValueError, match="exactly two radios"):
-        _build_fanout(cfg)
+def test_fanout_accepted_with_four_radios():
+    cfg = _fanout_cfg(
+        {"tx_mode": "bridge", "repeat_on_ingress": True, "origin_tx": "all"},
+        radio_ids=("a", "b", "c", "d"),
+    )
+    _, meta, _ = _build_fanout(cfg)
+    assert meta["repeat_on_ingress"] is True
+    assert meta["origin_tx"] == "all"
 
 
 @pytest.mark.parametrize("tx_mode", ["sticky", "default"])
@@ -491,7 +495,7 @@ def test_origin_tx_all_accepted_with_two_radios(tx_mode):
 @pytest.mark.parametrize("key", ["origin_tx", "local_tx_mode"])
 def test_origin_tx_all_rejected_with_one_radio(key):
     cfg = _fanout_cfg({key: "all"}, radio_ids=("local",))
-    with pytest.raises(ValueError, match=f"{key}=all requires exactly two radios"):
+    with pytest.raises(ValueError, match=f"{key}=all requires at least two radios"):
         _build_fanout(cfg)
 
 

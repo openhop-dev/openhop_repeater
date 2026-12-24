@@ -498,17 +498,20 @@ identities:
 #     # duty-cycle gate compensates by holding every radio the node could pick
 #     # to its own budget, so nothing transmits past a limit either way.
 #
-#   # Optional RF relay fan-out. Requires tx_mode: bridge and exactly two radios.
+#   # Optional RF relay fan-out. Requires tx_mode: bridge and at least two radios.
 #   #   false: RX local -> TX link,         RX link -> TX local
 #   #   true:  RX local -> TX link + local, RX link -> TX local + link
 #   # The bridge (other) radio is always attempted first.
+#   # With three or more radios, true sends on every radio, the ingress one last.
+#   # Radios sharing a frequency each repeat the packet there, so airtime on that
+#   # channel grows with the number of radios.
 #   repeat_on_ingress: false
 #
 #   # Packets this node originates (companions, repeater identity, room servers,
 #   # protocol/discovery replies):
 #   #   default: existing Fabric TX selection (default_radio / tx_mode)
 #   #   all:     transmit once on every Fabric radio, default_radio first
-#   #            (requires exactly two radios)
+#   #            (requires at least two radios)
 #   # Formerly local_tx_mode, which is still accepted.
 #   origin_tx: default
 #
