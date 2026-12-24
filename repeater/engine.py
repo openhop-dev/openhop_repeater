@@ -2458,11 +2458,12 @@ class RepeaterHandler(BaseHandler):
     def _resolve_relay_tx_radio_ids(self, rx_radio_id: Optional[str]) -> Optional[Tuple[str, ...]]:
         """Egress radios for a packet heard on ``rx_radio_id`` and being repeated.
 
-        Applies only when fabric.tx_mode=bridge and exactly two radios are
-        registered: the bridge target (the other radio) comes first, followed by
-        the ingress radio itself when fabric.repeat_on_ingress is true. For all
-        other layouts return None and let the dispatcher/fabric choose via
-        existing logic.
+        Applies only when fabric.tx_mode=bridge. With two radios the bridge
+        target (the other radio) comes first, followed by the ingress radio
+        itself when fabric.repeat_on_ingress is true. With more than two,
+        repeat_on_ingress means every radio, the ingress one last. For all other
+        layouts return None and let the dispatcher/fabric choose via existing
+        logic.
         """
         fabric_cfg = self._fabric_cfg()
         if str(fabric_cfg.get("tx_mode", "default")).strip().lower() != "bridge":
@@ -2471,11 +2472,15 @@ class RepeaterHandler(BaseHandler):
             return None
 
         _, ids = self._fabric_endpoints()
-        if ids is None or len(ids) != 2:
+        if ids is None or len(ids) < 2:
             return None
 
         rx_id = str(rx_radio_id)
         if rx_id not in ids:
+            return None
+        if len(ids) > 2:
+            if fabric_cfg.get("repeat_on_ingress") is True:
+                return tuple([rid for rid in ids if rid != rx_id] + [rx_id])
             return None
         bridge_id = ids[1] if ids[0] == rx_id else ids[0]
         if fabric_cfg.get("repeat_on_ingress") is True:
@@ -2490,14 +2495,14 @@ class RepeaterHandler(BaseHandler):
     def _resolve_origin_tx_radio_ids(self) -> Optional[Tuple[str, ...]]:
         """Egress radios for a packet this node originates.
 
-        With fabric.origin_tx=all and exactly two radios, every radio, the
+        With fabric.origin_tx=all and two or more radios, every radio, the
         default radio first. Otherwise None: the existing fabric selection
         (default radio / tx_mode selector) stays authoritative.
         """
         if fabric_origin_tx(self._fabric_cfg()) != "all":
             return None
         fabric, ids = self._fabric_endpoints()
-        if ids is None or len(ids) != 2:
+        if ids is None or len(ids) < 2:
             return None
         default_id = getattr(fabric, "default_radio_id", None)
         if isinstance(default_id, str) and default_id in ids:

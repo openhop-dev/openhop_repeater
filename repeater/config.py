@@ -1401,9 +1401,9 @@ def parse_fabric_fanout_options(fabric_cfg) -> tuple:
 def _validate_fabric_fanout(fabric_cfg, tx_mode: str, radio_count: int) -> tuple:
     """Reject fan-out options that have no defined meaning for this radio layout.
 
-    Fan-out is defined only for an exactly-two-radio Fabric: ``repeat_on_ingress``
-    extends the deterministic A<->B bridge, and ``origin_tx: all`` sends once
-    per radio. Returns the parsed ``(repeat_on_ingress, origin_tx)``.
+    Fan-out needs at least two radios: ``repeat_on_ingress`` repeats on every
+    radio, the ingress one last, and ``origin_tx: all`` sends once per radio.
+    Returns the parsed ``(repeat_on_ingress, origin_tx)``.
     """
     repeat_on_ingress, origin_tx = parse_fabric_fanout_options(fabric_cfg)
     if repeat_on_ingress:
@@ -1412,13 +1412,13 @@ def _validate_fabric_fanout(fabric_cfg, tx_mode: str, radio_count: int) -> tuple
             raise ValueError(
                 f"fabric.repeat_on_ingress requires fabric.tx_mode=bridge (got {tx_mode!r})"
             )
-        if radio_count != 2:
+        if radio_count < 2:
             raise ValueError(
-                f"fabric.repeat_on_ingress requires exactly two radios (got {radio_count})"
+                f"fabric.repeat_on_ingress requires at least two radios (got {radio_count})"
             )
-    if origin_tx == "all" and radio_count != 2:
+    if origin_tx == "all" and radio_count < 2:
         key = _fabric_origin_tx_entries(fabric_cfg)[0][0]
-        raise ValueError(f"fabric.{key}=all requires exactly two radios (got {radio_count})")
+        raise ValueError(f"fabric.{key}=all requires at least two radios (got {radio_count})")
     return repeat_on_ingress, origin_tx
 
 

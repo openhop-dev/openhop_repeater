@@ -78,18 +78,16 @@ def test_repeat_on_ingress_requires_bridge():
         )
 
 
-@pytest.mark.parametrize(
-    "radios", [None, [{"id": "only"}], [{"id": "a"}, {"id": "b"}, {"id": "c"}]]
-)
-def test_repeat_on_ingress_requires_exactly_two_radios(radios):
-    with pytest.raises(ValueError, match="requires exactly two radios"):
+@pytest.mark.parametrize("radios", [None, [{"id": "only"}]])
+def test_repeat_on_ingress_requires_two_radios(radios):
+    with pytest.raises(ValueError, match="requires at least two radios"):
         validate_fabric_config(
             {"fabric": {"tx_mode": "bridge", "repeat_on_ingress": True}, "radios": radios}
         )
 
 
-def test_origin_tx_all_requires_exactly_two_radios():
-    with pytest.raises(ValueError, match="requires exactly two radios"):
+def test_origin_tx_all_requires_two_radios():
+    with pytest.raises(ValueError, match="requires at least two radios"):
         validate_fabric_config({"fabric": {"origin_tx": "all"}, "radios": [{"id": "only"}]})
 
 
@@ -155,7 +153,7 @@ def test_config_import_rejects_impossible_fanout(cherrypy_ctx):
     result = api.config_import()
 
     assert result["success"] is False
-    assert "requires exactly two radios" in result["error"]
+    assert "requires at least two radios" in result["error"]
 
 
 def test_rejected_fanout_leaves_config_untouched(cherrypy_ctx):
@@ -326,7 +324,7 @@ def test_clearing_radios_alone_is_refused_while_fanout_is_still_set(cherrypy_ctx
     result = api.config_import()
 
     assert result["success"] is False
-    assert "requires exactly two radios" in result["error"]
+    assert "requires at least two radios" in result["error"]
 
 
 def test_clearing_radios_with_the_fanout_is_accepted(cherrypy_ctx):
@@ -383,7 +381,7 @@ def test_tx_mode_is_checked_where_the_daemon_does_apply_it(config):
 
 
 def test_empty_radios_list_counts_as_one_radio():
-    with pytest.raises(ValueError, match="requires exactly two radios"):
+    with pytest.raises(ValueError, match="requires at least two radios"):
         validate_fabric_config(
             {"fabric": {"tx_mode": "bridge", "repeat_on_ingress": True}, "radios": []}
         )
