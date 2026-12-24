@@ -527,3 +527,44 @@ def test_http_json_preserves_auth_and_error_statuses(json_wsgi_server):
     assert json.loads(body)["success"] is False
     assert request("/api/denied")[0] == 403
     assert request("/api/unsupported")[0] == 500
+
+
+def test_generated_jwt_secret_survives_a_config_save(tmp_path):
+    """A secret generated at start-up must reach the running config, or the next save from memory
+    writes it back out and every API token dies at the next start."""
+    import yaml
+
+    from repeater.config_manager import ConfigManager
+
+    config_path = tmp_path / "config.yaml"
+    config = {
+        "repeater": {"security": {"jwt_secret": None, "jwt_expiry_minutes": 60}},
+        "storage": {"storage_dir": str(tmp_path)},
+    }
+    config_path.write_text(yaml.safe_dump(config))
+
+    server = hs.HTTPStatsServer.__new__(hs.HTTPStatsServer)
+    server.config = config
+    server.config_path = str(config_path)
+    server.daemon_instance = None
+    server._init_auth_handlers()
+    _token_id, token = server.token_manager.create_token("integration")
+
+    # Any later save writes the running config, e.g. a settings change in the dashboard.
+    assert ConfigManager(str(config_path), server.config).save_to_file()
+    saved = yaml.safe_load(config_path.read_text())["repeater"]["security"]["jwt_secret"]
+    assert saved
+
+    # The next start reads the saved file.
+    restarted = hs.HTTPStatsServer.__new__(hs.HTTPStatsServer)
+    restarted.config = yaml.safe_load(config_path.read_text())
+    restarted.config_path = str(config_path)
+    restarted.daemon_instance = None
+    restarted._init_auth_handlers()
+    try:
+        generated = server.config["repeater"]["security"]["jwt_secret"]
+        assert restarted.config["repeater"]["security"]["jwt_secret"] == generated
+        assert restarted.token_manager.verify_token(token) is not None
+    finally:
+        server.sqlite_handler._connect().close()
+        restarted.sqlite_handler._connect().close()
