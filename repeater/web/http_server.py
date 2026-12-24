@@ -611,6 +611,15 @@ class HTTPStatsServer:
             logger.warning(
                 "No JWT secret found in config, auto-generated one. Please save this to config.yaml:"
             )
+            # Keep it in the running config too: every later save writes the running config, and
+            # without it there the secret is dropped from the file and the next start generates a
+            # new one, invalidating every API token and session.
+            if not isinstance(self.config.get("repeater"), dict):
+                self.config["repeater"] = {}
+            if not isinstance(self.config["repeater"].get("security"), dict):
+                self.config["repeater"]["security"] = {}
+            self.config["repeater"]["security"]["jwt_secret"] = jwt_secret
+            security_config = self.config["repeater"]["security"]
 
             # Try to save to config if config_path is available
             if self.config_path:
