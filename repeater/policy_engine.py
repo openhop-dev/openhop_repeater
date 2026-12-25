@@ -119,14 +119,23 @@ class PolicyEngine:
 
         all_conds = cond.get("all")
         any_conds = cond.get("any")
+        has_all = "all" in cond
+        has_any = "any" in cond
 
-        if isinstance(all_conds, list):
+        # A rule must have exactly one non-empty group. all([]) is True, so an
+        # empty `all` would otherwise match every packet, and a rule with both
+        # `all` and `any` would silently ignore `any`.
+        if has_all == has_any:
+            return False
+
+        if has_all:
+            if not isinstance(all_conds, list) or not all_conds:
+                return False
             return all(self._condition_matches(c, packet, context) for c in all_conds)
 
-        if isinstance(any_conds, list):
-            return any(self._condition_matches(c, packet, context) for c in any_conds)
-
-        return False
+        if not isinstance(any_conds, list) or not any_conds:
+            return False
+        return any(self._condition_matches(c, packet, context) for c in any_conds)
 
     def _condition_matches(self, condition: dict, packet, context: dict) -> bool:
         if not isinstance(condition, dict):
