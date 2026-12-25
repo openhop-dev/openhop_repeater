@@ -166,11 +166,11 @@ def _sweep_leftovers(store, label: str, current_key: Optional[str]) -> None:
 
 
 def _wire_password(value: Optional[str]) -> str:
-    """The read-only password as a client can send it.
+    """A configured password as a client can send it over the mesh.
 
-    Firmware keeps ``ro_password`` in ``char[16]`` and companions send at most
+    Firmware keeps login passwords in ``char[16]`` and companions send at most
     15 bytes, so a longer configured value only ever matches its first 15
-    bytes. Cut at a codepoint boundary.
+    bytes. Cut at a codepoint boundary. Password hashes are kept intact.
     """
     if is_password_hash(value):
         return value
@@ -248,8 +248,8 @@ class ACL:
         ro_password: Optional[str] = None,
     ):
         self.max_clients = max_clients
-        self.admin_password = admin_password or ""
-        self.guest_password = guest_password or ""
+        self.admin_password = _wire_password(admin_password)
+        self.guest_password = _wire_password(guest_password)
         # Repeater read-only password (MeshCore 1.19 ``ro_password``).
         self.ro_password = _wire_password(ro_password)
         self.allow_read_only = allow_read_only
@@ -423,8 +423,8 @@ class ACL:
         """Apply new security settings in one step, so a login never sees half of them."""
         with self._lock:
             self.max_clients = max_clients
-            self.admin_password = admin_password or ""
-            self.guest_password = guest_password or ""
+            self.admin_password = _wire_password(admin_password)
+            self.guest_password = _wire_password(guest_password)
             self.ro_password = _wire_password(ro_password)
             self.allow_read_only = allow_read_only
             if identity_label is not None:
@@ -768,8 +768,8 @@ class ACL:
         settings = config.get("settings") if config.get("type") == "room_server" else None
         if settings is not None:
             return (
-                settings.get("admin_password") or "",
-                settings.get("guest_password") or "",
+                _wire_password(settings.get("admin_password")),
+                _wire_password(settings.get("guest_password")),
                 self.ro_password,
                 self.allow_read_only,
             )
@@ -861,8 +861,8 @@ class ACL:
         if is_room_server and identity_settings is not None:
             # A caller may supply room credentials explicitly. Registered
             # handlers use the live ACL settings below.
-            admin_pwd = identity_settings.get("admin_password") or None
-            guest_pwd = identity_settings.get("guest_password") or None
+            admin_pwd = _wire_password(identity_settings.get("admin_password"))
+            guest_pwd = _wire_password(identity_settings.get("guest_password"))
         else:
             admin_pwd = self.admin_password
             guest_pwd = self.guest_password
