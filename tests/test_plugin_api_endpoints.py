@@ -174,6 +174,10 @@ def test_ui_serving_index_assets_spa_and_disabled(tmp_path):
     spa = app._serve_plugin_ui(plugin_id, ("dashboard", "settings"))
     assert b"ok" in spa
 
+    # A missing asset is a 404, not the entry document
+    with pytest.raises(cherrypy.NotFound):
+        app._serve_plugin_ui(plugin_id, ("assets", "gone.css"))
+
     # Path traversal rejected
     with pytest.raises(cherrypy.HTTPError):
         app._serve_plugin_ui(plugin_id, ("..", "..", "etc", "passwd"))
