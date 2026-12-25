@@ -117,6 +117,78 @@ def test_policy_engine_condition_without_valid_field_does_not_drop(group, condit
     assert decision.matched is False
 
 
+@pytest.mark.parametrize("group", ["all", "any"])
+@pytest.mark.parametrize("conditions", [[], None, "not-a-list"])
+def test_policy_engine_empty_or_invalid_condition_group_does_not_match(group, conditions):
+    engine = PolicyEngine(
+        {
+            "enabled": True,
+            "rules": [{"id": 3, "if": {group: conditions}, "then": {"action": "drop"}}],
+        }
+    )
+
+    decision = engine.evaluate(_DummyPacket(), {"hop_count": 2})
+
+    assert decision.action == "allow"
+    assert decision.matched is False
+
+
+@pytest.mark.parametrize(
+    "if_block",
+    [
+        {
+            "all": [{"field": "hop_count", "op": "equals", "value": 2}],
+            "any": [{"field": "hop_count", "op": "equals", "value": 9}],
+        },
+        {
+            "all": [{"field": "hop_count", "op": "equals", "value": 9}],
+            "any": [{"field": "hop_count", "op": "equals", "value": 2}],
+        },
+        {
+            "all": [],
+            "any": [{"field": "hop_count", "op": "equals", "value": 2}],
+        },
+    ],
+)
+def test_policy_engine_rule_with_both_all_and_any_does_not_match(if_block):
+    engine = PolicyEngine(
+        {
+            "enabled": True,
+            "rules": [{"id": 4, "if": if_block, "then": {"action": "drop"}}],
+        }
+    )
+
+    decision = engine.evaluate(_DummyPacket(), {"hop_count": 2})
+
+    assert decision.action == "allow"
+    assert decision.matched is False
+
+
+def test_policy_engine_any_group_matches_when_one_condition_matches():
+    engine = PolicyEngine(
+        {
+            "enabled": True,
+            "rules": [
+                {
+                    "id": 5,
+                    "if": {
+                        "any": [
+                            {"field": "hop_count", "op": "equals", "value": 9},
+                            {"field": "hop_count", "op": "equals", "value": 2},
+                        ]
+                    },
+                    "then": {"action": "drop"},
+                }
+            ],
+        }
+    )
+
+    decision = engine.evaluate(_DummyPacket(), {"hop_count": 2})
+
+    assert decision.action == "drop"
+    assert decision.matched is True
+
+
 def test_policy_engine_log_only_action_is_returned_when_rule_matches():
     engine = PolicyEngine(
         {
