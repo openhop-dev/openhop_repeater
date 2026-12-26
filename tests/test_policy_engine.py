@@ -1,3 +1,7 @@
+import json
+import subprocess
+import sys
+from pathlib import Path
 from unittest.mock import patch
 
 import pytest
@@ -6,6 +10,7 @@ from openhop_core.protocol.constants import PAYLOAD_TYPE_GRP_TXT
 from openhop_core.protocol.identity import LocalIdentity
 from openhop_core.protocol.packet_builder import PacketBuilder
 
+import repeater.policy_engine as policy_module
 from repeater.policy_engine import PolicyEngine
 
 
@@ -891,7 +896,9 @@ def test_policy_engine_regex_operators(pattern, actual, expected):
 
 
 @pytest.mark.parametrize("op", ["matches_regex", "not_matches_regex"])
-@pytest.mark.parametrize("pattern, actual", [(r".*", None), (r"(", "("), (r"(", "x"), (None, "x")])
+@pytest.mark.parametrize(
+    "pattern, actual", [(r".*", None), (r"(", "("), (r"(", "x"), (None, "x"), (r"(?V1)a", "a")]
+)
 def test_policy_engine_regex_never_matches_without_value_or_valid_pattern(op, pattern, actual):
     assert _regex_matches(op, pattern, actual) is False
 
@@ -900,3 +907,83 @@ def test_policy_engine_regex_matches_any_list_element():
     hashes = ["FF", "A1"]
     assert _regex_matches("matches_regex", "^A[0-9]$", hashes, field="path_hashes") is True
     assert _regex_matches("not_matches_regex", "^A[0-9]$", hashes, field="path_hashes") is False
+
+
+@pytest.mark.parametrize("op", ["matches_regex", "not_matches_regex"])
+@pytest.mark.parametrize("invalid_first", [True, False])
+def test_policy_regex_invalid_value_cannot_poison_valid_string_cache(op, invalid_first):
+    invalid_rule = {
+        "id": 1,
+        "if": {"field": "channel_message_body", "op": op, "value": 123},
+        "then": {"action": "drop"},
+    }
+    valid_rule = {
+        "id": 2,
+        "if": {"field": "channel_sender", "op": op, "value": "123"},
+        "then": {"action": "drop"},
+    }
+    rules = [invalid_rule, valid_rule] if invalid_first else [valid_rule, invalid_rule]
+    engine = PolicyEngine({"enabled": True, "rules": rules})
+    valid_matches = invalid_first
+    valid_text = "123" if valid_matches == (op == "matches_regex") else "other"
+    invalid_text = "123" if op == "matches_regex" else "other"
+    decision = engine.evaluate(
+        _DummyPacket(), {"channel_sender": valid_text, "channel_message_body": invalid_text}
+    )
+    assert decision.matched is invalid_first
+    assert decision.action == ("drop" if invalid_first else "allow")
+    assert decision.rule_id == (2 if invalid_first else None)
+
+
+@pytest.mark.parametrize("op", ["matches_regex", "not_matches_regex"])
+def test_policy_regex_exhausted_list_budget_never_matches(monkeypatch, op):
+    # The second element arrives after the condition's budget, without a timing-sensitive sleep.
+    clock = iter([0.0, 0.0, 1.0])
+    monkeypatch.setattr(policy_module, "monotonic", lambda: next(clock, 1.0), raising=False)
+    values = ["B", "A"] if op == "matches_regex" else ["B", "B"]
+    assert _regex_matches(op, "^A$", values, field="path_hashes") is False
+
+
+@pytest.mark.parametrize("op", ["matches_regex", "not_matches_regex"])
+def test_policy_regex_slow_input_is_bounded_and_later_rules_still_work(op):
+    # Isolate the real matcher so a regression cannot hang the pytest process.
+    code = r"""
+import json
+import sys
+from time import monotonic
+from types import SimpleNamespace
+from repeater.policy_engine import PolicyEngine
+
+op = sys.argv[1]
+engine = PolicyEngine({"enabled": True, "rules": [
+    {"id": 1, "if": {"field": "channel_message_body", "op": op, "value": "(a|aa)+$"}, "then": {"action": "drop"}},
+    {"id": 2, "if": {"field": "hop_count", "op": "equals", "value": 1}, "then": {"action": "log_only"}},
+]})
+packet = SimpleNamespace()
+context = {"channel_message_body": "a" * 80 + "!", "hop_count": 1}
+started = monotonic()
+first = engine.evaluate(packet, context)
+second = engine.evaluate(packet, context)
+elapsed = monotonic() - started
+context["channel_message_body"] = "a" if op == "matches_regex" else "b"
+after = engine.evaluate(packet, context)
+print(json.dumps({"first": first.rule_id, "second": second.rule_id, "after": after.rule_id, "action": first.action, "elapsed": elapsed}))
+"""
+    try:
+        result = subprocess.run(
+            [sys.executable, "-c", code, op],
+            cwd=Path(__file__).resolve().parents[1],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=True,
+        )
+    except subprocess.TimeoutExpired:
+        pytest.fail("Policy regex evaluation blocked instead of returning within its budget")
+    data = json.loads(result.stdout)
+    assert data["first"] == 2
+    assert data["second"] == 2
+    assert data["action"] == "log_only"
+    assert data["after"] == 1, "a timeout must not disable the pattern for later messages"
+    assert data["elapsed"] < 0.5
+    assert result.stderr.count("timed out") == 1, "repeated timeouts must not flood the logs"

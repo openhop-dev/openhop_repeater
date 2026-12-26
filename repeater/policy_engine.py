@@ -4,8 +4,10 @@ import hashlib
 import logging
 import re
 from dataclasses import dataclass
+from time import monotonic
 from typing import Any, Optional
 
+import regex
 from openhop_core.protocol.constants import PAYLOAD_TYPE_GRP_DATA, PAYLOAD_TYPE_GRP_TXT
 from openhop_core.protocol.crypto import CryptoUtils
 
@@ -20,18 +22,21 @@ SUPPORTED_ACTIONS = {
 
 
 REGEX_OPERATORS = {"matches_regex", "not_matches_regex"}
+REGEX_TIMEOUT_SECONDS = 0.005
 
 
 def _operator_name(condition: dict) -> str:
     return str(condition.get("op") or "equals").lower()
 
 
-def _compile_regex(pattern: Any) -> re.Pattern:
+def _compile_regex(pattern: Any) -> regex.Pattern:
     if not isinstance(pattern, str) or not pattern:
         raise ValueError("regular expression must be a non-empty string")
     try:
-        return re.compile(pattern)
-    except (re.error, OverflowError, RecursionError) as exc:
+        # Keep Python's pattern syntax; use the timeout-capable engine only for matching.
+        re.compile(pattern)
+        return regex.compile(pattern, regex.VERSION0)
+    except (re.error, regex.error, OverflowError, RecursionError) as exc:
         raise ValueError(f"invalid regular expression {pattern!r}: {exc}") from exc
 
 
@@ -97,7 +102,8 @@ class PolicyEngine:
         self._channel_decrypt_cache: dict[int, dict[str, Any]] = {}
         self._inline_channel_secrets = self._collect_inline_rule_channel_secrets(self.rules)
         # Compiled once per engine; None marks a broken pattern, which never matches.
-        self._regex_cache: dict[str, Optional[re.Pattern]] = {}
+        self._regex_cache: dict[tuple[type, str], Optional[regex.Pattern]] = {}
+        self._regex_timeout_warnings: set[tuple[type, str]] = set()
 
     @classmethod
     def from_runtime_config(cls, runtime_config: Optional[dict]) -> "PolicyEngine":
@@ -208,7 +214,8 @@ class PolicyEngine:
         op = _operator_name(condition)
         # Used verbatim: a pattern starting with "@" is not an object reference.
         raw_pattern = condition.get("value")
-        cache_key = str(raw_pattern)
+        # A malformed numeric value must not share a cache entry with valid pattern text.
+        cache_key = (type(raw_pattern), str(raw_pattern))
         if cache_key not in self._regex_cache:
             try:
                 self._regex_cache[cache_key] = _compile_regex(raw_pattern)
@@ -223,10 +230,28 @@ class PolicyEngine:
         # List fields (e.g. path_hashes) match when any element does.
         values = actual if isinstance(actual, (list, tuple, set)) else [actual]
         values = [str(value) for value in values if value is not None]
+        # Share one budget across list elements; timing out is not a negative match.
+        deadline = monotonic() + REGEX_TIMEOUT_SECONDS
+        try:
+            matched = False
+            for value in values:
+                remaining = deadline - monotonic()
+                if remaining <= 0:
+                    raise TimeoutError
+                if pattern.search(value, timeout=remaining) is not None:
+                    matched = True
+                    break
+        except TimeoutError:
+            if cache_key not in self._regex_timeout_warnings:
+                self._regex_timeout_warnings.add(cache_key)
+                logger.warning(
+                    "Policy regex on field '%s' timed out after %.1f ms; condition ignored",
+                    field,
+                    REGEX_TIMEOUT_SECONDS * 1000,
+                )
+            return False
         # Without a value (e.g. an undecryptable message) neither operator matches.
-        result = bool(values) and (
-            any(pattern.search(value) for value in values) == (op == "matches_regex")
-        )
+        result = bool(values) and (matched == (op == "matches_regex"))
         logger.debug(
             "Condition eval: field=%s op=%s regex=%r actual=%r -> %s",
             field,

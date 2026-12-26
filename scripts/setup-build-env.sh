@@ -59,6 +59,7 @@ apt-get install -y \
 log_info "Installing Python runtime dependencies..."
 apt-get install -y \
     python3-yaml \
+    python3-regex \
     python3-cherrypy3 \
     python3-paho-mqtt \
     python3-psutil \
