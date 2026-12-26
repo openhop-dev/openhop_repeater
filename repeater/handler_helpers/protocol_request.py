@@ -19,7 +19,6 @@ from openhop_core.node.handlers.protocol_request import (
     REQ_TYPE_KEEP_ALIVE,
     REQ_TYPE_SUBSCRIBE,
     REQ_TYPE_UNSUBSCRIBE,
-    SERVER_RESPONSE_DELAY_MS,
     ProtocolRequestHandler,
 )
 from openhop_core.protocol import PathUtils
@@ -44,6 +43,9 @@ from repeater import telemetry_subscriptions
 from repeater.sensors.voltage import battery_voltage_mv
 
 logger = logging.getLogger("ProtocolRequestHelper")
+
+# MeshCore simple_repeater and simple_room_server use SERVER_RESPONSE_DELAY = 300 ms.
+SERVER_RESPONSE_DELAY_MS = 300
 
 _ACCESS_LIST_ENTRY_SIZE = 7
 _RESPONSE_TAG_SIZE = 4
@@ -300,18 +302,18 @@ class ProtocolRequestHelper:
             get_rssi = getattr(self.radio, "get_last_rssi", None)
             rssi = get_rssi() if callable(get_rssi) else getattr(self.radio, "last_rssi", None)
             try:
-                last_rssi = int(rssi or -120)
+                last_rssi = int(rssi or 0)
             except (TypeError, ValueError, OverflowError):
-                last_rssi = -120
+                last_rssi = 0
             if last_rssi <= -200:
-                last_rssi = -120
+                last_rssi = 0
             if callable(getattr(self.radio, "get_last_snr", None)):
                 last_snr = int((self.radio.get_last_snr() or 0) * 4)
             else:
                 last_snr = int((getattr(self.radio, "last_snr", 0) or 0) * 4)
         else:
             noise_floor = 0
-            last_rssi = -120
+            last_rssi = 0
             last_snr = 0
 
         # Packet counts: prefer engine (rx_count, forwarded_count); fall back to radio if present

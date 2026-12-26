@@ -51,10 +51,19 @@ def test_queue_length_comes_from_the_engine():
     assert struct.unpack_from("<H", data, 2)[0] == 3
 
 
+@pytest.mark.parametrize("radio", [None, SimpleNamespace()])
+def test_status_without_rssi_reports_zero(radio):
+    helper = _helper()
+    helper.radio = radio
+    data = bytes(helper._handle_get_status(None, 0, b"", hash_byte=1))
+    assert struct.unpack_from("<h", data, 6)[0] == 0  # last_rssi
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("use_getter", [True, False])
 @pytest.mark.parametrize(
-    "reading,expected", [(-999, -120), (-200, -120), ("unknown", -120), (-199, -199)]
+    "reading,expected",
+    [(None, 0), (-999, 0), (-200, 0), ("unknown", 0), (-199, -199), (-120, -120), (0, 0)],
 )
 async def test_status_reply_with_unknown_rssi_is_decoded(use_getter, reading, expected):
     helper = _helper()

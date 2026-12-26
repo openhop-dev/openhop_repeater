@@ -45,9 +45,8 @@ STATUS_RESPONDED = "responded"
 STATUS_TIMEOUT = "timeout"
 STATUS_SEND_FAILED = "send_failed"
 
-# Responder-side reply delay to budget for. Firmware uses SERVER_RESPONSE_DELAY
-# (500 ms); openhop_core's AnonRequestHandler uses 300 ms. Budget the larger so a
-# firmware neighbour is not written off early.
+# Firmware uses SERVER_RESPONSE_DELAY (300 ms). Budget 500 ms so a slower
+# neighbour is not written off early.
 SERVER_RESPONSE_DELAY_MS = 500.0
 
 # Slack for scheduler jitter, matching the firmware's own 360 ms constant.

@@ -10,6 +10,7 @@ from openhop_core.protocol import CryptoUtils, PacketBuilder
 from openhop_core.protocol.constants import PAYLOAD_TYPE_TXT_MSG
 from openhop_core.protocol.packet_utils import PathUtils
 
+from repeater.handler_helpers.protocol_request import SERVER_RESPONSE_DELAY_MS
 from repeater.utils_packet import resolve_advert_location
 
 logger = logging.getLogger("RoomServer")
@@ -850,10 +851,6 @@ class RoomServer:
             packet.path_len = encoded
 
         async def _send():
-            from openhop_core.node.handlers.protocol_request import (
-                SERVER_RESPONSE_DELAY_MS,
-            )
-
             await asyncio.sleep(SERVER_RESPONSE_DELAY_MS / 1000.0)
             # A newer request already waiting on SQLite may replace this ACK.
             while latest := self._keep_alive_updates.get(key):
