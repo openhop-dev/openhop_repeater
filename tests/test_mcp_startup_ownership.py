@@ -5,6 +5,7 @@ import contextlib
 import fcntl
 import os
 import threading
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -299,7 +300,9 @@ async def test_initializer_finishing_after_shutdown_bound_releases_all_startup_o
             await state.service.stop()
         assert error.value.code == "shutdown_timeout"
         state.release.set()
-        for _ in range(500):
+        # Generous for slow CI runners: a late thread would also fail the tests after this one.
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
             if (
                 state.stores
                 and state.stores[0]._closed
