@@ -31,7 +31,7 @@ dependencies = [
     "openhop_core[hardware] @ git+https://github.com/openhop-dev/openhop_core.git@dev ; sys_platform == 'linux'",
     "openhop_core @ git+https://github.com/openhop-dev/openhop_core.git@dev ; sys_platform != 'linux'",
     "pyyaml>=6.0.0",
-    "regex>=2024.11.6",
+    "regex>=2026.9.29",
     "argon2-cffi>=25.1.0,<26",
     "cherrypy>=18.0.0",
     "paho-mqtt>=1.6.0",

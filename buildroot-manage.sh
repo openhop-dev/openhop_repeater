@@ -32,7 +32,7 @@ BUILDROOT_RADIO_SETTINGS_JSON="$SCRIPT_DIR/radio-settings-buildroot.json"
 set_wheel_dependencies() {
     set -- \
         "cherrypy>=18.0.0" \
-        "regex>=2024.11.6" \
+        "regex>=2026.9.29" \
         "cherrypy-cors==1.7.0" \
         "paho-mqtt>=1.6.0" \
         "pyjwt>=2.8.0" \
