@@ -99,6 +99,8 @@ def main(argv: Optional[list[str]] = None) -> int:
 
     def _handle_signal(signum, frame):  # noqa: ARG001
         logger.info("Signal %s received, shutting down", signum)
+        # Tell the supervisor at once, before the plugins signalled with us exit.
+        runtime.begin_shutdown()
         stop["flag"] = True
 
     for sig in (signal.SIGINT, signal.SIGTERM):

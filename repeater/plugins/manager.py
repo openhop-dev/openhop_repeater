@@ -238,12 +238,15 @@ class PluginManager:
                 self.runtime._runtime_state[plugin_id] = PluginState.FAILED
 
     def stop_all(self) -> None:
+        # The supervisor goes first: stopped last, it can see a plugin that left with
+        # the service, report a crash and start it again for nothing.
+        self.runtime.begin_shutdown()
+        self.runtime.stop_supervisor()
         for plugin_id in list(self.storage.list_plugin_ids()):
             try:
                 self.runtime.stop(plugin_id)
             except Exception as exc:
                 logger.debug("stop_all %s: %s", plugin_id, exc)
-        self.runtime.stop_supervisor()
 
     def list_plugins(self) -> list[dict[str, Any]]:
         result = []
