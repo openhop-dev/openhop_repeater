@@ -251,3 +251,33 @@ def test_policy_post_preserves_existing_groups(tmp_path, monkeypatch):
     assert update_policy["success"] is True
     assert update_policy["data"]["policy_engine"]["enabled"] is True
     assert len(update_policy["data"]["groups"]["channel_hashes"]) == 1
+
+
+def test_policy_rejects_invalid_regex_without_saving(tmp_path, monkeypatch):
+    cfg_path = tmp_path / "config.yaml"
+    cfg_path.write_text("repeater: {node_name: test}\n", encoding="utf-8")
+    api = _make_api(config={}, config_path=str(cfg_path))
+
+    def payload(pattern):
+        condition = {
+            "field": "channel_message_body",
+            "op": "matches_regex",
+            "value": pattern,
+        }
+        rule = {"id": 1, "name": "Spam", "if": {"all": [condition]}, "then": {"action": "drop"}}
+        return {"policy_engine": {"enabled": True, "rules": [rule]}}
+
+    _set_request(monkeypatch, method="POST", payload=payload("("))
+    validated = api.policy_validate()
+    assert validated["data"]["valid"] is False
+    assert "Spam" in validated["data"]["error"]
+    result = api.policy()
+    assert result["success"] is False
+    assert "invalid regular expression" in result["error"]
+    assert not (tmp_path / "policy.yaml").exists()
+
+    _set_request(monkeypatch, method="POST", payload=payload("spam|test"))
+    assert api.policy_validate()["data"]["valid"] is True
+    assert api.policy()["success"] is True
+    saved = yaml.safe_load((tmp_path / "policy.yaml").read_text(encoding="utf-8"))
+    assert saved["policy_engine"]["rules"][0]["if"]["all"][0]["op"] == "matches_regex"

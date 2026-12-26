@@ -862,3 +862,41 @@ def test_policy_engine_decrypt_cache_does_not_leak_across_evaluations():
     assert first.matched is False
     assert second.matched is True
     assert second.action == "drop"
+
+
+def _regex_matches(op, pattern, actual, field="channel_message_body"):
+    condition = {"field": field, "op": op, "value": pattern}
+    engine = PolicyEngine(
+        {"enabled": True, "rules": [{"id": 1, "if": condition, "then": {"action": "drop"}}]}
+    )
+    return engine.evaluate(_DummyPacket(), {field: actual}).matched
+
+
+@pytest.mark.parametrize(
+    "pattern, actual, expected",
+    [
+        (r"\b(spam|test)\b", "a test message", True),
+        (r"\b(spam|test)\b", "testing", False),
+        (r"(?i)SPAM", "some spam", True),
+        (r"^\d+", "42 is it", True),
+        (r"^\d+", "is it 42", False),
+        (r"^(ping|pong)$", "pong", True),
+        (r"^(ping|pong)$", "pong!", False),
+        (r"@bot.help", "hi @bot help", True),
+    ],
+)
+def test_policy_engine_regex_operators(pattern, actual, expected):
+    assert _regex_matches("matches_regex", pattern, actual) is expected
+    assert _regex_matches("not_matches_regex", pattern, actual) is not expected
+
+
+@pytest.mark.parametrize("op", ["matches_regex", "not_matches_regex"])
+@pytest.mark.parametrize("pattern, actual", [(r".*", None), (r"(", "("), (r"(", "x"), (None, "x")])
+def test_policy_engine_regex_never_matches_without_value_or_valid_pattern(op, pattern, actual):
+    assert _regex_matches(op, pattern, actual) is False
+
+
+def test_policy_engine_regex_matches_any_list_element():
+    hashes = ["FF", "A1"]
+    assert _regex_matches("matches_regex", "^A[0-9]$", hashes, field="path_hashes") is True
+    assert _regex_matches("not_matches_regex", "^A[0-9]$", hashes, field="path_hashes") is False
