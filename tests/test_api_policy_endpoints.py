@@ -584,3 +584,26 @@ def test_policy_preview_explanation_does_not_repeat_regex_and_marks_truncated_va
     assert engine.evaluate(object(), {"channel_message_body": text}).matched
     assert len(calls) == 1
     assert engine.explanations == [{"index": 0, "actual": text[:512], "truncated": True}]
+
+
+def test_policy_preview_exact_ordered_path_checks_received_sequence_not_forwarded(
+    tmp_path, monkeypatch
+):
+    api, _, policy = _preview_api(tmp_path, monkeypatch)
+    before = policy.read_bytes()
+    for path, count in [(["01", "02"], 1), (["02", "01"], 0), (["01", "02", "FF"], 0)]:
+        _set_request(
+            monkeypatch,
+            method="POST",
+            payload={
+                "hours": 1,
+                "rule": {
+                    "if": {"field": "path_hashes", "op": "equals", "value": path},
+                },
+            },
+        )
+        data = api.policy_preview()["data"]
+        assert data["matched"] == count
+        if count:
+            assert data["samples"][0]["conditions"][0]["actual"] == ["01", "02"]
+    assert policy.read_bytes() == before

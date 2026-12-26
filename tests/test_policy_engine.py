@@ -987,3 +987,32 @@ print(json.dumps({"first": first.rule_id, "second": second.rule_id, "after": aft
     assert data["after"] == 1, "a timeout must not disable the pattern for later messages"
     assert data["elapsed"] < 0.5
     assert result.stderr.count("timed out") == 1, "repeated timeouts must not flood the logs"
+
+
+@pytest.mark.parametrize(
+    "actual, expected, matched",
+    [
+        (["AA", "BB", "AA"], ["0xaa", "bb", "AA"], True),
+        (["BB", "AA", "AA"], ["AA", "BB", "AA"], False),
+        (["AA", "BB"], ["AA", "BB", "AA"], False),
+        (["AA", "BB", "CC"], ["AA", "BB"], False),
+        (["00AA", "00BB"], ["00aa", "0x00bb"], True),
+        (["0000AA", "0000BB"], ["0000aa", "0000bb"], True),
+        (["00AA"], ["AA"], False),
+        ([], [], True),
+        (["AA"], [], False),
+    ],
+)
+def test_policy_engine_exact_ordered_path_uses_existing_list_equality(actual, expected, matched):
+    engine = PolicyEngine(
+        {
+            "enabled": True,
+            "rules": [
+                {
+                    "if": {"field": "path_hashes", "op": "equals", "value": expected},
+                    "then": {"action": "drop"},
+                }
+            ],
+        }
+    )
+    assert engine.evaluate(_DummyPacket(path_hashes=actual), {}).matched is matched
