@@ -285,8 +285,9 @@ Enabled UI plugins are served by Repeater at:
 /plugins/{id}/assets/...
 ```
 
-Path traversal is rejected. Missing paths fall back to the manifest `ui.entry`
-document (SPA-friendly). Disabled plugins are not exposed.
+Path traversal is rejected. A missing file under `assets/` returns `404`. Other
+missing paths fall back to the manifest `ui.entry` document (SPA-friendly).
+Disabled plugins are not exposed.
 
 ## Uninstall
 

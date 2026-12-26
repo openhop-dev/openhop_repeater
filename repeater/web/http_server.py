@@ -468,6 +468,10 @@ class StatsApp:
             if target.is_file():
                 return self._send_static(target, immutable=self._is_hashed(target.name))
 
+            # A missing asset is an error, not a client-side route
+            if relative_parts and relative_parts[0] == "assets":
+                raise cherrypy.NotFound()
+
             # SPA fallback to entry HTML for client-side routes
             entry_target = safe_join(doc_root, entry_name)
             if entry_target.is_file():
