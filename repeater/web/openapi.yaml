@@ -3416,7 +3416,13 @@ paths:
     post:
       tags: [Network Policy]
       summary: Update policy document
-      description: Update policy_engine configuration while preserving or replacing named groups.
+      description: |
+        Update policy_engine configuration while preserving or replacing named groups.
+
+        The `matches_regex` and `not_matches_regex` operators treat a condition's `value` as
+        a Python regular expression and search for it anywhere in the field; use `^` and `$`
+        to anchor it. Neither matches when the field has no value. Invalid expressions are
+        rejected and nothing is saved.
       security:
         - BearerAuth: []
         - ApiKeyAuth: []

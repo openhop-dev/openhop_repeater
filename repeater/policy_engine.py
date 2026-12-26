@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import re
 from dataclasses import dataclass
 from typing import Any, Optional
 
@@ -16,6 +17,42 @@ SUPPORTED_ACTIONS = {
     "drop",
     "log_only",
 }
+
+
+REGEX_OPERATORS = {"matches_regex", "not_matches_regex"}
+
+
+def _operator_name(condition: dict) -> str:
+    return str(condition.get("op") or "equals").lower()
+
+
+def _compile_regex(pattern: Any) -> re.Pattern:
+    if not isinstance(pattern, str) or not pattern:
+        raise ValueError("regular expression must be a non-empty string")
+    try:
+        return re.compile(pattern)
+    except (re.error, OverflowError, RecursionError) as exc:
+        raise ValueError(f"invalid regular expression {pattern!r}: {exc}") from exc
+
+
+def validate_policy_regexes(rules: list) -> None:
+    """Raise ValueError if any rule contains an unusable regular expression."""
+    for index, rule in enumerate(rules):
+        cond = rule.get("if") if isinstance(rule, dict) else None
+        if not isinstance(cond, dict):
+            continue
+        conditions = [cond]
+        for key in ("all", "any"):
+            if isinstance(cond.get(key), list):
+                conditions.extend(cond[key])
+        for condition in conditions:
+            if not isinstance(condition, dict) or _operator_name(condition) not in REGEX_OPERATORS:
+                continue
+            try:
+                _compile_regex(condition.get("value"))
+            except ValueError as exc:
+                name = rule.get("name") or rule.get("id") or index + 1
+                raise ValueError(f"Rule '{name}', field '{condition.get('field')}': {exc}") from exc
 
 
 def default_policy_engine_config() -> dict[str, Any]:
@@ -59,6 +96,8 @@ class PolicyEngine:
         self.objects: dict[str, Any] = objects if isinstance(objects, dict) else {}
         self._channel_decrypt_cache: dict[int, dict[str, Any]] = {}
         self._inline_channel_secrets = self._collect_inline_rule_channel_secrets(self.rules)
+        # Compiled once per engine; None marks a broken pattern, which never matches.
+        self._regex_cache: dict[str, Optional[re.Pattern]] = {}
 
     @classmethod
     def from_runtime_config(cls, runtime_config: Optional[dict]) -> "PolicyEngine":
@@ -137,6 +176,9 @@ class PolicyEngine:
         if not isinstance(field, str) or not field:
             return False
         op = condition.get("op", "equals")
+        if _operator_name(condition) in REGEX_OPERATORS:
+            return self._regex_condition_matches(condition, packet, context)
+
         try:
             expected = self._resolve_value(condition.get("value"))
 
@@ -160,6 +202,40 @@ class PolicyEngine:
         except ValueError as exc:
             logger.debug("Condition eval: field=%s raised ValueError: %s -> no match", field, exc)
             return False
+
+    def _regex_condition_matches(self, condition: dict, packet, context: dict) -> bool:
+        field = condition.get("field")
+        op = _operator_name(condition)
+        # Used verbatim: a pattern starting with "@" is not an object reference.
+        raw_pattern = condition.get("value")
+        cache_key = str(raw_pattern)
+        if cache_key not in self._regex_cache:
+            try:
+                self._regex_cache[cache_key] = _compile_regex(raw_pattern)
+            except ValueError as exc:
+                logger.warning("Ignoring policy condition on field '%s': %s", field, exc)
+                self._regex_cache[cache_key] = None
+        pattern = self._regex_cache[cache_key]
+        if pattern is None:
+            return False
+
+        actual = self._get_field_value(field, packet, context)
+        # List fields (e.g. path_hashes) match when any element does.
+        values = actual if isinstance(actual, (list, tuple, set)) else [actual]
+        values = [str(value) for value in values if value is not None]
+        # Without a value (e.g. an undecryptable message) neither operator matches.
+        result = bool(values) and (
+            any(pattern.search(value) for value in values) == (op == "matches_regex")
+        )
+        logger.debug(
+            "Condition eval: field=%s op=%s regex=%r actual=%r -> %s",
+            field,
+            op,
+            raw_pattern,
+            actual,
+            "MATCH" if result else "no match",
+        )
+        return result
 
     def _resolve_value(self, value: Any) -> Any:
         if isinstance(value, str) and value.startswith("@"):

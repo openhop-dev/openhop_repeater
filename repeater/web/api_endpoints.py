@@ -55,7 +55,7 @@ from repeater.passwords import (
     is_default_admin,
     validate_password,
 )
-from repeater.policy_engine import PolicyEngine
+from repeater.policy_engine import PolicyEngine, validate_policy_regexes
 from repeater.radio_pending import (
     RADIO_CONFIG_KEYS,
     overlay_pending_radio_configuration,
@@ -1246,6 +1246,7 @@ class APIEndpoints:
                 normalized_groups = self._normalize_policy_groups(groups_from_body)
 
             normalized = self._normalize_policy_engine(policy_engine_cfg)
+            validate_policy_regexes(normalized["rules"])
             if "objects" not in policy_engine_cfg and isinstance(
                 existing_doc.get("policy_engine", {}).get("objects"), dict
             ):
@@ -1301,6 +1302,7 @@ class APIEndpoints:
                 policy_engine_cfg = body
 
             normalized = self._normalize_policy_engine(policy_engine_cfg)
+            validate_policy_regexes(normalized["rules"])
             engine = PolicyEngine(normalized)
 
             return self._success(
