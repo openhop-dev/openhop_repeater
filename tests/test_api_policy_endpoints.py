@@ -510,3 +510,77 @@ def test_policy_preview_decrypts_stored_channel_text_with_supplied_keys(tmp_path
     )
     data = api.policy_preview()["data"]
     assert (data["checked"], data["matched"], data["skipped"]) == (2, 1, 1)
+
+
+def test_policy_preview_samples_explain_original_values_and_all_or_short_circuit(
+    tmp_path, monkeypatch
+):
+    api, _, policy = _preview_api(tmp_path, monkeypatch)
+    before = policy.read_bytes()
+    conditions = [
+        {"field": "hop_count", "op": "greater_than", "value": 1},
+        {"field": "path_hashes", "op": "contains", "value": "02"},
+    ]
+    _set_request(
+        monkeypatch, method="POST", payload={"hours": 1, "rule": {"if": {"all": conditions}}}
+    )
+    data = api.policy_preview()["data"]
+    sample = data["samples"][0]
+    assert len(data["samples"]) == 1
+    assert sample["id"] == 2 and sample["timestamp"] == 1_800_000_000 - 60
+    assert sample["path"] == ["01", "02"]  # Excludes our forwarded hop.
+    assert sample["conditions"] == [
+        {"index": 0, "actual": 2, "truncated": False},
+        {"index": 1, "actual": ["01", "02"], "truncated": False},
+    ]
+    _set_request(
+        monkeypatch, method="POST", payload={"hours": 1, "rule": {"if": {"any": conditions}}}
+    )
+    sample = api.policy_preview()["data"]["samples"][0]
+    assert sample["conditions"] == [{"index": 0, "actual": 2, "truncated": False}]
+    assert policy.read_bytes() == before
+
+
+def test_policy_preview_caps_samples_without_capping_match_count(tmp_path, monkeypatch):
+    api, history, _ = _preview_api(tmp_path, monkeypatch)
+    conn = history._connect()
+    for _ in range(9):
+        conn.execute(
+            "INSERT INTO packets(timestamp,type,route,length,transmitted,is_duplicate,rssi,snr,original_path,raw_packet) "
+            "SELECT timestamp,type,route,length,transmitted,is_duplicate,rssi,snr,original_path,raw_packet "
+            "FROM packets WHERE id=1"
+        )
+    conn.commit()
+    _set_request(
+        monkeypatch,
+        method="POST",
+        payload={"hours": 1, "rule": {"if": {"field": "rssi", "value": -100}}},
+    )
+    data = api.policy_preview()["data"]
+    assert data["matched"] == 11
+    assert len(data["samples"]) == 5
+    assert [s["id"] for s in data["samples"]] == [13, 12, 11, 10, 9]
+    assert all(
+        s["conditions"] == [{"index": 0, "actual": -100.0, "truncated": False}]
+        for s in data["samples"]
+    )
+
+
+def test_policy_preview_explanation_does_not_repeat_regex_and_marks_truncated_values(monkeypatch):
+    from repeater.policy_engine import PolicyEngine
+    from repeater.web.policy_preview import _PreviewEngine
+
+    condition = {"field": "channel_message_body", "op": "matches_regex", "value": "^hello"}
+    engine = _PreviewEngine({"if": condition}, {}, [condition])
+    calls = []
+    original = PolicyEngine._regex_condition_matches
+
+    def check_once(self, *args):
+        calls.append(True)
+        return original(self, *args)
+
+    monkeypatch.setattr(PolicyEngine, "_regex_condition_matches", check_once)
+    text = "hello " + "a" * 600
+    assert engine.evaluate(object(), {"channel_message_body": text}).matched
+    assert len(calls) == 1
+    assert engine.explanations == [{"index": 0, "actual": text[:512], "truncated": True}]

@@ -10,6 +10,7 @@ from openhop_core.protocol.packet import Packet
 from repeater.policy_engine import PolicyEngine, SUPPORTED_ACTIONS, validate_policy_regexes
 
 MAX_PREVIEW_ROWS = 20_000
+MAX_PREVIEW_SAMPLES = 5
 PREVIEW_SECONDS = 3
 _PREVIEW_LOCK = threading.Lock()
 _FIELDS = {
@@ -29,6 +30,30 @@ _FIELDS = {
     "channel_message_body",
     "channel_sender",
 }
+
+
+class _PreviewEngine(PolicyEngine):
+    """Capture successful checks during replay, without running a condition twice."""
+
+    def __init__(self, draft, objects, conditions):
+        super().__init__({"enabled": True, "rules": [draft], "objects": objects or {}})
+        self.condition_indices = {id(c): i for i, c in enumerate(conditions)}
+        self.explanations = []
+        self.capture = True
+
+    def _condition_matches(self, condition, packet, context):
+        matched = super()._condition_matches(condition, packet, context)
+        if matched and self.capture:
+            actual = self._get_field_value(condition["field"], packet, context)
+            truncated = isinstance(actual, str) and len(actual) > 512
+            self.explanations.append(
+                {
+                    "index": self.condition_indices[id(condition)],
+                    "actual": actual[:512] if truncated else actual,
+                    "truncated": truncated,
+                }
+            )
+        return matched
 
 
 def _packet_context(row, fields):
@@ -101,7 +126,7 @@ def preview_rule(history, rule, *, hours, objects=None):
     try:
         draft = {**rule, "enabled": True}
         validate_policy_regexes([draft])
-        engine = PolicyEngine({"enabled": True, "rules": [draft], "objects": objects or {}})
+        engine = _PreviewEngine(draft, objects, conditions)
         end = time.time()
         start = end - hours * 3600
         deadline = time.monotonic() + PREVIEW_SECONDS
@@ -115,6 +140,7 @@ def preview_rule(history, rule, *, hours, objects=None):
             "skipped": 0,
             "limited": False,
             "limit_reason": None,
+            "samples": [],
         }
         with history.monitoring_read_connection(
             cancel_event=threading.Event(), deadline=deadline + 1
@@ -125,7 +151,7 @@ def preview_rule(history, rule, *, hours, objects=None):
                 (start, end),
             ).fetchone()[0]
             rows = conn.execute(
-                "SELECT type,route,rssi,snr,substr(original_path,1,2048) AS original_path,"
+                "SELECT id,timestamp,packet_hash,type,route,rssi,snr,substr(original_path,1,2048) AS original_path,"
                 "substr(forwarded_path,1,2048) AS forwarded_path,"
                 "CASE WHEN length(raw_packet)<=2048 THEN raw_packet END AS raw_packet "
                 "FROM packets WHERE timestamp >= ? AND timestamp < ? "
@@ -142,6 +168,8 @@ def preview_rule(history, rule, *, hours, objects=None):
                 except (ValueError, TypeError, IndexError):
                     result["skipped"] += 1
                     continue
+                engine.capture = len(result["samples"]) < MAX_PREVIEW_SAMPLES
+                engine.explanations = []
                 decision = engine.evaluate(packet, context)
                 # A timed-out match is unknown, not a proven non-match. Stop this isolated replay.
                 if engine._regex_timeout_warnings:
@@ -150,6 +178,20 @@ def preview_rule(history, rule, *, hours, objects=None):
                     break
                 result["checked"] += 1
                 result["matched"] += int(decision.matched)
+                if decision.matched and engine.capture:
+                    result["samples"].append(
+                        {
+                            "id": row["id"],
+                            "timestamp": row["timestamp"],
+                            "packet_hash": row["packet_hash"],
+                            "type": row["type"],
+                            "route": row["route"],
+                            "rssi": row["rssi"],
+                            "snr": row["snr"],
+                            "path": context["path_hashes"],
+                            "conditions": engine.explanations,
+                        }
+                    )
             if not result["limited"] and result["scanned"] < result["total"]:
                 result.update(limited=True, limit_reason="row_limit")
         return result

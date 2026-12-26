@@ -3487,7 +3487,11 @@ paths:
         using the supplied groups or current saved groups. Does not save or apply policy.
         Includes stored duplicate and TX records. Uses a bounded read-only snapshot,
         at most 20000 recent records and a 3-second evaluation budget. Partial results
-        are explicitly marked. Mode and local_transmission were not historically recorded.
+        are explicitly marked. Returns up to five newest matching records with their original
+        paths and the recorded values of successful conditions. ANY evaluation stops at the
+        first successful condition. Example text is capped at 512 characters and explicitly
+        marked if truncated. No raw packet data or group secrets are returned.
+        Mode and local_transmission were not historically recorded.
       security:
         - BearerAuth: []
         - ApiKeyAuth: []
@@ -3514,7 +3518,7 @@ paths:
                   additionalProperties: true
       responses:
         '200':
-          description: Preview counts for evaluable stored records
+          description: Preview counts and up to five explained matching packet examples
           content:
             application/json:
               schema:
@@ -3524,7 +3528,7 @@ paths:
                     type: boolean
                   data:
                     type: object
-                    required: [start_time, end_time, total, scanned, checked, matched, skipped, limited, limit_reason]
+                    required: [start_time, end_time, total, scanned, checked, matched, skipped, limited, limit_reason, samples]
                     properties:
                       start_time:
                         type: number
@@ -3546,6 +3550,56 @@ paths:
                         type: string
                         nullable: true
                         enum: [row_limit, time_limit, regex_timeout]
+                      samples:
+                        type: array
+                        maxItems: 5
+                        items:
+                          type: object
+                          required: [id, timestamp, packet_hash, type, route, rssi, snr, path, conditions]
+                          properties:
+                            id:
+                              type: integer
+                            timestamp:
+                              type: number
+                            packet_hash:
+                              type: string
+                              nullable: true
+                            type:
+                              type: integer
+                            route:
+                              type: integer
+                            rssi:
+                              type: number
+                              nullable: true
+                            snr:
+                              type: number
+                              nullable: true
+                            path:
+                              type: array
+                              items:
+                                type: string
+                            conditions:
+                              type: array
+                              maxItems: 32
+                              items:
+                                type: object
+                                required: [index, actual, truncated]
+                                properties:
+                                  index:
+                                    type: integer
+                                    description: Zero-based index in the submitted rule's conditions.
+                                  actual:
+                                    nullable: true
+                                    oneOf:
+                                      - type: string
+                                        maxLength: 512
+                                      - type: number
+                                      - type: boolean
+                                      - type: array
+                                        items:
+                                          type: string
+                                  truncated:
+                                    type: boolean
 
   /policy_groups:
     get:
