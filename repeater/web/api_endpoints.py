@@ -67,6 +67,7 @@ from repeater.utils_packet import create_scoped_advert_packet, resolve_advert_lo
 from .auth.middleware import is_owner_session, require_auth
 from .auth_endpoints import AuthAPIEndpoints
 from .cad_calibration_engine import CADCalibrationEngine
+from .policy_preview import preview_rule
 from .radio_lease import DEFAULT_TTL_S, RadioLeaseEngine, RadioLeaseError
 from .companion_endpoints import CompanionAPIEndpoints
 from .mcp_endpoints import MCPAdminAPI
@@ -1321,6 +1322,43 @@ class APIEndpoints:
         except Exception as e:
             logger.error(f"Policy validation failed: {e}")
             return self._success({"valid": False, "error": str(e)})
+
+    @cherrypy.expose
+    @cherrypy.tools.json_out()
+    @cherrypy.tools.json_in()
+    def policy_preview(self):
+        """Test one unsaved rule against existing history without applying it."""
+        self._set_cors_headers()
+        if cherrypy.request.method == "OPTIONS":
+            return ""
+        self._require_post()
+        try:
+            body = cherrypy.request.json
+            if not isinstance(body, dict):
+                return self._error("Invalid payload: expected JSON object")
+            existing, _ = self._load_policy_document()
+            document = self._sync_policy_engine_objects_from_groups(
+                {
+                    "policy_engine": {
+                        "objects": body.get(
+                            "objects", existing.get("policy_engine", {}).get("objects", {})
+                        )
+                    },
+                    "groups": body.get("groups", existing.get("groups", {})),
+                }
+            )
+            result = preview_rule(
+                self._get_storage().sqlite_handler,
+                body.get("rule"),
+                hours=body.get("hours", 1),
+                objects=document["policy_engine"]["objects"],
+            )
+            return self._success(result)
+        except (ValueError, TypeError) as exc:
+            return self._error(str(exc))
+        except Exception:
+            logger.warning("Policy preview history unavailable", exc_info=True)
+            return self._error("Packet history is unavailable; try again shortly")
 
     @cherrypy.expose
     @cherrypy.tools.json_out()

@@ -3478,6 +3478,75 @@ paths:
                       effective:
                         type: object
 
+  /policy_preview:
+    post:
+      tags: [Network Policy]
+      summary: Preview one draft rule against stored packets
+      description: >-
+        Read-only historical replay of one rule, treated as enabled and evaluated alone
+        using the supplied groups or current saved groups. Does not save or apply policy.
+        Includes stored duplicate and TX records. Uses a bounded read-only snapshot,
+        at most 20000 recent records and a 3-second evaluation budget. Partial results
+        are explicitly marked. Mode and local_transmission were not historically recorded.
+      security:
+        - BearerAuth: []
+        - ApiKeyAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [rule, hours]
+              properties:
+                rule:
+                  type: object
+                  additionalProperties: true
+                hours:
+                  type: number
+                  minimum: 0.25
+                  maximum: 168
+                objects:
+                  type: object
+                  additionalProperties: true
+                groups:
+                  type: object
+                  additionalProperties: true
+      responses:
+        '200':
+          description: Preview counts for evaluable stored records
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  success:
+                    type: boolean
+                  data:
+                    type: object
+                    required: [start_time, end_time, total, scanned, checked, matched, skipped, limited, limit_reason]
+                    properties:
+                      start_time:
+                        type: number
+                      end_time:
+                        type: number
+                      total:
+                        type: integer
+                      scanned:
+                        type: integer
+                      checked:
+                        type: integer
+                      matched:
+                        type: integer
+                      skipped:
+                        type: integer
+                      limited:
+                        type: boolean
+                      limit_reason:
+                        type: string
+                        nullable: true
+                        enum: [row_limit, time_limit, regex_timeout]
+
   /policy_groups:
     get:
       tags: [Network Policy]

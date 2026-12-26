@@ -281,3 +281,232 @@ def test_policy_rejects_invalid_regex_without_saving(tmp_path, monkeypatch):
     assert api.policy()["success"] is True
     saved = yaml.safe_load((tmp_path / "policy.yaml").read_text(encoding="utf-8"))
     assert saved["policy_engine"]["rules"][0]["if"]["all"][0]["op"] == "matches_regex"
+
+
+def _preview_api(tmp_path, monkeypatch):
+    import json
+    from openhop_core.protocol.packet import Packet
+    from repeater.data_acquisition.sqlite_handler import SQLiteHandler
+
+    (tmp_path / "history").mkdir()
+    history = SQLiteHandler(tmp_path / "history")
+    now = 1_800_000_000
+    for age, original, forwarded in [
+        (30, ["01"], ["01", "FF"]),
+        (60, ["01", "02"], ["01", "02", "FF"]),
+        (7200, ["01", "02"], None),
+    ]:
+        packet = Packet()
+        packet.header = (5 << 2) | 1
+        packet.payload = bytearray.fromhex("11aabb")
+        packet.payload_len = 3
+        packet.set_path(bytes.fromhex("".join(forwarded or original)))
+        history._connect().execute(
+            "INSERT INTO packets(timestamp,type,route,length,transmitted,is_duplicate,rssi,snr,"
+            "original_path,forwarded_path,raw_packet) VALUES (?,5,1,10,0,0,-100,5,?,?,?)",
+            (
+                now - age,
+                json.dumps(original),
+                json.dumps(forwarded) if forwarded else None,
+                packet.write_to().hex(),
+            ),
+        )
+    history._connect().execute(
+        "INSERT INTO packets(timestamp,type,route,length,transmitted,is_duplicate) VALUES (?,5,1,10,0,0)",
+        (now - 90,),
+    )
+    history._connect().commit()
+    policy_path = tmp_path / "policy.yaml"
+    policy_path.write_text("policy_engine: {enabled: false, rules: []}\n")
+    config = {"policy_engine": {"enabled": False, "rules": []}}
+    api = _make_api(
+        config=config,
+        config_path=str(tmp_path / "config.yaml"),
+        daemon=SimpleNamespace(
+            repeater_handler=SimpleNamespace(storage=SimpleNamespace(sqlite_handler=history)),
+        ),
+    )
+    monkeypatch.setattr("repeater.web.api_endpoints.time.time", lambda: now)
+    return api, history, policy_path
+
+
+def test_policy_preview_counts_original_paths_without_saving_or_enabling(tmp_path, monkeypatch):
+    api, history, policy = _preview_api(tmp_path, monkeypatch)
+    before = policy.read_bytes(), policy.stat().st_mtime_ns
+    rule = {
+        "id": 1,
+        "enabled": False,
+        "if": {"all": [{"field": "hop_count", "op": "greater_than", "value": 1}]},
+        "then": {"action": "drop"},
+    }
+    _set_request(monkeypatch, method="POST", payload={"rule": rule, "hours": 1})
+    result = api.policy_preview()
+    assert result["success"] is True
+    data = result["data"]
+    assert (data["total"], data["scanned"], data["checked"], data["matched"], data["skipped"]) == (
+        3,
+        3,
+        2,
+        1,
+        1,
+    )
+    assert data["limited"] is False
+    assert (policy.read_bytes(), policy.stat().st_mtime_ns) == before
+    assert api.config["policy_engine"] == {"enabled": False, "rules": []}
+    assert rule["enabled"] is False
+    assert history._connect().execute("SELECT COUNT(*) FROM packets").fetchone()[0] == 4
+
+
+def test_policy_preview_uses_unsaved_groups(tmp_path, monkeypatch):
+    api, _, _ = _preview_api(tmp_path, monkeypatch)
+    _set_request(
+        monkeypatch,
+        method="POST",
+        payload={
+            "rule": {
+                "if": {"field": "channel_hash", "op": "in", "value": "@channel_hash_groups.new"},
+                "then": {"action": "drop"},
+            },
+            "groups": {
+                "channel_hashes": [
+                    {
+                        "id": "new",
+                        "friendly_name": "Draft",
+                        "entries": [{"id": "one", "friendly_name": "One", "value": "0x11"}],
+                    }
+                ]
+            },
+            "hours": 1,
+        },
+    )
+    data = api.policy_preview()["data"]
+    assert (data["checked"], data["matched"]) == (2, 2)
+
+
+def test_policy_preview_marks_row_cap_as_partial(tmp_path, monkeypatch):
+    api, _, _ = _preview_api(tmp_path, monkeypatch)
+    monkeypatch.setattr("repeater.web.policy_preview.MAX_PREVIEW_ROWS", 1)
+    _set_request(
+        monkeypatch,
+        method="POST",
+        payload={
+            "rule": {"if": {"field": "hop_count", "op": "greater_than", "value": 0}},
+            "hours": 1,
+        },
+    )
+    data = api.policy_preview()["data"]
+    assert (data["total"], data["scanned"], data["checked"], data["matched"]) == (3, 1, 1, 1)
+    assert data["limited"] is True and data["limit_reason"] == "row_limit"
+
+
+def test_policy_preview_rejects_unrecorded_fields(tmp_path, monkeypatch):
+    api, _, _ = _preview_api(tmp_path, monkeypatch)
+    _set_request(
+        monkeypatch,
+        method="POST",
+        payload={"rule": {"if": {"field": "mode", "value": "forward"}}, "hours": 1},
+    )
+    result = api.policy_preview()
+    assert result["success"] is False
+    assert "not recorded" in result["error"]
+
+
+def test_policy_preview_stops_on_regex_timeout_without_reporting_a_false_match(
+    tmp_path, monkeypatch
+):
+    from openhop_core.protocol.packet import Packet
+
+    api, history, _ = _preview_api(tmp_path, monkeypatch)
+    packet = Packet()
+    packet.header = (5 << 2) | 1
+    packet.payload = bytearray(b"\xaa" * 40 + b"\xff")
+    packet.payload_len = len(packet.payload)
+    packet.set_path(b"\x01")
+    conn = history._connect()
+    conn.execute(
+        "UPDATE packets SET raw_packet=? WHERE timestamp=1800000000-30", (packet.write_to().hex(),)
+    )
+    conn.commit()
+    _set_request(
+        monkeypatch,
+        method="POST",
+        payload={
+            "rule": {
+                "if": {"field": "payload_hex", "op": "not_matches_regex", "value": "(a|aa)+$"},
+                "then": {"action": "drop"},
+            },
+            "hours": 1,
+        },
+    )
+    data = api.policy_preview()["data"]
+    assert (data["checked"], data["matched"], data["skipped"]) == (0, 0, 1)
+    assert data["limited"] is True and data["limit_reason"] == "regex_timeout"
+
+
+def test_policy_preview_time_budget_returns_explicit_partial_result(tmp_path, monkeypatch):
+    api, _, _ = _preview_api(tmp_path, monkeypatch)
+    monkeypatch.setattr("repeater.web.policy_preview.PREVIEW_SECONDS", 0)
+    _set_request(
+        monkeypatch,
+        method="POST",
+        payload={"rule": {"if": {"field": "hop_count", "value": 1}}, "hours": 1},
+    )
+    data = api.policy_preview()["data"]
+    assert (data["total"], data["checked"], data["matched"]) == (3, 0, 0)
+    assert data["limited"] is True and data["limit_reason"] == "time_limit"
+
+
+def test_policy_preview_serializes_requests_without_waiting(tmp_path, monkeypatch):
+    from repeater.web.policy_preview import _PREVIEW_LOCK
+
+    api, _, _ = _preview_api(tmp_path, monkeypatch)
+    _set_request(
+        monkeypatch,
+        method="POST",
+        payload={"rule": {"if": {"field": "hop_count", "value": 1}}, "hours": 1},
+    )
+    assert _PREVIEW_LOCK.acquire(blocking=False)
+    try:
+        result = api.policy_preview()
+        assert result["success"] is False
+        assert "already running" in result["error"]
+    finally:
+        _PREVIEW_LOCK.release()
+
+
+def test_policy_preview_decrypts_stored_channel_text_with_supplied_keys(tmp_path, monkeypatch):
+    from openhop_core.protocol.identity import LocalIdentity
+    from openhop_core.protocol.packet_builder import PacketBuilder
+
+    api, history, _ = _preview_api(tmp_path, monkeypatch)
+    secret = (b"preview-test-secret" + b"\x00" * 32)[:32].hex()
+    packet = PacketBuilder.create_group_datagram(
+        group_name="ops",
+        local_identity=LocalIdentity(),
+        message="hello mesh",
+        sender_name="Alice",
+        channels_config=[{"name": "ops", "secret": secret}],
+    )
+    conn = history._connect()
+    conn.execute(
+        "UPDATE packets SET raw_packet=?, original_path='[]', forwarded_path=NULL WHERE timestamp=1800000000-30",
+        (packet.write_to().hex(),),
+    )
+    conn.commit()
+    _set_request(
+        monkeypatch,
+        method="POST",
+        payload={
+            "rule": {
+                "if": {
+                    "field": "channel_message_body",
+                    "op": "matches_regex",
+                    "value": "^hello mesh$",
+                }
+            },
+            "objects": {"channels": {"ops": {"secret": secret}}},
+            "hours": 1,
+        },
+    )
+    data = api.policy_preview()["data"]
+    assert (data["checked"], data["matched"], data["skipped"]) == (2, 1, 1)
