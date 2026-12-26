@@ -713,6 +713,12 @@ class HTTPStatsServer:
                     "tools.gzip.mime_types": ["application/json"],
                     "tools.gzip.compress_level": 6,
                 },
+                # Same for the full status, at the cheapest level because clients poll it
+                "/api/stats": {
+                    "tools.gzip.on": True,
+                    "tools.gzip.mime_types": ["application/json"],
+                    "tools.gzip.compress_level": 1,
+                },
                 # Public documentation endpoints (no auth required)
                 "/api/openapi": {
                     "tools.require_auth.on": False,
