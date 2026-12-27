@@ -5720,6 +5720,11 @@ paths:
         bypasses validation of its inactive fields. MCP settings are restart-only:
         a successful import reports restart_required=true, not a live listener change.
         The token-authenticated MCP protocol runs on a separate ASGI listener, not this web API.
+        SX1262 radios also accept sx1262.register_patch, globally or inside a radios entry:
+        integer 2229 (0x08B5, current default), integer 2211 (0x08A3, experimental), or
+        the string "none" to disable. Null or an omitted setting keeps the Core default;
+        YAML false/off is also accepted as disabled. Floats and unsupported addresses are
+        rejected before saving. The selection is restart-only, for native SPI and CH341.
       security:
         - BearerAuth: []
         - ApiKeyAuth: []
@@ -5737,7 +5742,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/ConfigImportResult'
         '400':
-          description: Invalid enabled MCP settings; safe field/rule and error_code
+          description: Invalid enabled MCP settings or SX1262 register patch selection
           content:
             application/json:
               schema:

@@ -665,3 +665,31 @@ async def test_ch341_endpoint_identity_resolves_factory_aliases_and_hex(controls
         )
     assert result.is_error and result.content[0].text == "duplicate_radio_endpoint"
     assert controls.path.read_bytes() == before
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("value", [0x08B5, 0x08A3, "none", None])
+async def test_add_sx1262_radio_preserves_register_patch(controls, value):
+    async with controls.client() as session:
+        result = await apply_changes(
+            session,
+            [
+                {
+                    "action": "add",
+                    "id": "second",
+                    "radio_type": "sx1262",
+                    "sx1262": {"cs_id": 1, "register_patch": value},
+                }
+            ],
+        )
+    assert result["saved"] is True
+    saved = yaml.safe_load(controls.path.read_text())
+    assert saved["radios"][1]["sx1262"]["register_patch"] == value
+
+
+@pytest.mark.parametrize("value", [2211.0, 2229.0, True, 0x08A4])
+def test_topology_rejects_invalid_register_patch_before_hardware(value):
+    from repeater.radio_configuration import RadioConfigurationError
+
+    with pytest.raises(RadioConfigurationError, match="invalid_radio_configuration"):
+        RadioTopologyService._validate({"sx1262": {"register_patch": value}})

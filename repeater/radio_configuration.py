@@ -18,7 +18,12 @@ from pathlib import Path
 
 import yaml
 
-from repeater.config import _merge_radio_entry, clear_other_enable_pin, validate_fabric_config
+from repeater.config import (
+    _merge_radio_entry,
+    clear_other_enable_pin,
+    validate_fabric_config,
+    validate_register_patches,
+)
 from repeater.modem_config import normalize_modem_config
 from repeater.radio_pending import (
     RADIO_CONFIG_KEYS,
@@ -64,6 +69,7 @@ HARDWARE_FIELDS = {
             "gpio_chip",
             "use_gpiod_backend",
             "radio_timing_delay",
+            "register_patch",
         }
     ),
     "ch341": frozenset(
@@ -354,6 +360,10 @@ class RadioTopologyService:
 
     @staticmethod
     def _validate(candidate):
+        try:
+            validate_register_patches(candidate)
+        except ValueError:
+            raise RadioConfigurationError("invalid_radio_configuration") from None
         _, ids, boards = radio_boards(candidate)
         view = public_configuration(candidate)
         endpoints = set()

@@ -923,6 +923,47 @@ def test_config_import_updates_sx1262_enable_pins(
     ]
 
 
+@pytest.mark.parametrize("multi_radio", [False, True])
+@pytest.mark.parametrize(
+    "value", [0x08B5, 0x08A3, "0x08A3", "none", False, None, 2211.0, True, 0x08A4]
+)
+def test_config_import_register_patch_validates_before_saving(
+    cherrypy_ctx, monkeypatch, tmp_path, multi_radio, value
+):
+    request, response = cherrypy_ctx
+    request.method = "POST"
+    request.user = {"username": "admin", "auth_type": "jwt"}
+    monkeypatch.setattr("repeater.web.api_endpoints.is_owner_session", lambda: True)
+    config = {
+        "setup_completed": True,
+        "repeater": {"node_name": "before"},
+        "sx1262": {"irq_pin": 16},
+    }
+    api = _make_api(config)
+    path = tmp_path / "config.yaml"
+    path.write_text(yaml.safe_dump(config))
+    api._config_path = str(path)
+    api.config_manager = ConfigManager(str(path), api.config)
+    before = copy.deepcopy(config)
+    disk = path.read_bytes()
+    patch = {"register_patch": value}
+    incoming = {"radios": [{"id": "local", "sx1262": patch}]} if multi_radio else {"sx1262": patch}
+    request.json = {"config": {"repeater": {"node_name": "after"}, **incoming}}
+    result = api.config_import()
+    invalid = type(value) is float or value is True or value == 0x08A4
+    if invalid:
+        assert result["success"] is False
+        assert response.status == 400
+        assert result["error_code"] == "invalid_radio_configuration"
+        assert config == before and path.read_bytes() == disk
+    else:
+        assert result["success"] is True and result["restart_required"] is True
+        saved = yaml.safe_load(path.read_text())
+        section = saved["radios"][0]["sx1262"] if multi_radio else saved["sx1262"]
+        assert section["register_patch"] == value
+        assert config["sx1262"]["irq_pin"] == 16
+
+
 def test_config_import_updates_sections_and_preserves_redacted(cherrypy_ctx):
     request, _ = cherrypy_ctx
     request.method = "POST"

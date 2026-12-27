@@ -64,6 +64,7 @@ class SX1262Hardware(TypedDict, total=False):
     gpio_chip: Annotated[int, Field(ge=0, le=255)]
     use_gpiod_backend: bool
     radio_timing_delay: Annotated[float, Field(ge=0, le=1, allow_inf_nan=False)]
+    register_patch: Annotated[int, Field(strict=True)] | Literal["none"] | None
 
 
 @with_config(ConfigDict(extra="forbid", strict=True))

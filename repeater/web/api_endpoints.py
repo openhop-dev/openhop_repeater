@@ -38,6 +38,7 @@ from repeater.config import (
     normalize_radio_entry_enable_pins,
     resolve_storage_dir,
     validate_fabric_config,
+    validate_register_patches,
 )
 from repeater.config_manager import ConfigManager, _CONFIG_WRITE_LOCK
 from repeater.data_acquisition.gps_service import public_gps_source
@@ -9641,6 +9642,16 @@ class APIEndpoints:
                 incoming_radios = imported_config["radios"]
                 if incoming_radios is not None and not isinstance(incoming_radios, list):
                     return self._error("radios must be a list or null")
+
+            try:
+                validate_register_patches(imported_config)
+            except ValueError as exc:
+                cherrypy.response.status = 400
+                return {
+                    "success": False,
+                    "error": str(exc),
+                    "error_code": "invalid_radio_configuration",
+                }
 
             # Fabric fan-out is only checked when the radio stack is built, so
             # an impossible combination would persist here and then refuse to
