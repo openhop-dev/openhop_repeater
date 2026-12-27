@@ -1691,6 +1691,60 @@ paths:
               schema:
                 type: object
 
+  /path_explorer:
+    get:
+      tags: [Statistics]
+      summary: Explore recorded incoming flood paths
+      description: >-
+        Authenticated, metadata-only SQLite read. Includes received flood and transport-flood
+        paths, including forwarded and duplicate observations. Direct routes, traces and
+        missing/malformed original paths are excluded. Hash identifiers include their byte
+        width; advert name matches remain ambiguous when multiple public keys match.
+        RSSI/SNR means are only exposed for paths/final-hop edges, measured at this receiver.
+        Unique counts use stored packet hashes across paths/radios; missing hashes make
+        unique/repeat counts null. Coverage reports row/path limits, excluded rows and the
+        oldest scanned timestamp. At most 50000 rows, 50000 path groups and 24 returned paths;
+        nodes/edges for displayed paths aggregate all scanned groups containing them.
+        Sixty timeline buckets describe the requested window. One query at a time with a
+        five-second read budget; no RF operations, configuration changes or DB migrations.
+      security:
+        - BearerAuth: []
+        - ApiKeyAuth: []
+      parameters:
+        - in: query
+          name: hours
+          schema: {type: integer, enum: [1, 6, 24], default: 1}
+        - in: query
+          name: end_timestamp
+          description: Exclusive window end in Unix seconds; defaults to now. Used for history playback.
+          schema: {type: number}
+        - in: query
+          name: radio_id
+          description: Configured ingress radio, or all. Legacy null ingress is attributed only on a single-radio installation.
+          schema: {type: string, default: all}
+        - in: query
+          name: start_timestamp
+          description: Optional inclusive window start for replay; the duration cannot exceed hours. Defaults to end minus hours.
+          schema: {type: number}
+      responses:
+        '200':
+          description: Stored paths, identity candidates, nodes, edges, samples, timeline and explicit coverage
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  success: {type: boolean}
+                  data: {type: object, additionalProperties: true}
+        '400':
+          description: Invalid time window or radio
+        '401':
+          description: Authentication required
+        '405':
+          description: GET required
+        '503':
+          description: Storage unavailable, another report running, or read budget exhausted
+
   /route_stats:
     get:
       tags: [Packets]

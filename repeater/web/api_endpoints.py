@@ -57,6 +57,7 @@ from repeater.passwords import (
     validate_password,
 )
 from repeater.policy_engine import PolicyEngine, validate_policy_regexes
+from repeater.path_analytics import PathAnalyticsUnavailable, path_explorer
 from repeater.radio_pending import (
     RADIO_CONFIG_KEYS,
     overlay_pending_radio_configuration,
@@ -4381,6 +4382,38 @@ class APIEndpoints:
         except Exception as e:
             logger.error(f"Error getting packet type stats: {e}")
             return self._error(e)
+
+    @cherrypy.expose
+    @cherrypy.tools.json_out()
+    def path_explorer(self, hours=1, end_timestamp=None, start_timestamp=None, radio_id=None):
+        """Read-only, bounded stored flood-path report; authenticated /api only."""
+        if cherrypy.request.method != "GET":
+            cherrypy.response.headers["Allow"] = "GET"
+            cherrypy.response.status = 405
+            return self._error("Method not allowed. This endpoint requires GET.")
+        try:
+            return self._success(
+                path_explorer(
+                    self._get_storage().sqlite_handler,
+                    hours=hours,
+                    end_timestamp=end_timestamp,
+                    start_timestamp=start_timestamp,
+                    radio_id=radio_id,
+                    radio_profiles=self._active_radio_profiles(),
+                )
+            )
+        except (ValueError, TypeError, OverflowError):
+            cherrypy.response.status = 400
+            return self._error(
+                "Use hours=1, 6 or 24, a valid end_timestamp and configured radio_id"
+            )
+        except PathAnalyticsUnavailable:
+            cherrypy.response.status = 503
+            return self._error("Path analytics is busy or exceeded its read budget; retry shortly")
+        except Exception:
+            logger.warning("Stored path analytics unavailable", exc_info=True)
+            cherrypy.response.status = 503
+            return self._error("Stored path analytics unavailable")
 
     @cherrypy.expose
     @cherrypy.tools.json_out()
