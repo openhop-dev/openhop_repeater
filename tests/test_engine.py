@@ -3479,10 +3479,10 @@ class TestEngineRecordAndCleanupHelpers:
         fake_task = MagicMock()
         fake_task.done.return_value = False
         handler._background_task = fake_task
-        handler.storage.close.side_effect = RuntimeError("close failed")
-
-        # cleanup should swallow close errors and not raise.
-        handler.cleanup()
+        # Restore the mock before a later GC-triggered cleanup can log again.
+        with patch.object(handler.storage, "close", side_effect=RuntimeError("close failed")):
+            # cleanup should swallow close errors and not raise.
+            handler.cleanup()
 
         fake_task.cancel.assert_called_once()
 
