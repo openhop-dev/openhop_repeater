@@ -405,7 +405,7 @@ def test_advert_reload_config_and_cleanup_old_state_bounds_memory():
                 "enabled": True,
                 "ewma_alpha": 0.2,
                 "hysteresis_seconds": 10,
-                "thresholds": {"normal": 2, "busy": 7, "congested": 12},
+                "thresholds": {"quiet_max": 2, "normal_max": 7, "busy_max": 12},
             },
             "advert_rate_limit": {
                 "enabled": True,
@@ -428,6 +428,8 @@ def test_advert_reload_config_and_cleanup_old_state_bounds_memory():
 
     helper.reload_config()
     assert helper._ewma_alpha == 0.2
+    helper._adverts_ewma = 6.0
+    assert helper._calculate_target_tier() is MeshActivityTier.NORMAL
     assert helper._base_bucket_capacity == 3.0
     assert helper._advert_dedupe_ttl_seconds == 30.0
 
@@ -460,7 +462,7 @@ def test_advert_limiter_partial_sections_without_enabled_remain_disabled_after_r
         "repeater": {
             "advert_adaptive": {
                 # enabled intentionally omitted
-                "thresholds": {"normal": 2, "busy": 7, "congested": 12}
+                "thresholds": {"quiet_max": 2, "normal_max": 7, "busy_max": 12}
             },
             "advert_rate_limit": {
                 # enabled intentionally omitted
@@ -479,3 +481,74 @@ def test_advert_limiter_partial_sections_without_enabled_remain_disabled_after_r
     assert helper._adaptive_enabled is False
     assert helper._rate_limit_enabled is False
     assert helper._penalty_enabled is False
+
+
+@pytest.mark.parametrize("reload", [False, True], ids=["startup", "reload"])
+@pytest.mark.parametrize(
+    ("thresholds", "expected", "tier"),
+    [
+        ({}, (1, 5, 15), MeshActivityTier.BUSY),
+        ({"normal": 2, "busy": 7, "congested": 12}, (2, 7, 12), MeshActivityTier.NORMAL),
+        ({"quiet_max": 2, "normal_max": 7, "busy_max": 12}, (2, 7, 12), MeshActivityTier.NORMAL),
+        ({"quiet_max": 2, "busy": 7}, (2, 7, 15), MeshActivityTier.NORMAL),
+        ({"normal": 2}, (2, 5, 15), MeshActivityTier.BUSY),
+        (
+            {
+                "quiet_max": 2,
+                "normal_max": 7,
+                "busy_max": 12,
+                "normal": 9,
+                "busy": 10,
+                "congested": 11,
+            },
+            (2, 7, 12),
+            MeshActivityTier.NORMAL,
+        ),
+        ({"quiet_max": 0, "normal": 9}, (0, 5, 15), MeshActivityTier.BUSY),
+    ],
+    ids=["defaults", "legacy", "canonical", "mixed", "partial", "precedence", "zero"],
+)
+def test_advert_threshold_compatibility(thresholds, expected, tier, reload):
+    config = {"repeater": {"advert_adaptive": {"thresholds": thresholds.copy()}}}
+    helper = AdvertHelper(local_identity=None, storage=None, config={} if reload else config)
+    if reload:
+        helper.config = config
+        helper.reload_config()
+
+    helper._adverts_ewma = 6.0
+    assert helper._calculate_target_tier() is tier
+    stats = helper.get_rate_limit_stats()
+    assert stats["adaptive"]["thresholds"] == dict(
+        zip(("quiet_max", "normal_max", "busy_max"), expected, strict=True)
+    )
+    assert not stats["adaptive"]["enabled"]
+    assert not helper._rate_limit_enabled
+    assert config["repeater"]["advert_adaptive"]["thresholds"] == thresholds
+
+
+@pytest.mark.parametrize(
+    ("elapsed", "advert_rate", "packet_rate", "tier"),
+    [(60, 6, 30, MeshActivityTier.BUSY), (120, 3, 15, MeshActivityTier.NORMAL)],
+)
+def test_advert_threshold_units_include_weighted_packet_rate(
+    elapsed, advert_rate, packet_rate, tier
+):
+    helper = AdvertHelper(
+        local_identity=None,
+        storage=None,
+        config={
+            "repeater": {
+                "advert_adaptive": {
+                    "ewma_alpha": 1,
+                    "thresholds": {"quiet_max": 4, "normal_max": 5, "busy_max": 15},
+                }
+            }
+        },
+    )
+    helper._last_metrics_update = helper._last_cleanup = 1000
+    helper._adverts_in_window = 6
+    helper._packets_in_window = 30
+    helper._update_metrics_window(1000 + elapsed, is_advert=False)
+    assert helper._adverts_ewma == advert_rate
+    assert helper._packets_ewma == packet_rate
+    assert helper._calculate_target_tier() is tier

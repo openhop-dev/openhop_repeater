@@ -19,6 +19,7 @@ from repeater.handler_helpers.acl import (
     PERM_ACL_GUEST,
     PERM_ACL_READ_WRITE,
 )
+from repeater.handler_helpers.advert import AdvertHelper, MeshActivityTier
 from repeater.web.api_endpoints import APIEndpoints
 
 
@@ -2584,6 +2585,11 @@ def test_update_advert_rate_limit_config_branches(cherrypy_ctx):
     assert ad["ewma_alpha"] == 1.0
     assert ad["hysteresis_seconds"] == 0
     assert ad["thresholds"]["quiet_max"] == 0.05
+
+    helper = AdvertHelper(local_identity=None, storage=None, config=api.config)
+    helper._adverts_ewma = 0.3
+    assert helper._calculate_target_tier() is MeshActivityTier.BUSY
+    assert helper.get_rate_limit_stats()["adaptive"]["thresholds"] == ad["thresholds"]
 
 
 def test_logs_hardware_stats_and_hardware_processes(cherrypy_ctx):

@@ -114,12 +114,15 @@ repeater:
     ewma_alpha: 0.1
     # Seconds without metrics change before tier change takes effect (hysteresis)
     hysteresis_seconds: 300
-    # Tier thresholds based on adverts per minute EWMA
+    # Weighted activity/minute = advert EWMA/min + 0.1 * total-packet EWMA/min.
+    # Values are rates, not percentages; explicit values are not rescaled.
+    # Omitted thresholds default to 1 / 5 / 15. Legacy normal/busy/congested
+    # aliases remain supported; quiet_max/normal_max/busy_max take precedence.
     thresholds:
       quiet_max: 0.05         # Below this = QUIET tier (no limiting)
-      normal_max: 0.20        # Below this = NORMAL tier (1x limits)
-      busy_max: 0.50          # Below this = BUSY tier (0.5x capacity)
-      # Above busy_max = CONGESTED tier (0.25x capacity)
+      normal_max: 0.20        # Below this = NORMAL tier (0.5x refill/min-interval times)
+      busy_max: 0.50          # Below this = BUSY tier (1x refill/min-interval times)
+      # At or above busy_max = CONGESTED tier (2x refill/min-interval times)
 
   # Login security for the repeater identity. Each room server has its own
   # passwords and max_clients in its identity's settings (default 50).
