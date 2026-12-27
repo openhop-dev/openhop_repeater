@@ -56,6 +56,28 @@ def test_version_dirs_separate_and_data_survives(tmp_path: Path):
     assert storage.read_state(plugin_id) is None
 
 
+def test_prune_releases_preserves_kept_versions_files_and_symlinks(tmp_path: Path):
+    storage = PluginStorage(tmp_path / "plugins")
+    for version in ("0.0.9", "0.1.0", "0.2.0"):
+        paths = storage.ensure_plugin_layout("openhop.demo", version)
+    external = tmp_path / "external"
+    external.mkdir()
+    (external / "keep.txt").write_text("keep")
+    link = paths.releases_dir / "external-link"
+    link.symlink_to(external, target_is_directory=True)
+    note = paths.releases_dir / "note.txt"
+    note.write_text("keep")
+
+    storage.prune_releases("openhop.demo", {"0.1.0", "0.2.0"})
+
+    assert not paths.release_dir("0.0.9").exists()
+    assert paths.release_dir("0.1.0").is_dir()
+    assert paths.release_dir("0.2.0").is_dir()
+    assert link.is_symlink()
+    assert (external / "keep.txt").read_text() == "keep"
+    assert note.read_text() == "keep"
+
+
 def test_config_read_write_roundtrip(tmp_path: Path):
     storage = PluginStorage(tmp_path / "plugins")
     plugin_id = "openhop.demo"

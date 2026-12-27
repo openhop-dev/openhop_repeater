@@ -95,6 +95,9 @@ def manager(tmp_path: Path):
         "https://example.test/demo-0.2.0.whl": _make_wheel(
             tmp_path / "w0.2.0.whl", "openhop.demo", "0.2.0"
         ),
+        "https://example.test/demo-0.3.0.whl": _make_wheel(
+            tmp_path / "w0.3.0.whl", "openhop.demo", "0.3.0"
+        ),
         "https://example.test/wrong-id.whl": _make_wheel(
             tmp_path / "wrong.whl", "other.id", "0.1.0"
         ),
@@ -187,6 +190,72 @@ def test_catalogue_install_enables_and_sets_source(manager: PluginManager, tmp_p
             not p.name.startswith("openhop-plugin-download-") or not p.exists()
             for p in download.iterdir()
         )
+
+
+def test_update_keeps_only_current_and_previous_release(manager: PluginManager):
+    manager.install_from_catalogue("openhop.demo")
+    paths = manager.storage.paths_for("openhop.demo")
+    (paths.data_dir / "config.json").write_text("{}", encoding="utf-8")
+    paths.log_file.write_text("log\n", encoding="utf-8")
+
+    for version in ("0.2.0", "0.3.0"):
+        manager._test_state["releases"] = [  # type: ignore[attr-defined]
+            _release(
+                f"v{version}",
+                f"demo-{version}-py3-none-any.whl",
+                f"https://example.test/demo-{version}.whl",
+            )
+        ]
+        manager.github.clear_cache()
+        assert manager.update_plugin("openhop.demo", force_refresh=True)["version"] == version
+
+    assert sorted(p.name for p in paths.releases_dir.iterdir()) == ["0.2.0", "0.3.0"]
+    assert paths.current_link.resolve() == paths.release_dir("0.3.0").resolve()
+    assert (paths.data_dir / "config.json").is_file()
+    assert paths.log_file.is_file()
+
+
+def test_update_keeps_old_releases_if_stop_fails(manager: PluginManager, monkeypatch, caplog):
+    manager.install_from_catalogue("openhop.demo")
+    paths = manager.storage.ensure_plugin_layout("openhop.demo", "0.0.9")
+    older_file = paths.release_dir("0.0.9") / "still-in-use.txt"
+    older_file.write_text("keep")
+    manager._test_state["releases"] = [  # type: ignore[attr-defined]
+        _release("v0.2.0", "demo-0.2.0-py3-none-any.whl", "https://example.test/demo-0.2.0.whl")
+    ]
+    manager.github.clear_cache()
+
+    def fail_stop(_plugin_id):
+        raise RuntimeError("plugin still running")
+
+    monkeypatch.setattr(manager.runtime, "stop", fail_stop)
+    assert manager.update_plugin("openhop.demo", force_refresh=True)["version"] == "0.2.0"
+
+    assert older_file.read_text() == "keep"
+    assert sorted(p.name for p in paths.releases_dir.iterdir()) == ["0.0.9", "0.1.0", "0.2.0"]
+    assert "keeping old releases" in caplog.text
+
+
+def test_update_keeps_old_releases_if_install_fails(manager: PluginManager, monkeypatch):
+    manager.install_from_catalogue("openhop.demo")
+    paths = manager.storage.ensure_plugin_layout("openhop.demo", "0.0.9")
+    older_file = paths.release_dir("0.0.9") / "rollback.txt"
+    older_file.write_text("keep")
+    manager._test_state["releases"] = [  # type: ignore[attr-defined]
+        _release("v0.2.0", "demo-0.2.0-py3-none-any.whl", "https://example.test/demo-0.2.0.whl")
+    ]
+    manager.github.clear_cache()
+
+    def fail_install(*_args):
+        raise RuntimeError("installation failed")
+
+    monkeypatch.setattr(manager.runtime, "install_wheel", fail_install)
+    with pytest.raises(PluginManagerError, match="update install failed"):
+        manager.update_plugin("openhop.demo", force_refresh=True)
+
+    assert older_file.read_text() == "keep"
+    assert sorted(p.name for p in paths.releases_dir.iterdir()) == ["0.0.9", "0.1.0"]
+    assert paths.current_link.resolve() == paths.release_dir("0.1.0").resolve()
 
 
 def test_manifest_id_mismatch_rejected(manager: PluginManager):

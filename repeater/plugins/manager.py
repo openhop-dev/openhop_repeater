@@ -777,14 +777,19 @@ class PluginManager:
                 )
 
             # Stop running process before swapping release
+            stopped = False
             try:
                 self.runtime.stop(plugin_id)
+                stopped = True
             except Exception as exc:
-                logger.debug("update stop %s: %s", plugin_id, exc)
+                logger.warning("update stop %s failed; keeping old releases: %s", plugin_id, exc)
             try:
                 info = self.runtime.install_wheel(wheel_path, manifest)
             except Exception as exc:
                 raise PluginManagerError(f"update install failed: {exc}", 500) from exc
+            # A process that did not stop may still be using an older release.
+            if stopped:
+                self.storage.prune_releases(plugin_id, {info["version"], installed_version})
             st = self.storage.read_state(info["id"]) or {}
             st = dict(st)
             st["version"] = info["version"]
