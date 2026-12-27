@@ -745,6 +745,15 @@ sx1262:
   # Waveshare hardware flag
   is_waveshare: false
 
+  # Register patch against the SX1262 AGC lockup, where a strong nearby signal
+  # leaves the receiver deaf. Takes effect after a restart.
+  #   0x8B5  default
+  #   0x8A3  ST's fix for the same radio. In bench tests, boards with an LNA kept
+  #          more weak packets when a strong signal was on a nearby frequency
+  #   none   no patch; the receiver can lock up
+  # Background: https://github.com/meshcore-dev/MeshCore/issues/4172
+  # register_patch: 0x8B5
+
 delays:
   # Flood TX delay: airtime multiplier, NOT seconds. The actual pre-transmit
   # delay is a random value in [0, 5 * packet_airtime * factor] seconds.

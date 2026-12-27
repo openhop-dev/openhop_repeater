@@ -1,6 +1,7 @@
 import pytest
+import yaml
 
-from repeater.config import get_radio_for_board
+from repeater.config import _merge_radio_entry, get_radio_for_board
 
 
 class _DummyRadio:
@@ -50,6 +51,64 @@ def test_get_radio_for_board_passes_en_pins(monkeypatch):
 
     assert captured_kwargs["en_pins"] == [26, 23]
     assert "en_pin" not in captured_kwargs
+
+
+def _sx1262_kwargs(monkeypatch, sx1262_yaml="", entry_yaml=None):
+    """Constructor kwargs for an SX1262 board whose extra settings come from YAML text."""
+    captured = {}
+
+    class _DummySX1262Radio(_DummyRadio):
+        def __init__(self, **kwargs):
+            captured.update(kwargs)
+
+    monkeypatch.setattr(
+        "openhop_core.hardware.sx1262_wrapper.SX1262Radio",
+        _DummySX1262Radio,
+    )
+    pins = ("bus_id", "cs_id", "cs_pin", "reset_pin", "busy_pin", "irq_pin", "txen_pin", "rxen_pin")
+    board = {
+        "radio_type": "sx1262",
+        "sx1262": {**dict.fromkeys(pins, 0), **(yaml.safe_load(sx1262_yaml) or {})},
+        "radio": _modem_radio_cfg(),
+    }
+    if entry_yaml is not None:
+        board = _merge_radio_entry(board, {"id": "a", "sx1262": yaml.safe_load(entry_yaml)})
+    get_radio_for_board(board)
+    return captured
+
+
+@pytest.mark.parametrize("text", ["", "register_patch:", "register_patch: null"])
+def test_unset_register_patch_keeps_the_core_default(monkeypatch, text):
+    assert "register_patch" not in _sx1262_kwargs(monkeypatch, text)
+
+
+@pytest.mark.parametrize(
+    "value, expected",
+    [
+        ("0x8B5", 0x8B5),
+        ("0x8A3", 0x8A3),
+        ('"0x8A3"', 0x8A3),
+        ("2211", 0x8A3),  # how a saved config.yaml spells 0x8A3
+        ("none", None),
+        ("None", None),
+        ("off", None),
+    ],
+)
+def test_register_patch_is_passed_to_the_sx1262(monkeypatch, value, expected):
+    kwargs = _sx1262_kwargs(monkeypatch, f"register_patch: {value}")
+    assert kwargs["register_patch"] == expected
+
+
+@pytest.mark.parametrize("value", ["0x8A4", "8A3", "0", "true", "[0x8A3]"])
+def test_invalid_register_patch_is_rejected(monkeypatch, value):
+    with pytest.raises(ValueError, match="sx1262.register_patch"):
+        _sx1262_kwargs(monkeypatch, f"register_patch: {value}")
+
+
+def test_a_radios_entry_can_override_the_register_patch(monkeypatch):
+    shared = "register_patch: 0x8A3"
+    assert _sx1262_kwargs(monkeypatch, shared, "{}")["register_patch"] == 0x8A3
+    assert _sx1262_kwargs(monkeypatch, shared, "register_patch: none")["register_patch"] is None
 
 
 def test_get_radio_for_board_null_radio_type_returns_null_radio():

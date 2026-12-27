@@ -791,6 +791,23 @@ def _checked_modem_sync_word(sync_word: int, board_config: dict, radio_type: str
     return sync_word
 
 
+# sx1262.register_patch choices, by register address.
+SX1262_REGISTER_PATCHES = (0x8B5, 0x8A3)
+
+
+def _parse_register_patch(value) -> Optional[int]:
+    """The SX1262 register to patch, or None for ``none`` (YAML ``off``/``no``)."""
+    if value is False or (isinstance(value, str) and value.strip().lower() == "none"):
+        return None
+    try:
+        register = int(value, 0) if isinstance(value, str) else value
+    except ValueError:
+        register = None
+    if register not in SX1262_REGISTER_PATCHES:
+        raise ValueError(f"Invalid sx1262.register_patch {value!r}: use none, 0x8B5 or 0x8A3")
+    return register
+
+
 def get_radio_for_board(board_config: dict, *, initialize_native: bool = True):
     board_config = normalize_modem_config(board_config)
 
@@ -929,6 +946,9 @@ def get_radio_for_board(board_config: dict, *, initialize_native: bool = True):
             combined_config["use_gpiod_backend"] = spi_config["use_gpiod_backend"]
         if "radio_timing_delay" in spi_config:
             combined_config["radio_timing_delay"] = float(spi_config["radio_timing_delay"])
+        # Unset (or null) keeps the core default, 0x8B5.
+        if spi_config.get("register_patch") is not None:
+            combined_config["register_patch"] = _parse_register_patch(spi_config["register_patch"])
 
         # Always construct a fresh instance so multi-radio configs do not
         # share/reuse a singleton SX1262 handle.
