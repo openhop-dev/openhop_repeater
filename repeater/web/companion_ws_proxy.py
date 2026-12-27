@@ -226,7 +226,8 @@ class CompanionFrameWebSocket(WebSocket):
                 except socket.timeout:
                     continue
                 if not data:
-                    logger.info(f"TCP→WS: frame server closed connection for '{name}'")
+                    if not getattr(self, "_closing", True):
+                        logger.info(f"TCP→WS: frame server closed connection for '{name}'")
                     break
                 if not self._authorized():
                     return
@@ -243,6 +244,11 @@ class CompanionFrameWebSocket(WebSocket):
             logger.warning(f"TCP→WS: unexpected error for '{name}': {e}")
         finally:
             self._teardown()
+            try:
+                tcp.close()
+            except OSError as exc:
+                logger.debug(f"WS proxy TCP close failed for {name!r}: {exc}")
+            self._tcp = None
 
     def _teardown(self):
         if getattr(self, "_closing", True):
@@ -255,10 +261,11 @@ class CompanionFrameWebSocket(WebSocket):
         tcp = getattr(self, "_tcp", None)
         if tcp:
             try:
-                tcp.close()
-            except Exception as exc:
-                logger.debug(f"WS proxy TCP close failed for {name!r}: {exc}")
-            self._tcp = None
+                # close() can leave the reader in recv() until its 5 s timeout.
+                # Wake it here and let it close the socket on its way out.
+                tcp.shutdown(socket.SHUT_RDWR)
+            except OSError as exc:
+                logger.debug(f"WS proxy TCP shutdown failed for {name!r}: {exc}")
 
         try:
             self.close()

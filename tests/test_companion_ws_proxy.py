@@ -211,6 +211,55 @@ def test_received_message_and_closed_paths():
     assert ws._teardown.call_count == 2
 
 
+def test_closed_releases_the_old_companion_connection(cp_cfg, monkeypatch):
+    cp_cfg["jwt_handler"] = SimpleNamespace(verify_jwt=lambda _t: {"sub": "u"})
+    reading = proxy.threading.Event()
+
+    class ReaderSocket(proxy.socket.socket):
+        def recv(self, size):
+            reading.set()
+            return super().recv(size)
+
+    def connect():
+        ws = _ws("token=t&companion_name=c1")
+        del ws._teardown
+        ws._resolve_tcp_endpoint = MagicMock(return_value=server.getsockname())
+        ws.opened()
+        peer, _ = server.accept()
+        peer.settimeout(2)
+        return ws, peer
+
+    with proxy.socket.create_server(("127.0.0.1", 0)) as server:
+        server.settimeout(2)
+        monkeypatch.setattr(proxy.socket, "socket", ReaderSocket)
+        old, first = connect()
+        with first:
+            assert reading.wait(2)
+            tcp = old._tcp
+            new, second = connect()
+            with second:
+                old.closed(1000, "renewal")
+                # Both ends must be done before the reader's 5 s timeout.
+                assert first.recv(1) == b""
+                old._reader.join(2)
+                assert not old._reader.is_alive()
+                assert tcp.fileno() == -1
+                old.close.assert_called_once_with()
+
+                # The replacement still carries binary traffic both ways.
+                delivered = proxy.threading.Event()
+                new.send.side_effect = lambda *args, **kwargs: delivered.set()
+                second.sendall(b"\x80")
+                assert delivered.wait(2)
+                new.send.assert_called_once_with(b"\x80", binary=True)
+                new.received_message(SimpleNamespace(data=b"\xff"))
+                assert second.recv(1) == b"\xff"
+                new.close.assert_not_called()
+                new.closed(1000, "done")
+                new._reader.join(2)
+                assert not new._reader.is_alive()
+
+
 def test_tcp_to_ws_and_teardown():
     ws = _ws("token=t")
     ws._teardown = MagicMock()
@@ -224,7 +273,7 @@ def test_tcp_to_ws_and_teardown():
     ws.send.assert_called_once_with(b"a", binary=True)
     ws._teardown.assert_called_once()
 
-    # teardown closes tcp and closes websocket when active
+    # teardown wakes the reader and closes the websocket when active
     ws2 = _ws("token=t")
     ws2._closing = False
     ws2._companion_name = "c2"
@@ -234,5 +283,6 @@ def test_tcp_to_ws_and_teardown():
         ws2, proxy.CompanionFrameWebSocket
     )
     ws2._teardown()
-    tcp_ref.close.assert_called_once()
+    tcp_ref.shutdown.assert_called_once_with(proxy.socket.SHUT_RDWR)
+    tcp_ref.close.assert_not_called()
     ws2.close.assert_called_once()
