@@ -1084,6 +1084,8 @@ class RepeaterDaemon:
                 if bridge.get_channel(0) is None:
                     bridge.set_channel(0, "Public", DEFAULT_PUBLIC_CHANNEL_SECRET)
 
+                # Puts the restored prefs into effect and makes is_running true.
+                await bridge.start()
                 self.companion_bridges[companion_hash] = bridge
 
                 frame_server = CompanionFrameServer(
@@ -1363,6 +1365,8 @@ class RepeaterDaemon:
         if bridge.get_channel(0) is None:
             bridge.set_channel(0, "Public", DEFAULT_PUBLIC_CHANNEL_SECRET)
 
+        # Puts the restored prefs into effect and makes is_running true.
+        await bridge.start()
         self.companion_bridges[companion_hash] = bridge
 
         frame_server = CompanionFrameServer(
