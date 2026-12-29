@@ -7,6 +7,7 @@ from repeater.radio_handover import (
     LEASABLE_RADIO_TYPES,
     MODEM_RADIO_TYPES,
     endpoint_bridge,
+    hardware_block,
     radio_type_of,
 )
 
@@ -69,6 +70,7 @@ class RadioTarget:
         elif kind in MODEM_RADIO_TYPES:
             # Never probe from the HTTP/status thread. Only the actual borrow
             # negotiates capabilities. Unknown is different from RX-only.
+            data["hardware"] = hardware_block(self.board)
             cached = getattr(driver, "cached_gfsk_caps", None)
             caps = cached() if callable(cached) else None
             known = type(caps) is int

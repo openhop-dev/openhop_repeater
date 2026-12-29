@@ -12,7 +12,7 @@ target selection, ACK matching, retry decisions and update policy.
   use matching Core with `open_gfsk_rx()` and `open_gfsk_duplex()` on that
   driver. Installing Repeater alone with an older Core is not enough.
 - Firmware with the matching GFSK extension (RF capability `0x10` RX, `0x30`
-  RX and TX). The only preset is **3, 915 MHz**. Use suitable RF hardware,
+  RX and TX). The default is **3, 915 MHz**. Use suitable RF hardware,
   antenna/load and authorized power, frequency and airtime. The bench firmware
   chooses the power; there is no host power, frequency or CAD override here.
 - A running managed `gdfu.updater` holder. Use the same `X-API-Key` principal
@@ -138,13 +138,19 @@ are `{"success":true,"data":{...}}`. On failure, inspect HTTP status,
 
 1. **GET** `/api/radio_lease`: require `supported`, `protocol_version: 2`,
    `state: "idle"` and a `modem_usb` or `modem_tcp` endpoint for this path.
-   Check `hardware.gfsk_rx: {"preset":3,"frequency_hz":915000000}` on the
-   selected acquisition response (also available while idle for standalone).
+   Read `hardware` at the top level for standalone or on the chosen `radios[]`
+   entry for Fabric. Idle `gfsk_rx` is `{"preset":3,"frequency_hz":915000000}`.
+   `gfsk_presets` lists pairs in that same format supported by the host, not
+   guaranteed by firmware. Older Core supports only 3. On modem acquisition
+   only, set integer `gfsk_preset`: **1** = 433175000 Hz, **2** = 864100000 Hz,
+   **3** = 915000000 Hz (default if omitted). Check the selected ID and Hz in
+   top-level `hardware.gfsk_rx` on grant, renewal and active status. A rejected
+   preset never falls back. Release and reacquire to change presets.
    `gfsk_tx_allowed` describes host policy, **not** negotiated hardware support.
 2. **POST** `/acquire` with explicit mesh suspension confirmation:
 
    ```json
-   {"holder":"gdfu.updater","protocol_version":2,"ttl_s":120,"confirm_mesh_suspend":true,"gfsk_tx":true}
+   {"holder":"gdfu.updater","protocol_version":2,"ttl_s":120,"confirm_mesh_suspend":true,"gfsk_tx":true,"gfsk_preset":3}
    ```
 
    Omit `gfsk_tx` for RX only. It must be a boolean. Require `data.gfsk_tx`

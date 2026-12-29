@@ -41,7 +41,8 @@ class Link:
         self.duplex = False
         return self
 
-    async def open_gfsk_duplex(self):
+    async def open_gfsk_duplex(self, *, preset=3):
+        self.preset = preset
         self.duplex = True
         return self
 
@@ -154,6 +155,11 @@ def invoke(e, coro):
 @pytest.mark.parametrize("chosen", ["bench", "roof"])
 def test_http_lease_stays_on_selected_link(rig, monkeypatch, all_radios, chosen):
     d, e, links = rig(MIXED[:2], default_radio="roof", tx_mode="sticky")
+    from openhop_core.hardware import gfsk
+
+    monkeypatch.setattr(gfsk, "GFSK_PRESETS", {2: 864100000, 3: 915000000}, raising=False)
+    profile = {"preset": 2, "frequency_hz": 864100000}
+    assert profile in e.status()["radios"][0]["hardware"]["gfsk_presets"]
     mesh = d.radio
     peer = "roof" if chosen == "bench" else "bench"
     got = []
@@ -167,6 +173,7 @@ def test_http_lease_stays_on_selected_link(rig, monkeypatch, all_radios, chosen)
             "confirm_mesh_suspend": True,
             "radio_id": chosen,
             "pause_all": all_radios,
+            "gfsk_preset": 2,
             "gfsk_tx": True,
         },
     )
@@ -179,6 +186,7 @@ def test_http_lease_stays_on_selected_link(rig, monkeypatch, all_radios, chosen)
     key = x["lease_id"]
     assert x["gfsk_tx"] and x["radio_id"] == chosen and x["pause_all"] is all_radios
     assert x["hardware"]["radio_type"] == links[chosen].kind
+    assert links[chosen].preset == 2 and x["hardware"]["gfsk_rx"] == profile
     assert d.radio is mesh and e.status()["radio_id"] == chosen and "lease_id" not in e.status()
     assert d.radio_lease["radio_id"] == chosen and d.radio_lease["pause_all"] is all_radios
     assert e.renew(key, owner=OWNER)["radio_id"] == chosen
