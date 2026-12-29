@@ -149,6 +149,67 @@ def borrow(e, **kw):
     return e.acquire("gdfu.updater", 120, True, OWNER, **kw)
 
 
+@pytest.mark.parametrize("preset,duplex", [(1, False), (2, True)])
+def test_preset_lease(bench, monkeypatch, preset, duplex):
+    from openhop_core.hardware import gfsk
+
+    presets = {1: 433175000, 2: 864100000, 3: 915000000}
+    monkeypatch.setattr(gfsk, "GFSK_PRESETS", presets, raising=False)
+    engine, radio, _, _ = bench
+
+    async def open_session(*, preset, permitted):
+        assert permitted()
+        radio.preset = preset
+        radio.duplex = duplex
+        return radio
+
+    monkeypatch.setattr(radio, "open_gfsk_duplex" if duplex else "open_gfsk_rx", open_session)
+    idle = engine.status()["hardware"]
+    assert idle["gfsk_presets"] == [{"preset": i, "frequency_hz": hz} for i, hz in presets.items()]
+    grant = borrow(engine, gfsk_tx=duplex, gfsk_preset=preset)
+    assert radio.preset == preset
+    key = grant["lease_id"]
+    for view in (grant, engine.status(), engine.renew(key, owner=OWNER)):
+        assert view["hardware"]["gfsk_rx"] == {"preset": preset, "frequency_hz": presets[preset]}
+    engine.release(key, owner=OWNER)
+    assert engine.status()["hardware"] == idle
+
+
+def test_legacy_presets(bench, monkeypatch):
+    from openhop_core.hardware import gfsk
+
+    monkeypatch.delattr(gfsk, "GFSK_PRESETS", raising=False)
+    engine, radio, daemon, _ = bench
+    hardware = engine.status()["hardware"]
+    assert hardware["gfsk_presets"] == [hardware["gfsk_rx"]]
+    for bad in (True, None, 3.0, "3", 0, 1, 2, 4, []):
+        with pytest.raises(RadioLeaseError) as error:
+            borrow(engine, gfsk_preset=bad)
+        assert error.value.status == 400
+        assert daemon.radio is radio and not radio.closed
+    assert borrow(engine, gfsk_preset=3)["hardware"] == hardware
+
+
+def test_wrong_session_preset_is_restored_not_retried(bench, monkeypatch):
+    from openhop_core.hardware import gfsk
+
+    monkeypatch.setattr(gfsk, "GFSK_PRESETS", {1: 433175000, 3: 915000000}, raising=False)
+    engine, radio, daemon, _ = bench
+    calls = []
+
+    async def wrong_session(*, preset):
+        calls.append(preset)
+        radio.preset = 3
+        return radio
+
+    monkeypatch.setattr(radio, "open_gfsk_rx", wrong_session)
+    with pytest.raises(RadioLeaseError) as error:
+        borrow(engine, gfsk_preset=1)
+    assert error.value.code == "suspend_failed"
+    assert calls == [1] and radio.closed and daemon.radio is radio
+    assert engine.status()["state"] == "idle"
+
+
 def test_tx_lease_explicit_and_owner_only(bench):
     e, radio, d, _ = bench
     assert e.status(OWNER)["gfsk_tx_allowed"]

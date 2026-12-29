@@ -154,7 +154,13 @@ def leasable(config: dict) -> tuple[bool, str | None]:
     return True, None
 
 
-def hardware_block(config: dict) -> dict[str, Any]:
+def gfsk_presets() -> dict[int, int]:
+    from openhop_core.hardware import gfsk
+
+    return getattr(gfsk, "GFSK_PRESETS", {3: 915000000})
+
+
+def hardware_block(config: dict, gfsk_preset: int = 3) -> dict[str, Any]:
     """The config sections another process needs to open the chip itself.
 
     Same keys as ``config.yaml``; none of them is secret.
@@ -168,11 +174,15 @@ def hardware_block(config: dict) -> dict[str, Any]:
         return {key: copy.deepcopy(source[key]) for key in fields if key in source}
 
     if radio_type in MODEM_RADIO_TYPES:
+        presets = gfsk_presets()
         # The service owns the link. Never pass a host, credential or serial port.
         return {
             "radio_type": radio_type,
             "radio": selected("radio", {"frequency"}),
-            "gfsk_rx": {"preset": 3, "frequency_hz": 915000000},
+            "gfsk_rx": {"preset": gfsk_preset, "frequency_hz": presets[gfsk_preset]},
+            "gfsk_presets": [
+                {"preset": i, "frequency_hz": hz} for i, hz in sorted(presets.items())
+            ],
         }
     block: dict[str, Any] = {
         "radio_type": radio_type,
@@ -293,16 +303,17 @@ class ModemEnterRefused(RuntimeError):
         super().__init__(f"Modem refused ENTER (0x{code:02X})")
 
 
-async def _open_modem(radio, duplex, permitted):
+async def _open_modem(radio, duplex, permitted, preset):
+    options = {} if preset == 3 else {"preset": preset}
     opener = radio.open_gfsk_duplex if duplex else radio.open_gfsk_rx
     # Older Core deployments have neither the new exception nor host retries.
     # Inspect before calling: a TypeError after a write must never cause replay.
     if "permitted" not in inspect.signature(opener).parameters:
-        return await opener()
+        return await opener(**options)
     from openhop_core.hardware.gfsk import ENTER, GfskCommandRejected
 
     try:
-        return await opener(permitted=permitted)
+        return await opener(permitted=permitted, **options)
     except GfskCommandRejected as exc:
         if exc.command == ENTER and exc.restored and radio._rf_generation == exc.generation:
             raise ModemEnterRefused(exc.code, exc.generation) from exc
@@ -316,6 +327,7 @@ async def suspend_radio(
     reopen_delay: float = DEFAULT_REOPEN_DELAY_S,
     *,
     gfsk_tx: bool = False,
+    gfsk_preset: int = 3,
     target=None,
     pause_all: bool = False,
     permitted=None,
@@ -331,7 +343,7 @@ async def suspend_radio(
     """
     if target is not None:
         await _borrow_endpoint(
-            daemon, target, pause_all, gfsk_tx, drain_timeout, reopen_delay, permitted
+            daemon, target, pause_all, gfsk_tx, gfsk_preset, drain_timeout, reopen_delay, permitted
         )
         return
     radio = daemon.radio
@@ -362,7 +374,7 @@ async def suspend_radio(
         # The lease engine owns rollback if the modem rejects the borrow.
         daemon._refused_generation = None
         try:
-            daemon._modem_session = await _open_modem(radio, gfsk_tx, permitted)
+            daemon._modem_session = await _open_modem(radio, gfsk_tx, permitted, gfsk_preset)
         except ModemEnterRefused as exc:
             daemon._refused_generation = exc.generation
             raise
@@ -462,7 +474,7 @@ class _EndpointLoan:
 
 
 async def _borrow_endpoint(
-    daemon, target, pause_all, gfsk_tx, drain_timeout, reopen_delay, permitted
+    daemon, target, pause_all, gfsk_tx, gfsk_preset, drain_timeout, reopen_delay, permitted
 ):
     fabric = target.fabric
     if (
@@ -482,7 +494,7 @@ async def _borrow_endpoint(
     if pause_all:
         daemon.radio_status = "leased"
     if radio_type_of(target.board) in MODEM_RADIO_TYPES:
-        daemon._modem_session = await _open_modem(radio, gfsk_tx, permitted)
+        daemon._modem_session = await _open_modem(radio, gfsk_tx, permitted, gfsk_preset)
     else:
         loan.rebuild = True
         await _close_endpoint(loan)

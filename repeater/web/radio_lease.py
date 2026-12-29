@@ -31,6 +31,7 @@ from repeater.radio_handover import (
     MODEM_RADIO_TYPES,
     ModemEnterRefused,
     RadioHandoverError,
+    gfsk_presets,
     hardware_block,
     leasable,
     radio_type_of,
@@ -38,6 +39,7 @@ from repeater.radio_handover import (
 from repeater.radio_selection import fabric_targets, modem_tx_policy
 
 logger = logging.getLogger("RadioLease")
+_UNSET = object()
 
 MIN_TTL_S = 30
 MAX_TTL_S = 300
@@ -97,6 +99,7 @@ class RadioLeaseEngine:
         self._store = store
         self._stopping = False
         self._radio_restored = False
+        self._gfsk_preset = 3
         self._target = None
         self._pause_all = False
         self._watchdog_interval = watchdog_interval
@@ -197,7 +200,7 @@ class RadioLeaseEngine:
                     data.update(self._selection_view())
             if reason is None and (targets is None or self._target is not None):
                 data["hardware"] = hardware_block(
-                    self._target.board if self._target else self._config()
+                    self._target.board if self._target else self._config(), self._gfsk_preset
                 )
                 if data["radio_type"] in MODEM_RADIO_TYPES:
                     data["gfsk_tx"] = self._duplex_active()
@@ -249,6 +252,7 @@ class RadioLeaseEngine:
             self.state = STATE_IDLE
             self.lease_id = self.holder = self.expires_at = self.acquired_at = None
             self._owner = self._deadline = None
+            self._gfsk_preset = 3
             self._target = None
             self._pause_all = False
             self.last_error = None
@@ -323,6 +327,7 @@ class RadioLeaseEngine:
         owner=None,
         *,
         gfsk_tx=False,
+        gfsk_preset=_UNSET,
         radio_id=None,
         pause_all=False,
     ):
@@ -347,6 +352,14 @@ class RadioLeaseEngine:
                 raise RadioLeaseError(
                     "Modem lease requires a managed GDFU API token", 403, "invalid_holder"
                 )
+            if gfsk_preset is _UNSET:
+                gfsk_preset = 3
+            elif (
+                radio_type_of(board) not in MODEM_RADIO_TYPES
+                or type(gfsk_preset) is not int
+                or gfsk_preset not in gfsk_presets()
+            ):
+                raise RadioLeaseError("Unsupported modem preset", 400, "invalid_gfsk_preset")
             if gfsk_tx:
                 if not modem_tx_policy(self._config(), board) or self._validate_holder is None:
                     raise RadioLeaseError("Modem TX is not allowed", 403, "gfsk_tx_denied")
@@ -383,10 +396,10 @@ class RadioLeaseEngine:
                         ) from exc
             self._publish()
             self._start_watchdog()
-            future = self._start_operation(self._acquire(holder, ttl, gfsk_tx))
+            future = self._start_operation(self._acquire(holder, ttl, gfsk_tx, gfsk_preset))
         return self._wait(future)
 
-    async def _acquire(self, holder, ttl, gfsk_tx):
+    async def _acquire(self, holder, ttl, gfsk_tx, gfsk_preset):
         lease_id, owner = self.lease_id, self._owner
 
         def permitted():
@@ -409,6 +422,8 @@ class RadioLeaseEngine:
             board = self._target.board if self._target else self._config()
             if radio_type_of(board) in MODEM_RADIO_TYPES:
                 selection["permitted"] = permitted
+                if gfsk_preset != 3:
+                    selection["gfsk_preset"] = gfsk_preset
             if gfsk_tx:
                 await self.daemon_instance.suspend_radio(holder=holder, gfsk_tx=True, **selection)
                 if (
@@ -418,6 +433,11 @@ class RadioLeaseEngine:
                     raise RuntimeError("Duplex borrow not confirmed")
             else:
                 await self.daemon_instance.suspend_radio(holder=holder, **selection)
+            if radio_type_of(board) in MODEM_RADIO_TYPES:
+                session = getattr(self.daemon_instance, "_modem_session", None)
+                actual = getattr(session, "preset", 3)
+                if type(actual) is not int or actual != gfsk_preset:
+                    raise RuntimeError("Modem preset not confirmed")
         except RadioHandoverError as exc:
             self._radio_restored = True
             self._clear()  # Suspend guarantees the original radio is still running.
@@ -444,6 +464,7 @@ class RadioLeaseEngine:
             if abandoned:
                 self._borrower_closed = True
             else:
+                self._gfsk_preset = gfsk_preset
                 self.state = STATE_LEASED
                 self.acquired_at = self._clock()
                 self.expires_at = self.acquired_at + ttl
@@ -650,7 +671,9 @@ class RadioLeaseEngine:
             "ttl_s": ttl,
             "radio_type": radio_type_of(self._config()),
             **self._selection_view(),
-            "hardware": hardware_block(self._target.board if self._target else self._config()),
+            "hardware": hardware_block(
+                self._target.board if self._target else self._config(), self._gfsk_preset
+            ),
             "protocol_version": 2,
         }
 
