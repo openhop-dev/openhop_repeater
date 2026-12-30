@@ -100,3 +100,12 @@ def test_setup_replaces_existing_enable_pins_list(tmp_path):
 
     written = apply_hardware(tmp_path, "ultrapeaterzero-e22p", config)
     assert written["sx1262"]["en_pins"] == [17, 16]
+
+
+def test_setup_drives_station_g3_lna_bypass_as_tx_enable(tmp_path):
+    # GPIO23 bypasses the G3's LNA when high, so it follows TXEN, not RXEN.
+    config = (ROOT / "config.yaml.example").read_text()
+
+    written = apply_hardware(tmp_path, "bq-station-g3", config)
+    assert written["sx1262"]["txen_pin"] == 23
+    assert written["sx1262"]["rxen_pin"] == -1
