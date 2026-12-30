@@ -102,6 +102,38 @@ def test_a_long_read_only_password_matches_what_a_companion_sends():
     assert _login(acl, LocalIdentity(), "ABCDEFGHIJKLMNO", 2) == (True, PERM_ACL_READ_ONLY)
 
 
+def test_long_repeater_admin_and_guest_passwords_match_what_a_companion_sends():
+    """[fails pre-fix] MeshCore truncates admin/guest passwords to 15 UTF-8 bytes."""
+    acl = _acl(
+        admin_password="admin0123456789EXTRA",
+        guest_password="guest0123456789EXTRA",
+    )
+    assert _login(acl, LocalIdentity(), "admin0123456789", 1) == (True, PERM_ACL_ADMIN)
+    assert _login(acl, LocalIdentity(), "guest0123456789", 2) == (True, PERM_ACL_GUEST)
+    acl.update_settings(10, "ABCDEFGHIJKLMNO_admin", "ABCDEFGHIJKLMNO_guest", False)
+    assert _login(acl, LocalIdentity(), "ABCDEFGHIJKLMNO", 3) == (True, PERM_ACL_ADMIN)
+    acl.update_settings(10, "replaced_admin_pw", "PQRST0123456789_guest", False)
+    assert _login(acl, LocalIdentity(), "PQRST0123456789", 4) == (True, PERM_ACL_GUEST)
+
+
+def test_long_room_server_admin_and_guest_passwords_match_what_a_companion_sends():
+    """[fails pre-fix] Room settings passwords are truncated on the wire too."""
+    config = {
+        "type": "room_server",
+        "settings": {
+            "admin_password": "admin0123456789EXTRA",
+            "guest_password": "guest0123456789EXTRA",
+        },
+    }
+    acl = _acl(admin_password="unused", guest_password="unused")
+    assert _login(acl, LocalIdentity(), "admin0123456789", 1, config) == (True, PERM_ACL_ADMIN)
+    assert _login(acl, LocalIdentity(), "guest0123456789", 2, config) == (
+        True,
+        PERM_ACL_READ_WRITE,
+    )
+    assert _login(acl, LocalIdentity(), "adminpw", 3, ROOM) == (True, PERM_ACL_ADMIN)
+
+
 def test_rooms_have_no_read_only_password():
     acl = _acl(ro_password="ropw")
     assert _login(acl, LocalIdentity(), "ropw", 1, ROOM) == (False, 0)
