@@ -626,6 +626,24 @@ paths:
               schema:
                 type: object
                 properties:
+                  packet_ws_protocol:
+                    type: string
+                    enum: [openhop.auth]
+                    description: |
+                      Advertised when /ws/packets supports first-message authentication.
+                      Request the openhop.auth subprotocol without URL credentials. Verify
+                      the selected protocol before sending one text message containing the
+                      session token within 10 seconds. Wait for {"type":"ready"} before
+                      handling packet events and compact system_stats. Reconcile the optional
+                      data.recent_packets in the ready message with the initial HTTP snapshot
+                      by hash, timestamp and radio identity. Answer ping with pong.
+                      Compact system_stats includes uptime_seconds and, when available,
+                      noise_floor_dbm, utilization_percent and counters since boot
+                      (rx_count, forwarded_count, dropped_count, sent_flood_count and
+                      sent_direct_count). It omits the dashboard's 24-hour packet_stats,
+                      mode, password_storage, modem_disconnected and advert_tier.
+                      Refresh HTTP stats periodically to reconcile gaps. Clients without
+                      this subprotocol retain the dashboard payload.
                   uptime_secs:
                     type: integer
                     example: 3600

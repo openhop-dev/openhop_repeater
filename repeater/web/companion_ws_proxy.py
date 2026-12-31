@@ -3,19 +3,23 @@ WebSocket proxy for the companion frame protocol.
 
 Bridges browser WebSocket to the companion TCP frame server.
 Raw byte pipe — no parsing, all protocol logic lives in the client.
+
+Send a token first only if the server selected ``openhop.auth``.
+Older repeaters treat the first message as frame bytes.
 """
 
 import logging
 import socket
 import threading
-from urllib.parse import parse_qs
 
-import cherrypy
 from ws4py.websocket import WebSocket
 
-from .auth.live import LiveAuthorization
+from .auth import ws as auth
 
 logger = logging.getLogger("CompanionWSProxy")
+
+_pending_lock = threading.Lock()
+_MAX_PENDING = 4096  # one TCP read's worth of early frames
 
 # Set by http_server.py before CherryPy starts
 _daemon = None
@@ -27,58 +31,24 @@ def set_daemon(instance):
 
 
 class CompanionFrameWebSocket(WebSocket):
+    _pending = None
+
     def opened(self):
-        """Authenticate, resolve companion, open TCP socket, start reader."""
-        # JWT or API-token auth — same pattern as PacketWebSocket
-        jwt_handler = cherrypy.config.get("jwt_handler")
-        token_manager = cherrypy.config.get("token_manager")
+        if auth.wait_for_token(self):
+            return
+        if self._connect():
+            self._closing = False
+            self._reader = threading.Thread(
+                target=self._tcp_to_ws, daemon=True, name=f"ws-tcp-{self._companion_name}"
+            )
+            self._reader.start()
 
-        qs = ""
-        if hasattr(self, "environ"):
-            qs = self.environ.get("QUERY_STRING", "")
-
-        params = parse_qs(qs)
-        token = params.get("token", [None])[0]
+    def _connect(self, token=None):
+        """Authenticate and connect. The TCP dial can take up to 5 seconds."""
+        params = auth.authenticate(self, token)
+        if params is None:
+            return
         companion_name = params.get("companion_name", [None])[0]
-
-        api_key = self.environ.get("HTTP_X_API_KEY", "") if hasattr(self, "environ") else ""
-
-        if not jwt_handler:
-            logger.warning("Connection rejected: no JWT handler configured")
-            self.close(code=1011, reason="server configuration error")
-            return
-
-        if not token and not api_key:
-            logger.warning("Connection rejected: missing token")
-            self.close(code=1008, reason="unauthorized")
-            return
-
-        user = None
-        if token:
-            try:
-                payload = jwt_handler.verify_jwt(token)
-                if payload:
-                    user = payload.get("sub", "unknown")
-                    self._authorization = LiveAuthorization("jwt", token)
-            except Exception as e:
-                logger.warning(f"Auth error: {e}")
-
-        if user is None:
-            api_token = api_key or token
-            if api_token and token_manager:
-                try:
-                    token_info = token_manager.verify_token(api_token)
-                    if token_info:
-                        user = f"api_token:{token_info.get('name', 'unknown')}"
-                        self._authorization = LiveAuthorization("api_token", api_token)
-                except Exception as e:
-                    logger.warning(f"API key auth error: {e}")
-
-        if user is None:
-            logger.warning("Connection rejected: invalid token")
-            self.close(code=1008, reason="unauthorized")
-            return
-
         if not companion_name:
             logger.warning("Connection rejected: missing companion_name")
             self.close(code=1008, reason="missing companion_name")
@@ -91,6 +61,8 @@ class CompanionFrameWebSocket(WebSocket):
             self.close(code=1008, reason="companion not found")
             return
 
+        if getattr(self, "_closing", False) or getattr(self, "server_terminated", False):
+            return
         tcp_host, tcp_port = resolved
 
         # Open TCP socket to the companion frame server
@@ -102,33 +74,44 @@ class CompanionFrameWebSocket(WebSocket):
             logger.debug(f"TCP connected to {tcp_host}:{tcp_port} for '{companion_name}'")
         except Exception as e:
             logger.error(f"TCP connect failed for '{companion_name}' {tcp_host}:{tcp_port}: {e}")
+            if getattr(self, "_tcp", None):
+                self._tcp.close()
             self._tcp = None
             self.close(code=1011, reason="TCP connect failed")
             return
 
-        self._closing = False
         self._companion_name = companion_name
-        self._reader = threading.Thread(
-            target=self._tcp_to_ws, daemon=True, name=f"ws-tcp-{companion_name}"
-        )
-        self._reader.start()
-
         logger.info(
-            f"Companion WS opened: user={user}, companion={companion_name}, tcp={tcp_host}:{tcp_port}"
+            f"Companion WS opened: user={self.user}, companion={companion_name}, tcp={tcp_host}:{tcp_port}"
         )
+        return True
 
     def received_message(self, message):
         """WS → TCP"""
-        tcp = getattr(self, "_tcp", None)
-        if tcp is None or getattr(self, "_closing", True):
+        if getattr(self, "_waiting_for_token", False):
+            self._closing = False
+            self._pending = bytearray()
+            auth.start_auth(self, message, self._tcp_to_ws)
             return
-        if not self._authorized():
+        if getattr(self, "_closing", True):
             return
         try:
             data = message.data
             if isinstance(data, str):
                 data = data.encode("latin-1")
-            tcp.sendall(data)
+            if self._pending is not None:
+                with _pending_lock:
+                    pending = self._pending
+                    if pending is not None and len(pending) + len(data) <= _MAX_PENDING:
+                        pending.extend(data)
+                        return
+                if pending is not None:
+                    logger.warning("Connection rejected: too much pending data")
+                    self._teardown(code=1009, reason="too much pending data")
+                    return
+            tcp = getattr(self, "_tcp", None)
+            if tcp is not None and self._authorized():
+                tcp.sendall(data)
         except Exception as e:
             name = getattr(self, "_companion_name", "?")
             logger.warning(f"WS→TCP send failed for '{name}': {e}")
@@ -137,6 +120,7 @@ class CompanionFrameWebSocket(WebSocket):
     def closed(self, code, reason=None):
         name = getattr(self, "_companion_name", "?")
         logger.info(f"Companion WS closed: companion={name}, code={code}, reason={reason}")
+        auth.cancel_wait(self)
         self._teardown()
 
     # ── internal ─────────────────────────────────────────────────────────
@@ -221,6 +205,16 @@ class CompanionFrameWebSocket(WebSocket):
             while not getattr(self, "_closing", True):
                 if not self._authorized():
                     return
+                # Hand writes back to ws4py only after all earlier bytes are sent.
+                if self._pending is not None:
+                    if self._closing or self.server_terminated:
+                        return
+                    with _pending_lock:
+                        data = self._pending
+                        self._pending = bytearray() if data else None
+                    if data:
+                        tcp.sendall(data)
+                        continue
                 try:
                     data = tcp.recv(4096)
                 except socket.timeout:
@@ -250,7 +244,7 @@ class CompanionFrameWebSocket(WebSocket):
                 logger.debug(f"WS proxy TCP close failed for {name!r}: {exc}")
             self._tcp = None
 
-    def _teardown(self):
+    def _teardown(self, **close_args):
         if getattr(self, "_closing", True):
             return
         self._closing = True
@@ -268,6 +262,6 @@ class CompanionFrameWebSocket(WebSocket):
                 logger.debug(f"WS proxy TCP shutdown failed for {name!r}: {exc}")
 
         try:
-            self.close()
+            self.close(**close_args)
         except Exception as exc:
             logger.debug(f"WS proxy close failed for {name!r}: {exc}")

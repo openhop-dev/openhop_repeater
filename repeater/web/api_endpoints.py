@@ -66,6 +66,7 @@ from repeater.service_utils import get_buildroot_image_info
 from repeater.utils_packet import create_scoped_advert_packet, resolve_advert_location
 
 from .auth.middleware import is_owner_session, require_auth
+from .auth.ws import AUTH_SUBPROTOCOL, packet_source
 from .auth_endpoints import AuthAPIEndpoints
 from .cad_calibration_engine import CADCalibrationEngine
 from .policy_preview import preview_rule
@@ -2168,6 +2169,8 @@ class APIEndpoints:
             stats = self.stats_getter() if self.stats_getter else {}
             from repeater.password_diagnostics import password_storage_status
 
+            if packet_source() is not None:
+                stats["packet_ws_protocol"] = AUTH_SUBPROTOCOL
             stats["password_storage"] = password_storage_status(self.config)
             if isinstance(stats.get("config", {}).get("mqtt_brokers"), dict):
                 # The engine embeds the live section. Send broker passwords as the
