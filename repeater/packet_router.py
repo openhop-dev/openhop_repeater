@@ -1,7 +1,7 @@
 import asyncio
 import logging
 import time
-from collections import deque
+from collections import OrderedDict, deque
 from collections.abc import Callable
 
 from openhop_core.node.handlers.ack import AckHandler
@@ -35,6 +35,8 @@ logger = logging.getLogger("PacketRouter")
 # Deliver PATH and protocol-response (PATH) to companion at most once per logical packet
 # so the client is not spammed with duplicate telemetry when the mesh delivers multiple copies.
 _COMPANION_DEDUPE_TTL_SEC = 60.0
+_DISCOVERY_COPY_TTL_SEC = 60.0
+_DISCOVERY_COPY_MAX_ENTRIES = 256
 
 # Normal policy/forwarding drop outcomes (logged at debug, not warning). The engine
 # is the single source of truth via DropReason; string-form acceptance is retained
@@ -153,6 +155,8 @@ class PacketRouter:
         self._inject_lock = asyncio.Lock()
         # Hash -> expiry time; skip delivering same PATH/protocol-response to companions more than once
         self._companion_delivered = {}
+        self._discovery_requests: OrderedDict = OrderedDict()
+        self._clock = time.monotonic
         # Safety valve: cap the number of _route_packet tasks sleeping concurrently.
         # LoRa's airtime budget naturally limits throughput, but burst arrivals
         # (multi-hop amplification, collision retries) can stack many sleeping
@@ -265,6 +269,42 @@ class PacketRouter:
             return False
         self._mark_delivered_to_companions(packet)
         return True
+
+    def _rf_channel(self, radio_id) -> tuple | None:
+        radio = getattr(self.daemon, "radio", None)
+        fabric = getattr(getattr(radio, "_radio", radio), "fabric", None)
+        physical = getattr(fabric, "radios", {}).get(radio_id)
+        settings = getattr(physical, "radio_config", None) or {}
+        channel = tuple(
+            getattr(physical, name, settings.get(name))
+            for name in ("frequency", "bandwidth", "spreading_factor")
+        )
+        return None if None in channel else channel
+
+    def _is_discovery_copy(self, packet) -> bool:
+        radio_id = getattr(packet, "_rx_radio_id", None)
+        payload = bytes(packet.payload or b"")
+        if radio_id is None or not payload or payload[0] & 0xF0 != 0x80:
+            return False
+        if not packet.is_route_direct() or packet.get_path_hash_count() != 0:
+            return False
+        channel = self._rf_channel(radio_id)
+        if channel is None:
+            return False
+
+        now = self._clock()
+        seen = self._discovery_requests
+        while seen and next(iter(seen.values()))[1] <= now:
+            seen.popitem(last=False)
+        key = (payload, channel)
+        first = seen.get(key)
+        if first is not None and first[0] != radio_id:
+            return True
+        seen[key] = (radio_id, now + _DISCOVERY_COPY_TTL_SEC)
+        seen.move_to_end(key)
+        if len(seen) > _DISCOVERY_COPY_MAX_ENTRIES:
+            seen.popitem(last=False)
+        return False
 
     def _policy_companion_decision(self, packet, metadata: dict) -> PolicyDecision | None:
         """Return cached policy decision used to gate companion delivery.
@@ -800,7 +840,7 @@ class PacketRouter:
             # this does not suppress them.
             packet.mark_do_not_retransmit()
             # Process control/discovery packet
-            if self.daemon.discovery_helper:
+            if self.daemon.discovery_helper and not self._is_discovery_copy(packet):
                 await self.daemon.discovery_helper.control_handler(packet)
             # Deliver to companions via daemon (frame servers push PUSH_CODE_CONTROL_DATA 0x8E)
             deliver = getattr(self.daemon, "deliver_control_data", None)
