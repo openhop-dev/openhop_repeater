@@ -101,6 +101,12 @@ Key rules:
 - **`_read`** must raise `RuntimeError` on failure — the base class catches it, marks `ok=False`, and logs it without crashing the polling loop.
 - All hardware initialisation belongs in `__init__`, not in `_read`. Keep `_read` fast.
 - Lazy-import third-party packages inside `__init__` (after `ensure_python_modules` returns `True`) so the module can be imported on hosts that don't have the package installed.
+- A sensor may set `self.poll_interval_seconds` to request its own background polling cadence instead of the manager-wide interval. Stateful algorithms should use that same interval for processing samples.
+- For compensation from other sensors, use `self.get_sibling_readings()`. The owning manager binds a provider of cached reading snapshots; unbound sensors receive an empty list. These are previous background readings, not fresh hardware measurements. Check `ok`, the reading's timestamp, and finite values before using them. The manager clears its cache on reload and stop.
+
+The SGP40 plug-in uses cached temperature/humidity readings no older than `compensation_max_age_seconds` (default 60 seconds), otherwise its configured fallback values. Its `sampling_interval_seconds` also sets its background polling interval. One-shot reads create a new sensor instance and therefore restart the VOC algorithm's initial blackout period; use background readings for a learned VOC Index.
+
+Successful SGP40 readings include `comp_source`, `comp_temperature_c`, and `comp_humidity_pct` to show the source and actual values used for compensation, including configured fallback values. These are compensation inputs, not independent climate measurements.
 
 ### 2. Add a commented example to `config.yaml.example`
 

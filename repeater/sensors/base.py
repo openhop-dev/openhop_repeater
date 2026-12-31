@@ -9,7 +9,7 @@ import subprocess  # nosec B404
 import sys
 from abc import ABC, abstractmethod
 from datetime import datetime, timezone
-from typing import Any, Dict, Iterable, Optional, Tuple
+from typing import Any, Callable, Dict, Iterable, Optional, Tuple
 
 _PIP_PACKAGE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 
@@ -32,6 +32,19 @@ class SensorBase(ABC):
             bool(self.config.get("enabled", True)) if isinstance(self.config, dict) else True
         )
         self.log = log or logging.getLogger(self.__class__.__name__)
+        self._readings_provider: Callable[[], list[dict[str, Any]]] | None = None
+
+    def set_readings_provider(self, provider: Callable[[], list[dict[str, Any]]]) -> None:
+        """Bind a snapshot provider from the manager that owns this sensor."""
+        self._readings_provider = provider
+
+    def get_sibling_readings(self) -> list[dict[str, Any]]:
+        """Return cached readings from this manager, excluding this sensor."""
+        if self._readings_provider is None:
+            return []
+        return [
+            reading for reading in self._readings_provider() if reading.get("name") != self.name
+        ]
 
     @abstractmethod
     def _read(self) -> Dict[str, Any]:
