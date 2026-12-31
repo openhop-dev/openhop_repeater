@@ -41,6 +41,7 @@ class CompanionFrameServer(_BaseFrameServer):
         control_handler=None,
         batt_getter: Callable[[], int] | None = None,
         storage_dir: str | None = None,
+        sensor_manager=None,
     ):
         super().__init__(
             bridge=bridge,
@@ -59,6 +60,44 @@ class CompanionFrameServer(_BaseFrameServer):
         self._pending_message_writes: set[asyncio.Future] = set()
         self.batt_getter = batt_getter
         self.storage_dir = storage_dir
+        self.sensor_manager = sensor_manager
+
+    def _get_self_telemetry_lpp(self) -> bytes:
+        """Append the node's own sensor readings to companion self-telemetry.
+
+        The base class returns b"" (voltage floor only), which is what a
+        companion push was limited to. Reuses the repeater's CayenneLPP channel
+        map so a weather station on the repeater shows up in the app on the
+        companion contact, not just on the repeater identity.
+        """
+        manager = self.sensor_manager
+        if manager is None:
+            return b""
+        try:
+            readings = manager.get_summary().get("readings") or []
+        except Exception:  # never break the companion link over telemetry
+            logger.debug("sensor summary unavailable for self telemetry", exc_info=True)
+            return b""
+        # Imported lazily: this module's siblings import the handler package.
+        from openhop_core.protocol.cayenne_lpp import TELEM_CHANNEL_SELF
+        from repeater.handler_helpers.protocol_request import ProtocolRequestHelper
+
+        out = bytearray()
+        channel = TELEM_CHANNEL_SELF + 1
+        stride = ProtocolRequestHelper.TELEM_CHANNEL_STRIDE
+        for reading in readings:
+            if channel + stride - 1 > 0xFF:
+                # Same bound as the repeater path: never let _add_field wrap the
+                # channel byte (it masks instead of raising).
+                logger.warning(
+                    "Companion telemetry channel space exhausted at %d; dropping remaining readings",
+                    channel,
+                )
+                break
+            entry, channel = ProtocolRequestHelper._encode_sensor_reading(channel, reading)
+            if entry:
+                out.extend(entry)
+        return bytes(out)
 
     def _get_batt_and_storage(self) -> tuple[int, int, int]:
         """Report battery millivolts and storage usage to companion clients.
