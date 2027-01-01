@@ -12,17 +12,20 @@ class LiveAuthorization:
     token: str = field(repr=False)
 
     def valid(self) -> bool:
+        return bool(self.verify())
+
+    def verify(self) -> dict | None:
         try:
             if self.kind == "jwt":
                 handler = cherrypy.config.get("jwt_handler")
-                return bool(handler and handler.verify_jwt(self.token))
+                return handler.verify_jwt(self.token) if handler else None
             if self.kind == "api_token":
                 manager = cherrypy.config.get("token_manager")
-                return bool(manager and manager.verify_token(self.token))
+                return manager.verify_token(self.token) if manager else None
         except Exception:
             # An unavailable verifier cannot extend an existing session.
-            return False
-        return False
+            return None
+        return None
 
 
 def protect_stream(authorization):

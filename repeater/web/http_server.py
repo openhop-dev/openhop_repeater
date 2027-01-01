@@ -34,6 +34,7 @@ try:
         shutdown_websocket,
     )
 
+    from .auth.ws import AUTH_SUBPROTOCOL
     from .companion_ws_proxy import CompanionFrameWebSocket
     from .companion_ws_proxy import set_daemon as _set_companion_daemon
 
@@ -763,27 +764,27 @@ class HTTPStatsServer:
             }
 
             # Add WebSocket configuration to main config if available
+            packet_source = None
             if WEBSOCKET_AVAILABLE:
                 try:
                     init_websocket()
                     config["/ws/packets"] = {
                         "tools.websocket.on": True,
                         "tools.websocket.handler_cls": PacketWebSocket,
+                        "tools.websocket.protocols": [AUTH_SUBPROTOCOL],
                         "tools.trailing_slash.on": False,
                         "tools.require_auth.on": False,
                         "tools.gzip.on": False,
                     }
+                    packet_source = getattr(self.daemon_instance, "repeater_handler", None)
                     logger.info("WebSocket endpoint configured at /ws/packets")
 
                     # Companion frame proxy (binary WS ↔ TCP byte pipe)
                     if self.daemon_instance:
                         _set_companion_daemon(self.daemon_instance)
                         config["/ws/companion_frame"] = {
-                            "tools.websocket.on": True,
+                            **config["/ws/packets"],
                             "tools.websocket.handler_cls": CompanionFrameWebSocket,
-                            "tools.trailing_slash.on": False,
-                            "tools.require_auth.on": False,
-                            "tools.gzip.on": False,
                         }
                         logger.info("WebSocket endpoint configured at /ws/companion_frame")
                 except Exception as e:
@@ -891,6 +892,7 @@ class HTTPStatsServer:
                 {
                     "jwt_handler": self.jwt_handler,
                     "token_manager": self.token_manager,
+                    "packet_source": packet_source,
                     "security_config": self.config.get("security", {}),
                 }
             )

@@ -430,7 +430,7 @@ class StorageCollector:
     # sidebar vitals it used to travel with are cheap in-memory scalars.
     PACKET_STATS_EVERY_N_BEATS = 6
 
-    def _broadcast_stats_once(self) -> None:
+    def _broadcast_stats_once(self, *, dashboard: bool = True) -> None:
         """Broadcast the sidebar vitals; the 24h aggregate is decimated.
 
         The beat carries scalars only — a few hundred bytes — so the
@@ -443,16 +443,21 @@ class StorageCollector:
             ),
             "mode": self.config.get("repeater", {}).get("mode", "forward"),
         }
-        from repeater.password_diagnostics import password_storage_status
-
-        system_stats["password_storage"] = password_storage_status(self.config)
-        if self.modem_status_getter is not None:
-            system_stats["modem_disconnected"] = self.modem_status_getter()
         airtime_stats = _node_airtime_stats(self.repeater_handler)
         if airtime_stats:
             system_stats["utilization_percent"] = airtime_stats["utilization_percent"]
         if self._last_noise_floor_dbm is not None:
             system_stats["noise_floor_dbm"] = self._last_noise_floor_dbm
+        payload: Dict[str, Any] = {"system_stats": system_stats}
+        if not dashboard:
+            self.websocket_broadcast_stats(payload)
+            return
+
+        from repeater.password_diagnostics import password_storage_status
+
+        system_stats["password_storage"] = password_storage_status(self.config)
+        if self.modem_status_getter is not None:
+            system_stats["modem_disconnected"] = self.modem_status_getter()
         if self.advert_stats_getter is not None:
             try:
                 tier = self.advert_stats_getter()
@@ -465,7 +470,6 @@ class StorageCollector:
             except Exception as e:
                 logger.debug(f"Advert stats unavailable for broadcast: {e}")
 
-        payload: Dict[str, Any] = {"system_stats": system_stats}
         if self._stats_broadcast_seq % self.PACKET_STATS_EVERY_N_BEATS == 0:
             payload["packet_stats"] = self.sqlite_handler.get_packet_stats(
                 hours=24, radio_profiles=self._radio_profiles()
@@ -484,7 +488,8 @@ class StorageCollector:
         while not self._stats_stop_event.wait(self._ws_stats_broadcast_interval_sec):
             try:
                 if self.websocket_has_connected_clients():
-                    self._broadcast_stats_once()
+                    dashboard = self.websocket_has_connected_clients(dashboard_only=True)
+                    self._broadcast_stats_once(dashboard=dashboard)
             except Exception as e:
                 logger.debug(f"Stats broadcast failed: {e}")
 

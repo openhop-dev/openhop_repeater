@@ -3,6 +3,7 @@ from unittest.mock import MagicMock
 
 import cherrypy
 import pytest
+from ws4py.messaging import BinaryMessage, TextMessage
 
 from repeater.web import companion_ws_proxy as proxy
 
@@ -78,12 +79,123 @@ def test_opened_accepts_api_token_in_query_like_packet_ws(cp_cfg, monkeypatch):
     ws.close.assert_not_called()
 
 
-def test_opened_rejects_unknown_api_key(cp_cfg):
+@pytest.fixture
+def browser(cp_cfg):
+    verify = MagicMock(side_effect=lambda t: {"sub": "u"} if t == "t" else None)
+    cp_cfg["jwt_handler"] = SimpleNamespace(verify_jwt=verify)
+    cp_cfg["token_manager"] = SimpleNamespace(
+        verify_token=lambda t: {"name": "u"} if t == "k" else None
+    )
+    ws = _ws("companion_name=c1")
+    del ws._teardown
+    ws.protocols = ["openhop.auth"]
+    ws._resolve_tcp_endpoint = MagicMock(return_value=None)
+    return ws
+
+
+def test_auth_subprotocol_rejects_invalid_first_message(browser):
+    # Valid upgrade credentials must not override an invalid first message.
+    browser.environ = {"QUERY_STRING": "token=t&companion_name=c1", "HTTP_X_API_KEY": "k"}
+    browser.opened()
+    browser.opened()  # ws4py opens a socket twice after an in-process HTTP restart
+    browser.close.assert_not_called()
+    browser._resolve_tcp_endpoint.assert_not_called()
+
+    browser.received_message(TextMessage("bad"))
+    browser._reader.join(2)
+    browser.close.assert_called_once_with(code=1008, reason="unauthorized")
+    assert browser._closing
+    browser.opened()  # a later callback must not replay the first message
+    browser.close.assert_called_once()
+    browser._resolve_tcp_endpoint.assert_not_called()
+
+
+def test_auth_subprotocol_never_treats_binary_frames_as_a_token(cp_cfg, browser):
+    browser.opened()
+    browser.close.assert_not_called()
+    browser.received_message(BinaryMessage(b"t"))
+    browser.close.assert_called_once_with(code=1008, reason="unauthorized")
+    cp_cfg["jwt_handler"].verify_jwt.assert_not_called()
+
+
+def test_auth_subprotocol_drops_socket_without_first_message(browser, monkeypatch):
+    browser.sock = MagicMock()
+    monkeypatch.setattr(proxy.threading.Thread, "start", lambda _: None)
+    browser.opened()
+    browser.close.assert_not_called()
+    with proxy.auth._awaiting_lock:
+        proxy.auth._awaiting[browser] = 0
+    # The deadline holds even when the message beats the timeout thread.
+    browser.received_message(TextMessage("t"))
+    browser._resolve_tcp_endpoint.assert_not_called()
+    proxy.auth._drop_overdue()
+    browser.sock.shutdown.assert_called_once_with(proxy.socket.SHUT_RDWR)
+    # ws4py's reader then reports the socket closed, and its descriptor is released.
+    browser.closed(1006, "Going away")
+    browser.sock.close.assert_called_once_with()
+
+    browser.received_message(TextMessage("t"))
+    browser._resolve_tcp_endpoint.assert_not_called()
+
+
+def test_auth_subprotocol_releases_slot_on_setup_error(browser, monkeypatch):
+    slots = proxy.threading.BoundedSemaphore(1)
+    browser._resolve_tcp_endpoint = MagicMock(side_effect=RuntimeError)
+    browser.opened()
+    browser.close.assert_not_called()
+    monkeypatch.setattr(proxy.auth, "_connecting", slots)
+    browser.received_message(TextMessage("t"))
+    browser._reader.join(2)
+    browser.close.assert_called_once_with(code=1011, reason="connection setup failed")
+    assert slots.acquire(blocking=False)
+
+
+@pytest.mark.parametrize("stop", ["disconnect", "revoke", "overflow"])
+def test_auth_subprotocol_discards_pending_frames(stop, cp_cfg, browser, monkeypatch, caplog):
+    browser.server_terminated = False
+    browser._resolve_tcp_endpoint = lambda _: ("127.0.0.1", 5000)
+    dialing, release = proxy.threading.Event(), proxy.threading.Event()
+    tcp = MagicMock()
+
+    def connect(_):
+        dialing.set()
+        assert release.wait(4)
+
+    tcp.connect.side_effect = connect
+    tcp.recv.return_value = b""
+    monkeypatch.setattr(proxy.socket, "socket", lambda *_: tcp)
+
+    browser.opened()
+    browser.close.assert_not_called()
+    browser.received_message(TextMessage("t"))
+    try:
+        assert dialing.wait(2)
+        browser.received_message(SimpleNamespace(data=b"first"))
+        if stop == "disconnect":
+            browser.closed(1000)
+        elif stop == "revoke":
+            cp_cfg.clear()
+        else:
+            browser.received_message(SimpleNamespace(data=bytes(4096)))
+    finally:
+        release.set()
+        browser._reader.join(2)
+    tcp.sendall.assert_not_called()
+    tcp.close.assert_called_once()
+    if stop == "overflow":
+        assert browser.close.call_args.kwargs["code"] == 1009
+        assert "rejected: too much pending data" in caplog.text
+    else:
+        browser.close.assert_called_once()
+
+
+def test_opened_rejects_unknown_api_key(cp_cfg, caplog):
     cp_cfg["jwt_handler"] = SimpleNamespace(verify_jwt=lambda _t: None)
     cp_cfg["token_manager"] = SimpleNamespace(verify_token=lambda _t: None)
     ws = _ws("companion_name=c1", api_key="bad")
     ws.opened()
     ws.close.assert_called_once_with(code=1008, reason="unauthorized")
+    assert "rejected: invalid token" in caplog.text
 
 
 def test_opened_rejects_api_key_without_token_manager(cp_cfg):
