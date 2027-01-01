@@ -55,6 +55,27 @@ def _attach_storage(api, storage):
     api.daemon_instance = SimpleNamespace(repeater_handler=SimpleNamespace(storage=storage))
 
 
+@pytest.mark.parametrize(
+    ("settings", "saved"), [({"not_a_setting": 1}, True), ({"node_name": "N"}, False)]
+)
+def test_refused_companion_update_leaves_config_unchanged(cherrypy_ctx, settings, saved):
+    request, _ = cherrypy_ctx
+    request.method = "PUT"
+    companion = {"name": "comp", "identity_key": "11" * 32}
+    api = _make_api({"identities": {"companions": [dict(companion)]}})
+    api.config_manager.save_to_file.return_value = saved
+    request.json = {
+        "name": "comp",
+        "type": "companion",
+        "new_name": "renamed",
+        "identity_key": "22" * 32,
+        "settings": settings,
+    }
+
+    assert api.update_identity()["success"] is False
+    assert api.config["identities"]["companions"] == [companion]
+
+
 @pytest.mark.parametrize("stop_fails", [False, True])
 @pytest.mark.parametrize("name", ["deleted", ""])
 def test_delete_companion_tears_down_runtime_after_save(cherrypy_ctx, stop_fails, name):

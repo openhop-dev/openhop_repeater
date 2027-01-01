@@ -7419,7 +7419,10 @@ class APIEndpoints:
                     )
                 if err:
                     return self._error(err)
-                identity = companions[identity_index]
+                # Edit a copy: a refused update must not reach the live config,
+                # where the next unrelated save would write it to config.yaml.
+                current = companions[identity_index]
+                identity = copy.deepcopy(current)
                 resolved_name = str(identity.get("name") or "").strip()
 
                 if "new_name" in data:
@@ -7497,6 +7500,7 @@ class APIEndpoints:
                 self.config["identities"]["companions"] = companions
                 saved = self.config_manager.save_to_file()
                 if not saved:
+                    companions[identity_index] = current
                     return self._error("Failed to save configuration to file")
                 logger.info(f"Updated companion: {resolved_name}")
                 message = (
