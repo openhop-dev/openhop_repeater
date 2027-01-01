@@ -188,7 +188,8 @@ curl -X POST -H "Authorization: Bearer $TOKEN" \
 ```
 
 Installation creates an isolated venv under the plugin release directory and
-**never** mutates the Repeater virtualenv.
+**never** mutates the Repeater virtualenv. Installing over an enabled plugin
+restarts it on the new release.
 
 ## Enable / disable / lifecycle
 

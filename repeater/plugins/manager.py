@@ -274,6 +274,9 @@ class PluginManager:
                 info = self.runtime.install_wheel(wheel_path, manifest)
             except Exception as exc:
                 raise PluginManagerError(f"install failed: {exc}", 500) from exc
+            if info.get("enabled"):
+                # The old release may still be running
+                self.restart_plugin(manifest.id)
         logger.info("Installed plugin %s@%s", info["id"], info["version"])
         # Return full status
         return self.status(info["id"])
@@ -601,6 +604,8 @@ class PluginManager:
             # Keep enabled flag from install_wheel; enable next
             self.storage.write_state(info["id"], st)
 
+            # The old release may still be running
+            self.stop_plugin(info["id"])
             # Catalogue installs are enabled by default
             return self.enable(info["id"])
         finally:
@@ -776,17 +781,17 @@ class PluginManager:
                     400,
                 )
 
-            # Stop running process before swapping release
+            # Install beside the running release, so a failed install leaves it running
+            try:
+                info = self.runtime.install_wheel(wheel_path, manifest)
+            except Exception as exc:
+                raise PluginManagerError(f"update install failed: {exc}", 500) from exc
             stopped = False
             try:
                 self.runtime.stop(plugin_id)
                 stopped = True
             except Exception as exc:
                 logger.warning("update stop %s failed; keeping old releases: %s", plugin_id, exc)
-            try:
-                info = self.runtime.install_wheel(wheel_path, manifest)
-            except Exception as exc:
-                raise PluginManagerError(f"update install failed: {exc}", 500) from exc
             # A process that did not stop may still be using an older release.
             if stopped:
                 self.storage.prune_releases(plugin_id, {info["version"], installed_version})
