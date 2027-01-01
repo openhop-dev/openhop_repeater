@@ -1,5 +1,6 @@
 import base64
 import hashlib
+import sqlite3
 from pathlib import Path
 
 import pytest
@@ -525,6 +526,20 @@ def test_verify_api_token_last_used_throttle(tmp_path, monkeypatch):
             "SELECT last_used FROM api_tokens WHERE id = ?", (token_id,)
         ).fetchone()[0]
     assert third == 1401.0
+
+
+def test_verify_api_token_survives_a_failed_last_used_write(tmp_path):
+    h = _make_handler(tmp_path)
+    h.create_api_token("svc-locked", "hash-locked")
+    # Fail at once rather than after the 5 s busy timeout
+    h._connect().execute("PRAGMA busy_timeout=0")
+    lock = sqlite3.connect(h.sqlite_path, isolation_level=None)
+    lock.execute("BEGIN IMMEDIATE")
+    assert h.verify_api_token("hash-locked") is not None
+    lock.close()
+    # Not tried again on every check: that would wait out the timeout each time
+    assert h.verify_api_token("hash-locked") is not None
+    assert h.list_api_tokens()[0]["last_used"] is None
 
 
 def test_store_advert_zero_hop_signal_handling(tmp_path):
