@@ -643,3 +643,54 @@ def test_crash_is_reported_again_once_the_supervisor_restarts(tmp_path: Path, ca
 
     assert "exited unexpectedly code=1" in caplog.text
     assert len(procs) == 2
+
+
+def _demo_wheel(tmp_path: Path) -> Path:
+    return _make_wheel(
+        tmp_path / "demo-0.2.0-py3-none-any.whl",
+        {
+            "schema": 1,
+            "id": "openhop.demo",
+            "name": "Demo",
+            "version": "0.2.0",
+            "runtime": {"type": "python", "entrypoint": "demo-cli"},
+        },
+    )
+
+
+@pytest.mark.parametrize("source", ["wheel", "catalogue"])
+def test_install_over_a_running_plugin_restarts_it(tmp_path: Path, source):
+    manager, runtime, procs = _running_demo(tmp_path)
+    wheel = _demo_wheel(tmp_path)
+
+    def fake_pip_install(venv, _wheel):
+        (venv / "bin").mkdir(parents=True)
+        (venv / "bin" / "demo-cli").write_text("x")
+
+    runtime._create_venv = lambda venv: None
+    runtime._pip_install = fake_pip_install
+    if source == "wheel":
+        status = manager.install(wheel)
+    else:
+        manager.catalogue = MagicMock()
+        manager.catalogue.get_plugin.return_value = MagicMock(id="openhop.demo", version="0.2.0")
+        manager.catalogue.download_wheel.return_value = wheel
+        status = manager.install_from_catalogue("openhop.demo")
+
+    assert [proc.poll() for proc in procs] == [0, None]
+    assert (status["version"], status["pid"]) == ("0.2.0", procs[1].pid)
+
+
+def test_failed_update_leaves_the_plugin_running(tmp_path: Path):
+    manager, runtime, procs = _running_demo(tmp_path)
+    manager.storage.write_state("openhop.demo", {"repository": "openhop-dev/demo-plugin"})
+    manager.github = MagicMock()
+    manager.github.latest_stable.return_value.version = "0.2.0"
+    manager.github.download_wheel.return_value = _demo_wheel(tmp_path)
+    runtime._run = lambda cmd, **kwargs: subprocess.CompletedProcess(cmd, 1, "", "no network")
+
+    with pytest.raises(PluginManagerError, match="update install failed"):
+        manager.update_plugin("openhop.demo")
+
+    assert [proc.poll() for proc in procs] == [None]
+    assert manager.status("openhop.demo")["version"] == "0.1.0"
