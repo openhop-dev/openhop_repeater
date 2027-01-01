@@ -308,6 +308,8 @@ def _index_columns(path, name):
 @pytest.mark.parametrize("database", ["fresh", "legacy", "current"])
 def test_packet_type_timestamp_index_is_created_and_restart_safe(tmp_path, database):
     path = tmp_path / "repeater.db"
+    # packets is volatile: its indexes live in repeater-volatile.db.
+    volatile = tmp_path / "repeater-volatile.db"
     if database == "legacy":
         _make_legacy_db(path)
     elif database == "current":
@@ -320,8 +322,8 @@ def test_packet_type_timestamp_index_is_created_and_restart_safe(tmp_path, datab
     expected_rows = [] if database == "fresh" else [(1.0, 1, 10)]
     for _ in range(2):
         handler = SQLiteHandler(tmp_path)
-        assert _index_columns(path, "idx_packets_type_timestamp") == ("type", "timestamp")
-        assert {"idx_packets_type", "idx_packets_timestamp"} <= _indexes(path)
+        assert _index_columns(volatile, "idx_packets_type_timestamp") == ("type", "timestamp")
+        assert {"idx_packets_type", "idx_packets_timestamp"} <= _indexes(volatile)
         with handler._connect() as conn:
             assert conn.execute("SELECT timestamp, type, length FROM packets").fetchall() == (
                 expected_rows
