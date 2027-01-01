@@ -2390,11 +2390,17 @@ class SQLiteHandler:
                     # Throttle last_used updates to reduce write-lock contention.
                     last_update = self._api_token_last_used_updates.get(token_id, 0.0)
                     if now - last_update >= self._api_token_last_used_interval_sec:
-                        conn.execute(
-                            "UPDATE api_tokens SET last_used = ? WHERE id = ?", (now, token_id)
-                        )
-                        conn.commit()
                         self._api_token_last_used_updates[token_id] = now
+                        try:
+                            conn.execute(
+                                "UPDATE api_tokens SET last_used = ? WHERE id = ?", (now, token_id)
+                            )
+                            conn.commit()
+                        except Exception as e:
+                            # Bookkeeping only: failing to record it must not refuse the token
+                            logger.warning(
+                                f"Failed to update last_used for API token '{name}': {e}"
+                            )
 
                     return {"id": token_id, "name": name, "created_at": created_at}
                 return None
