@@ -9844,6 +9844,27 @@ class APIEndpoints:
                 if not updated_sections:
                     return self._error("No valid configuration sections found in import")
 
+                from repeater.credential_store import PasswordStorageError, validate_password_fields
+
+                try:
+                    validate_password_fields(import_target, self.config)
+                except PasswordStorageError as exc:
+                    from repeater.password_diagnostics import set_storage_error
+
+                    set_storage_error(self.config, exc)
+                    cherrypy.response.status = 400
+                    return {
+                        "success": False,
+                        "saved": False,
+                        "error": (
+                            "Password must fit within 15 UTF-8 bytes and contain no NUL"
+                            if exc.code == "invalid_password"
+                            else "Invalid password storage configuration"
+                        ),
+                        "error_code": exc.code,
+                        "field": exc.path,
+                    }
+
                 # Keep authenticated restores closed even when restoring defaults.
                 # Partial first-run restores must still allow the existing wizard;
                 # finish provisioning once credentials have actually been supplied.

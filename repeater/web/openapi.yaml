@@ -5747,7 +5747,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/ConfigImportResult'
         '400':
-          description: Invalid enabled MCP settings or SX1262 register patch selection
+          description: Invalid enabled MCP settings, password storage fields, or SX1262 register patch selection
           content:
             application/json:
               schema:
@@ -7517,10 +7517,13 @@ components:
           type: string
         error:
           type: string
-          description: MCP validation exposes only a safe field/rule diagnostic.
+          description: MCP and password validation expose only a safe field/rule diagnostic.
         error_code:
           type: string
-          description: Stable invalid_mcp_* field code for MCP validation failures.
+          description: Stable validation error code, such as invalid_mcp_* or invalid_password.
+        field:
+          type: string
+          description: Configuration path of the rejected value for password validation errors.
         sections_updated:
           type: array
           items:
