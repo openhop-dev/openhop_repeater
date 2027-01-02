@@ -300,6 +300,7 @@ class CompanionAPIEndpoints:
                     "offline_queue_size": getattr(
                         b.message_queue, "_max_size", DEFAULT_OFFLINE_QUEUE_SIZE
                     ),
+                    "ignore_repeater_policy": b.ignore_repeater_policy,
                 }
             )
         return self._success(items)

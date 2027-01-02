@@ -12,7 +12,9 @@ logger = logging.getLogger(__name__)
 _INVALID_NODE_NAME_CHARS = "\n\r\x00"
 
 # Optional per-companion RepeaterCompanionBridge constructor settings (power-user).
-COMPANION_BRIDGE_SETTING_KEYS = frozenset({"max_contacts", "offline_queue_size", "message_history"})
+COMPANION_BRIDGE_SETTING_KEYS = frozenset(
+    {"max_contacts", "offline_queue_size", "message_history", "ignore_repeater_policy"}
+)
 
 # Settings that must not be applied from config (fixed at openhop_core defaults).
 _COMPANION_IGNORED_BRIDGE_KEYS = frozenset({"max_channels", "adv_type"})
@@ -86,7 +88,7 @@ def parse_positive_int(value: Any, field_name: str, *, minimum: int = 1) -> int:
 def parse_companion_bridge_kwargs(settings: dict) -> Dict[str, int]:
     """Extract optional RepeaterCompanionBridge kwargs from companion settings.
 
-    Only ``max_contacts``, ``offline_queue_size`` and ``message_history`` are honored.
+    Only the keys in ``COMPANION_BRIDGE_SETTING_KEYS`` are honored.
     ``max_channels`` and ``adv_type`` are ignored with a warning if present.
     """
     if not settings:
@@ -109,6 +111,8 @@ def parse_companion_bridge_kwargs(settings: dict) -> Dict[str, int]:
     if "message_history" in settings:
         # Only a real true: bool("false") would turn on keeping private messages.
         kwargs["message_history"] = settings["message_history"] is True
+    if "ignore_repeater_policy" in settings:
+        kwargs["ignore_repeater_policy"] = settings["ignore_repeater_policy"] is True
     return kwargs
 
 

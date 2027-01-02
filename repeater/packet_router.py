@@ -310,20 +310,20 @@ class PacketRouter:
         return decision
 
     def _policy_blocks_companion(self, packet, metadata: dict) -> bool:
-        """Return True when policy action is drop, making companion suppression final."""
+        """Return True when policy action is drop."""
         decision = self._policy_companion_decision(packet, metadata)
         if not isinstance(decision, PolicyDecision):
             return False
         if decision.action == "drop":
             logger.debug(
-                "Policy pre-check blocked companion delivery: rule %s action=drop",
+                "Policy pre-check: rule %s action=drop",
                 decision.rule_id,
             )
             return True
         return False
 
     def _companion_bridges_for_packet(self, packet, metadata: dict) -> dict:
-        """Return companion bridges unless policy drop or origin exclusion blocks delivery.
+        """Return the companion bridges left after policy drop and origin exclusion.
 
         This is the single choke point every companion fan-out reads, so the
         "a node never hears its own transmission" rule is applied here once and
@@ -335,7 +335,12 @@ class PacketRouter:
         if not companion_bridges:
             return {}
         if self._policy_blocks_companion(packet, metadata):
-            return {}
+            # Only companions set to ignore the repeater's policy still receive it.
+            companion_bridges = {
+                key: bridge
+                for key, bridge in companion_bridges.items()
+                if getattr(bridge, "ignore_repeater_policy", False) is True
+            }
         # Both isinstance checks are load-bearing, not defensive noise: bridges are
         # keyed by the int hash byte (main.py:880) while origin_hash is the "0xHH"
         # text form the frame servers compare against (main.py:787, :1167), and a
@@ -828,7 +833,7 @@ class PacketRouter:
                 snr = getattr(packet, "snr", 0.0)
                 await self.daemon.advert_helper.process_advert_packet(packet, rssi, snr)
             # Also feed adverts to companion bridges (for contact/path updates),
-            # but keep policy drop final just like the other companion paths.
+            # but apply policy drop just like the other companion paths.
             companion_bridges = self._companion_bridges_for_packet(packet, metadata)
             await self._fan_out_to_bridges(packet, companion_bridges, context="advert")
 
@@ -912,7 +917,9 @@ class PacketRouter:
                         context="PATH",
                         on_authenticated=consume_local,
                     )
-                    if delivered:
+                    # A dropped copy reached only companions that ignore the policy: an
+                    # allowed copy must still reach the others.
+                    if delivered and not self._policy_blocks_companion(packet, metadata):
                         self._mark_delivered_to_companions(packet)
             elif companion_bridges and not self._was_delivered_to_companions(packet):
                 # Dest not in bridges: path-return with ephemeral dest (e.g. multi-hop login).
@@ -920,7 +927,7 @@ class PacketRouter:
                 delivered, _ = await self._fan_out_to_bridges(
                     packet, companion_bridges, context="PATH", on_authenticated=consume_local
                 )
-                if delivered:
+                if delivered and not self._policy_blocks_companion(packet, metadata):
                     self._mark_delivered_to_companions(packet)
                 logger.debug(
                     "PATH dest=0x%02x (anon) delivered to %d bridge(s) for matching",
@@ -986,9 +993,14 @@ class PacketRouter:
                     dest_hash or 0,
                     len(companion_bridges),
                 )
-            if companion_bridges and _is_direct_final_hop(packet):
+            if (
+                companion_bridges
+                and _is_direct_final_hop(packet)
+                and not self._policy_blocks_companion(packet, metadata)
+            ):
                 # DIRECT with empty path is engine release hygiene: there is
                 # no next hop, even when no local identity authenticated it.
+                # A policy drop is left for the engine to record.
                 consume_local()
 
         elif payload_type == ProtocolResponseHandler.payload_type():
@@ -1031,11 +1043,12 @@ class PacketRouter:
                     await self._fan_out_to_bridges(
                         packet, companion_bridges, context="REQ", on_authenticated=consume_local
                     )
-                    consume_local()
+                    if not self._policy_blocks_companion(packet, metadata):
+                        consume_local()
 
         elif payload_type == PAYLOAD_TYPE_GRP_TXT:
             # GRP_TXT: pass to all companions (they filter by channel); still forward.
-            # Policy drop is final and blocks companion delivery.
+            # Policy drop blocks companions that follow the repeater's policy.
             companion_bridges = self._companion_bridges_for_packet(packet, metadata)
             await self._fan_out_to_bridges(packet, companion_bridges, context="GRP_TXT")
 
