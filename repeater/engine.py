@@ -20,8 +20,14 @@ from openhop_core.protocol.constants import (
     PAYLOAD_TYPE_ACK,
     PAYLOAD_TYPE_ADVERT,
     PAYLOAD_TYPE_ANON_REQ,
+    PAYLOAD_TYPE_GRP_DATA,
+    PAYLOAD_TYPE_GRP_TXT,
     PAYLOAD_TYPE_MULTIPART,
+    PAYLOAD_TYPE_PATH,
+    PAYLOAD_TYPE_REQ,
+    PAYLOAD_TYPE_RESPONSE,
     PAYLOAD_TYPE_TRACE,
+    PAYLOAD_TYPE_TXT_MSG,
     PH_ROUTE_MASK,
     PH_TYPE_SHIFT,
     ROUTE_TYPE_DIRECT,
@@ -90,6 +96,12 @@ class DropReason(str, Enum):
     EMPTY_PAYLOAD = "Empty payload"
     PATH_TOO_LONG = "Path too long"
     INVALID_ADVERT = "Invalid advert packet"
+    # What MeshCore firmware never flood-routes (Mesh::onRecvPacket). A payload
+    # type it does not know, or a payload too short to hold its fixed fields, is
+    # the debris of a damaged frame: relaying it spends airtime on something no
+    # node can read.
+    NOT_FLOOD_ROUTED = "Payload type not flood-routed"
+    INCOMPLETE_PACKET = "Incomplete packet"
     MULTIPART = "Multipart"
 
     # Python 3.11+ formats a (str, Enum) member as "DropReason.X" under str()/%s;
@@ -1398,6 +1410,42 @@ class RepeaterHandler(BaseHandler):
             logger.error(f"Transport code validation error: {e}")
             return False, f"Transport code validation error: {e}"
 
+    # The smallest payload MeshCore firmware flood-routes, per payload type
+    # (Mesh::onRecvPacket, 1.19.0): its fixed fields, then at least one byte.
+    #   REQ, RESPONSE, TXT_MSG, PATH  dest hash, src hash, 2-byte MAC   ("i + 2 >= len" is incomplete)
+    #   GRP_TXT, GRP_DATA             channel hash, 2-byte MAC
+    #   ANON_REQ                      dest hash, 32-byte key, 2-byte MAC
+    #   ACK                           the 4-byte CRC                    ("i > len" is incomplete)
+    #   ADVERT                        32-byte key, timestamp, 64-byte signature
+    _FLOOD_MIN_PAYLOAD = {
+        PAYLOAD_TYPE_REQ: 5,
+        PAYLOAD_TYPE_RESPONSE: 5,
+        PAYLOAD_TYPE_TXT_MSG: 5,
+        PAYLOAD_TYPE_PATH: 5,
+        PAYLOAD_TYPE_GRP_TXT: 4,
+        PAYLOAD_TYPE_GRP_DATA: 4,
+        PAYLOAD_TYPE_ANON_REQ: 36,
+        PAYLOAD_TYPE_ACK: 4,
+        PAYLOAD_TYPE_ADVERT: 100,
+    }
+
+    def _not_flood_routed(self, packet: Packet) -> Optional[str]:
+        """Why MeshCore firmware would not flood-route this packet, or None.
+
+        Firmware relays a flood packet only from the branch of the payload type
+        it knows, and only once the payload holds that type's fixed fields. Its
+        "default" branch relays nothing: reserved types 12 to 14, and a TRACE or
+        CONTROL sent as a flood. A direct packet is not concerned: firmware
+        forwards it to the next hop whatever its payload.
+        """
+        payload_type = packet.get_payload_type()
+        minimum = self._FLOOD_MIN_PAYLOAD.get(payload_type)
+        if minimum is None:
+            return f"{DropReason.NOT_FLOOD_ROUTED} (type {payload_type})"
+        if len(packet.payload) < minimum:
+            return f"{DropReason.INCOMPLETE_PACKET} ({len(packet.payload)} of {minimum} bytes)"
+        return None
+
     def flood_forward(self, packet: Packet, packet_hash: Optional[str] = None) -> Optional[Packet]:
         """Forward a FLOOD packet, appending our hash to the path.
 
@@ -1416,6 +1464,12 @@ class RepeaterHandler(BaseHandler):
             # Check if packet has custom drop reason
             if not packet.drop_reason:
                 packet.drop_reason = DropReason.MARKED_DO_NOT_RETRANSMIT
+            return None
+
+        # Relay to all only what MeshCore firmware relays to all.
+        not_routed = self._not_flood_routed(packet)
+        if not_routed:
+            packet.drop_reason = not_routed
             return None
 
         # Check unscoped flood policy. MeshCore 1.19 treats a TRANSPORT_FLOOD

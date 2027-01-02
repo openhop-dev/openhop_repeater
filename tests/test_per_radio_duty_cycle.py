@@ -311,7 +311,7 @@ def _make_handler(config, radio_ids=("local", "link"), legacy_core=False):
     return handler
 
 
-def _real_flood_packet(payload: bytes = b"\x10\x20\x30\x40") -> Packet:
+def _real_flood_packet(payload: bytes = b"\x10\x20\x30\x40\x50") -> Packet:
     """A packet the engine will actually process, for driving __call__."""
     packet = Packet()
     packet.header = ROUTE_TYPE_FLOOD | (PAYLOAD_TYPE_TXT_MSG << PH_TYPE_SHIFT)

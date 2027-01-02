@@ -21,6 +21,8 @@ from openhop_core.protocol.constants import (
     ROUTE_TYPE_TRANSPORT_FLOOD,
 )
 
+from tests.flood_payloads import complete
+
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -40,6 +42,7 @@ def _make_flood_packet(
     pkt.header = ROUTE_TYPE_FLOOD
     pkt.path = bytearray(path_bytes)
     pkt.path_len = PathUtils.encode_path_len(hash_size, hash_count)
+    payload = complete(payload)
     pkt.payload = bytearray(payload)
     pkt.payload_len = len(payload)
     return pkt
@@ -496,7 +499,8 @@ class TestSerializationAfterForward:
 
     def test_forwarded_1_byte_round_trips(self):
         h = _make_handler(loop_detect="moderate", local_hash_bytes=bytes([0x42, 0x00, 0x00]))
-        pkt = _make_flood_packet(b"\x11\x22", hash_size=1, hash_count=2, payload=b"\xaa\xbb")
+        payload = b"\xaa\xbb\xcc\xdd\xee"
+        pkt = _make_flood_packet(b"\x11\x22", hash_size=1, hash_count=2, payload=payload)
         result = h.flood_forward(pkt)
         assert result is not None
         wire = result.write_to()
@@ -504,7 +508,7 @@ class TestSerializationAfterForward:
         pkt2.read_from(wire)
         assert pkt2.get_path_hash_count() == 3
         assert pkt2.get_path_hashes() == [b"\x11", b"\x22", b"\x42"]
-        assert pkt2.get_payload() == b"\xaa\xbb"
+        assert pkt2.get_payload() == payload
 
     def test_forwarded_2_byte_round_trips(self):
         h = _make_handler(loop_detect="off", local_hash_bytes=bytes([0xAA, 0xBB, 0xCC]))

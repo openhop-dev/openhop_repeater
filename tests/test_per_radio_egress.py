@@ -287,7 +287,7 @@ async def test_packet_record_radio_attribution_without_tx_metadata(
     handler._calculate_tx_delay = MagicMock(return_value=0.0)
     packet = Packet()
     packet.header = ROUTE_TYPE_FLOOD | (PAYLOAD_TYPE_TXT_MSG << PH_TYPE_SHIFT)
-    packet.payload = bytearray(b"\x10\x20\x30\x40")
+    packet.payload = bytearray(b"\x10\x20\x30\x40\x50")
     packet.payload_len = len(packet.payload)
     metadata = {"rx_radio_id": "link"} if radio_ids else {}
 
