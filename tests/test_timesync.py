@@ -125,7 +125,7 @@ def test_heard_keeps_the_newest_six_for_a_day():
     sources = timesync.HeardSources()
     packet = _heard_advert(0x0101)
     for n in range(8):
-        sources.note(packet, f"{n:064x}", "Repeater", 0x0101, now=1000.0 + n * 60)
+        sources.note(packet, f"{n:016x}" + "0" * 48, "Repeater", 0x0101, now=1000.0 + n * 60)
     lines = sources.format(now=1000.0 + 7 * 60).split("\n")
     assert len(lines) == 6 and lines[0].endswith("0007 s1 0m")
     assert sources.format(now=1000.0 + 7 * 60 + sources.KEEP_SECONDS) == "-none-"

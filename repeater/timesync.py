@@ -8,6 +8,7 @@ Protocol: https://github.com/drmessano/meshcore-timesync
 """
 
 import ctypes
+import logging
 import sys
 import time
 
@@ -17,6 +18,8 @@ from openhop_core.protocol.constants import (
     ROUTE_TYPE_TRANSPORT_DIRECT,
 )
 from openhop_core.protocol.utils import decode_appdata, parse_advert_payload
+
+logger = logging.getLogger("TimeSync")
 
 # feat1 of an advert: bit 0 = authoritative time, bits 8-11 = hops from the real time source
 FEAT1_AUTH = 0x0001
@@ -133,8 +136,8 @@ def note_advert(packet, pubkey: str, contact_type: str) -> None:
     try:
         appdata = parse_advert_payload(bytes(packet.payload))["appdata"]
         heard.note(packet, pubkey, contact_type, decode_appdata(appdata).get("feature_1"))
-    except (KeyError, TypeError, ValueError):
-        pass
+    except Exception:  # the list is a convenience: it must never stop advert handling
+        logger.debug("Advert not added to the heard list", exc_info=True)
 
 
 def format_status(config) -> str:
