@@ -71,8 +71,8 @@ def test_auth_sqlite_handler_fallback(monkeypatch, tmp_path, mode):
     created = []
     handler_type = hs.SQLiteHandler
 
-    def create_handler(path):
-        handler = handler_type(path)
+    def create_handler(path, **kwargs):
+        handler = handler_type(path, **kwargs)
         created.append(handler)
         return handler
 

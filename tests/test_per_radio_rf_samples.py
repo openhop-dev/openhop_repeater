@@ -120,14 +120,14 @@ async def test_queued_metric_samples_preserve_attribution_and_publishing(metric_
             ("noise_floor", {"timestamp": 1234.5, "noise_floor_dbm": -118.0}),
             ("crc_errors", {"timestamp": 1234.5, "count": 2}),
         ]
-        with sqlite3.connect(collector.sqlite_handler.sqlite_path) as db:
+        with sqlite3.connect(collector.sqlite_handler.volatile_path) as db:
             assert db.execute("SELECT COUNT(*) FROM noise_floor").fetchone()[0] == 0
             assert db.execute("SELECT COUNT(*) FROM crc_errors").fetchone()[0] == 0
     finally:
         release.set()
         await asyncio.wrap_future(collector._db_executor.submit(lambda: None))
 
-    with sqlite3.connect(collector.sqlite_handler.sqlite_path) as db:
+    with sqlite3.connect(collector.sqlite_handler.volatile_path) as db:
         assert db.execute(
             "SELECT timestamp, noise_floor_dbm, radio_id FROM noise_floor ORDER BY id"
         ).fetchall() == [(1234.5, -118.0, None), (1234.5, -95.0, "link")]
@@ -156,7 +156,7 @@ def bridge_db(handler) -> SQLiteHandler:
 
 def test_migration_adds_radio_id_to_an_existing_database(tmp_path):
     """A database written before this work gains the column and its indexes."""
-    db = tmp_path / "repeater.db"
+    db = tmp_path / "repeater-volatile.db"
     with sqlite3.connect(db) as conn:
         conn.execute(
             "CREATE TABLE noise_floor (id INTEGER PRIMARY KEY AUTOINCREMENT, "

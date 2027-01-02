@@ -8,7 +8,9 @@ bytes and messages per broker, plus the combined total. Display units scale as
 **B, KB, MB, GB** (decimal bytes, not bits).
 
 History is collected automatically while Repeater runs and stored as minute
-buckets in the existing `repeater.db`, retaining eight days. The current minute
+buckets in `repeater-volatile.db` (in `storage.volatile_dir`, which defaults to
+`storage_dir`), retaining eight days. When `volatile_dir` is on a tmpfs, the history
+is lost at reboot. The current minute
 is excluded; allow up to two minutes after first startup for complete-minute
 history to appear. No Prometheus installation is required. The authenticated
 read-only API is `GET /api/network_usage?hours=24` (`hours`: integer 1–168).
