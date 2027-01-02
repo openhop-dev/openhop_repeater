@@ -90,11 +90,14 @@ class RepeaterCompanionBridge(CompanionBridge):
         companion_hash: str = "",
         on_prefs_saved: Optional[Callable[[str], None]] = None,
         message_history: bool = False,
+        ignore_repeater_policy: bool = False,
     ) -> None:
         self._sqlite_handler = sqlite_handler
         self._companion_hash = companion_hash
         self._on_prefs_saved = on_prefs_saved
         self.message_history = bool(message_history and sqlite_handler)
+        # The packet router reads this: still deliver what the repeater's policy drops.
+        self.ignore_repeater_policy = ignore_repeater_policy
         # History rows wait here while another connection holds SQLite's write lock
         # (a VACUUM, a purge): as many as the offline queue holds by default.
         self._history_queue: asyncio.Queue = asyncio.Queue(maxsize=512)

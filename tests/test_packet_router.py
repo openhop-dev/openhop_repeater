@@ -713,6 +713,78 @@ class TestPacketRouterRoutingBranches(unittest.IsolatedAsyncioTestCase):
         daemon.advert_helper.process_advert_packet.assert_awaited_once()
         bridge.process_received_packet.assert_not_awaited()
 
+    async def test_policy_drop_reaches_only_companions_that_ignore_it(self):
+        drop_all = PolicyEngine({"enabled": True, "default_action": "drop", "rules": []})
+        for payload_type in (PAYLOAD_TYPE_GRP_TXT, AdvertHandler.payload_type()):
+            with self.subTest(payload_type=payload_type):
+                daemon = _make_daemon()
+                daemon.repeater_handler.policy_engine = drop_all
+                follows, ignores = _make_bridge(), _make_bridge()
+                follows.ignore_repeater_policy = False
+                ignores.ignore_repeater_policy = True
+                daemon.companion_bridges = {0x42: follows, 0x43: ignores}
+
+                await PacketRouter(daemon)._route_packet(_make_packet(payload_type))
+
+                follows.process_received_packet.assert_not_awaited()
+                ignores.process_received_packet.assert_awaited_once()
+                # The engine still gets the drop, so the packet is not forwarded.
+                _, metadata = daemon.repeater_handler.await_args.args
+                self.assertEqual(metadata["_policy_precheck_decision"].action, "drop")
+
+    async def test_dropped_final_hop_packet_still_reaches_the_engine(self):
+        """The engine records the drop and leaves the hash unseen for an allowed copy,
+        unless a companion that ignores the policy authenticated the packet."""
+        drop_all = PolicyEngine({"enabled": True, "default_action": "drop", "rules": []})
+        for handler in (LoginResponseHandler, ProtocolRequestHandler):
+            with self.subTest(handler=handler.__name__):
+                daemon = _make_daemon()
+                daemon.repeater_handler.policy_engine = drop_all
+                ignores = _make_bridge()
+                ignores.ignore_repeater_policy = True
+                daemon.companion_bridges = {0x43: ignores}
+                pkt = _make_packet(handler.payload_type())
+                pkt.header = ROUTE_TYPE_DIRECT
+                pkt.payload = b"\x42\x55"
+
+                await PacketRouter(daemon)._route_packet(pkt)
+
+                ignores.process_received_packet.assert_awaited_once()
+                daemon.repeater_handler.assert_awaited_once()
+
+    async def test_dropped_path_copy_does_not_withhold_an_allowed_one(self):
+        """A dropped copy that only policy-ignoring companions got is not a delivery
+        to the others, which must still receive a copy the policy allows."""
+        daemon = _make_daemon()
+        daemon.repeater_handler.policy_engine = PolicyEngine(
+            {
+                "enabled": True,
+                "rules": [
+                    {
+                        "if": {"all": [{"field": "hop_count", "op": "greater_than", "value": 2}]},
+                        "then": {"action": "drop"},
+                    }
+                ],
+            }
+        )
+        router = PacketRouter(daemon)
+        # Addressed to the companion that follows the policy, then to neither.
+        for dest_hash in (0x42, 0x99):
+            with self.subTest(dest_hash=dest_hash):
+                follows, ignores = _make_bridge(), _make_bridge()
+                follows.ignore_repeater_policy = False
+                ignores.ignore_repeater_policy = True
+                daemon.companion_bridges = {0x42: follows, 0x43: ignores}
+                for path in (b"\x01\x02\x03", b"\x01"):
+                    pkt = Packet()
+                    pkt.header = (PathHandler.payload_type() << 2) | ROUTE_TYPE_FLOOD
+                    pkt.path, pkt.path_len = bytearray(path), len(path)
+                    pkt.payload = bytearray([dest_hash, 0x55, 0x01, 0x02])
+                    pkt.payload_len = len(pkt.payload)
+                    await router._route_packet(pkt)
+
+                follows.process_received_packet.assert_awaited_once()
+
     async def test_route_login_server_to_companion_marks_processed(self):
         daemon = _make_daemon()
         bridge = _make_bridge()

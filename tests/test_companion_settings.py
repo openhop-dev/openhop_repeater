@@ -11,6 +11,7 @@ import pytest
 from openhop_core.companion import CompanionBridge
 from openhop_core.protocol import LocalIdentity
 
+from repeater.companion.bridge import RepeaterCompanionBridge
 from repeater.companion.utils import (
     COMPANION_SETTINGS_ALLOWLIST,
     CompanionContactCapacityError,
@@ -25,6 +26,7 @@ from repeater.companion.utils import (
     validate_companion_config_capacity,
 )
 from repeater.main import RepeaterDaemon
+from repeater.web.companion_endpoints import CompanionAPIEndpoints
 
 # openhop_core defaults (CompanionBridge / ContactStore)
 _DEFAULT_MAX_CONTACTS = 1000
@@ -70,6 +72,23 @@ class TestParseCompanionBridgeKwargs:
         assert parse_companion_bridge_kwargs({"message_history": "false"}) == {
             "message_history": False
         }
+
+    def test_repeater_policy_is_ignored_only_for_true(self):
+        assert parse_companion_bridge_kwargs({"ignore_repeater_policy": True}) == {
+            "ignore_repeater_policy": True
+        }
+        assert parse_companion_bridge_kwargs({"ignore_repeater_policy": "true"}) == {
+            "ignore_repeater_policy": False
+        }
+
+    def test_companion_list_reports_the_running_policy_setting(self):
+        bridge = RepeaterCompanionBridge(LocalIdentity(), AsyncMock(), ignore_repeater_policy=True)
+        endpoints = CompanionAPIEndpoints.__new__(CompanionAPIEndpoints)
+        endpoints.daemon_instance = SimpleNamespace(companion_bridges={0x42: bridge})
+
+        (companion,) = CompanionAPIEndpoints.index.__wrapped__(endpoints)["data"]
+
+        assert companion["ignore_repeater_policy"] is True
 
 
 class TestCompanionRadioCapabilities:

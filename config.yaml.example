@@ -456,6 +456,7 @@ identities:
     #     tcp_port: 5000
     #     bind_address: "0.0.0.0"
     #     tcp_timeout: 120   # seconds; default 120 when omitted; 0 = disable (no timeout)
+    #     ignore_repeater_policy: false   # true = also receive packets the policy engine drops
     # - name: "BotCompanion"
     #   identity_key: "another_companion_identity_key_hex"
     #   settings:
