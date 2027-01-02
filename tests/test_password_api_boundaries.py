@@ -133,3 +133,81 @@ def test_config_validation_explains_wire_limit_without_exposing_value(api_env):
         for error in result["data"]["errors"]
     )
     assert "oversize-private-value" not in json.dumps(result)
+
+
+@pytest.mark.parametrize(
+    ("incoming", "field"),
+    [
+        (
+            {
+                "repeater": {
+                    "node_name": "changed-name",
+                    "security": {"admin_password": "oversized-private-value"},
+                }
+            },
+            "repeater.security.admin_password",
+        ),
+        (
+            {
+                "identities": {
+                    "room_servers": [
+                        {
+                            "name": "room",
+                            "identity_key": "01" * 32,
+                            "settings": {"admin_password": "oversized-private-value"},
+                        }
+                    ]
+                }
+            },
+            "identities.room_servers[0].settings.admin_password",
+        ),
+    ],
+    ids=["admin", "room-server"],
+)
+def test_config_import_rejects_oversized_password_with_validation_error(api_env, incoming, field):
+    api, path = api_env
+    before = copy.deepcopy(api.config)
+    disk = path.read_bytes()
+    cherrypy.request.method = "POST"
+    cherrypy.request.headers = {"Authorization": "Bearer synthetic-owner-session"}
+    cherrypy.request.json = {"config": incoming}
+
+    result = api.config_import()
+
+    assert cherrypy.response.status == 400
+    assert result["success"] is False
+    assert result["saved"] is False
+    assert result["error_code"] == "invalid_password"
+    assert result["field"] == field
+    assert "15 UTF-8 bytes" in result["error"]
+    assert "oversized-private-value" not in json.dumps(result)
+    assert api.config == before
+    assert path.read_bytes() == disk
+    from repeater.password_diagnostics import password_storage_status
+
+    assert password_storage_status(api.config)["error"] == {
+        "code": "invalid_password",
+        "path": field,
+        "limit": 15,
+    }
+
+
+def test_config_import_keeps_server_error_for_other_persistence_failures(api_env, monkeypatch):
+    api, path = api_env
+    before = copy.deepcopy(api.config)
+    disk = path.read_bytes()
+    cherrypy.request.method = "POST"
+    cherrypy.request.headers = {"Authorization": "Bearer synthetic-owner-session"}
+    cherrypy.request.json = {"config": {"repeater": {"node_name": "changed-name"}}}
+    monkeypatch.setattr(api.config_manager, "_persist_config", lambda *args, **kwargs: False)
+
+    result = api.config_import()
+
+    assert cherrypy.response.status == 500
+    assert result == {
+        "success": False,
+        "saved": False,
+        "error": "Failed to save config to file",
+    }
+    assert api.config == before
+    assert path.read_bytes() == disk
