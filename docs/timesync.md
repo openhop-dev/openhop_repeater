@@ -36,5 +36,16 @@ TimeSync: on, host clock: synced
 Stratum: 1, interval: 60m
 ```
 
+## Finding other sources
+
+`timesync.heard` on the mesh CLI lists the nodes this repeater hears directly that offer time:
+the start of the public key, the stratum and how long ago, from the last 24 hours (6 at most).
+
+```
+1A2B3C4D5E6F7081 s1 5m
+```
+
+The repeater only gives time and never sets its clock from these nodes, so it has no trust list.
+
 "Synchronised" is what the Linux kernel reports. systemd-timesyncd and ntpd set it. chrony does
 when `rtcsync` is in `chrony.conf`, as it is by default on Debian and Raspberry Pi OS.

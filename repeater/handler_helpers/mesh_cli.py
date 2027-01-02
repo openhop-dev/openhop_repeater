@@ -381,6 +381,8 @@ class MeshCLI:
             return self._cmd_advert()
         elif command == "timesync":
             return timesync.format_status(self.config)
+        elif command == "timesync.heard":
+            return timesync.heard.format()
         elif command.startswith("clock"):
             return self._cmd_clock(command)
         elif command.startswith("time "):

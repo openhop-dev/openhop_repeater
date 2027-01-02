@@ -15,6 +15,7 @@ from typing import Dict, Optional, Tuple
 
 from openhop_core.node.handlers.advert import AdvertHandler
 
+from repeater import timesync
 from repeater.engine import DropReason
 
 logger = logging.getLogger("AdvertHelper")
@@ -562,6 +563,9 @@ class AdvertHelper:
             contact_type = advert_data["contact_type"]
 
             now = time.time()
+
+            # before dedupe and the limiter, so a source's repeat adverts still refresh its age
+            timesync.note_advert(packet, pubkey, contact_type)
 
             # Re-heard duplicates should be measured but not consume limiter tokens.
             if self._dedupe_advert_packet_hash(packet, now):

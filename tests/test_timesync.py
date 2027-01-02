@@ -92,3 +92,40 @@ def test_scheduler_streams(synced):
 
     daemon.config = {}
     assert daemon._due_timesync_adverts(1_900_000_000.0) == []
+
+
+def _heard_advert(feature1, route_type="direct"):
+    packet, _ = create_scoped_advert_packet(
+        local_identity=LocalIdentity(),
+        node_name="source",
+        latitude=0.0,
+        longitude=0.0,
+        flags=0x02,
+        default_region=None,
+        scope_label="test",
+        route_type=route_type,
+        feature1=feature1,
+    )
+    return packet
+
+
+def test_heard_lists_only_zero_hop_sources(monkeypatch):
+    sources = timesync.HeardSources()
+    monkeypatch.setattr(timesync, "heard", sources)
+    assert sources.format() == "-none-"
+
+    timesync.note_advert(_heard_advert(0x0201), "ab" * 32, "Repeater")
+    timesync.note_advert(_heard_advert(0x0101, "flood"), "cd" * 32, "Repeater")
+    timesync.note_advert(_heard_advert(0), "ef" * 32, "Repeater")
+    timesync.note_advert(_heard_advert(0x0101), "12" * 32, "Chat Node")
+    assert sources.format() == "ABABABABABABABAB s2 0m"
+
+
+def test_heard_keeps_the_newest_six_for_a_day():
+    sources = timesync.HeardSources()
+    packet = _heard_advert(0x0101)
+    for n in range(8):
+        sources.note(packet, f"{n:064x}", "Repeater", 0x0101, now=1000.0 + n * 60)
+    lines = sources.format(now=1000.0 + 7 * 60).split("\n")
+    assert len(lines) == 6 and lines[0].endswith("0007 s1 0m")
+    assert sources.format(now=1000.0 + 7 * 60 + sources.KEEP_SECONDS) == "-none-"
