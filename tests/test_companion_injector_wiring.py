@@ -7,12 +7,14 @@ companion its own transmission back. Nothing else asserts the binding, so it
 is pinned here for both the config-load path and the hot-add path.
 """
 
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 import pytest
 
 from openhop_core import LocalIdentity
 from repeater.companion.frame_server import CompanionFrameServer
+from repeater.data_acquisition.sqlite_handler import SQLiteHandler
 from repeater.identity_manager import IdentityManager
 from repeater.main import RepeaterDaemon
 from repeater.packet_router import PacketRouter
@@ -77,3 +79,26 @@ async def test_companion_bridge_injector_is_bound_to_its_own_origin_hash():
     assert len(daemon.companion_bridges) == 2
     _assert_injector_bound(daemon, _expected_hash(LOADED_KEY))
     _assert_injector_bound(daemon, _expected_hash(HOT_ADDED_KEY))
+
+
+@pytest.mark.asyncio
+async def test_companion_bridge_is_started_on_both_load_paths(tmp_path):
+    """An unstarted bridge lists as not running and ignores its saved multi_acks."""
+    sqlite = SQLiteHandler(tmp_path)
+    for key in (LOADED_KEY, HOT_ADDED_KEY):
+        sqlite.companion_save_prefs(_expected_hash(key), {"multi_acks": 1})
+    daemon = _daemon(companions=({"name": "loaded", "identity_key": LOADED_KEY},))
+    daemon.repeater_handler = SimpleNamespace(
+        storage=SimpleNamespace(sqlite_handler=sqlite), radio_config={}
+    )
+
+    with patch.object(CompanionFrameServer, "start", AsyncMock()):
+        await daemon._load_companion_identities()
+        await daemon.add_companion_from_config(
+            {"name": "hot", "identity_key": HOT_ADDED_KEY, "settings": {"tcp_port": 5001}}
+        )
+
+    assert len(daemon.companion_bridges) == 2
+    for bridge in daemon.companion_bridges.values():
+        assert bridge.is_running
+        assert bridge._get_text_handler().multi_acks == 1
