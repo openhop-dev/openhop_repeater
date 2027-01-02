@@ -328,6 +328,23 @@ web interface.
 ### Example: Drop Channel packets over two hops
 ![Policy Example](docs/policy-example1.png)
 
+### Filtering channels by decryption
+
+`Channel Hash` compares only the one-byte channel ID, so different channels can
+share the same value. To drop only packets that actually decrypt for one of your
+channels, use an `ALL` rule with:
+
+- `Channel Hash` `in` a channel-hash group containing the intended channel's full
+  secret key (32 hex characters for a 16-byte key or 64 hex characters for a
+  32-byte key)
+- `Channel Decryptable` `equals` `true`
+
+The policy engine derives the one-byte channel hash from each full key in the
+group and uses that key for decryption. A group entry containing only a one-byte
+hash (for example `0x42`) still matches `Channel Hash`, but it provides no key,
+so `Channel Decryptable` stays `false` and the `ALL` rule will not match.
+`Channel Decryptable` currently checks Group Text packets only.
+
 ## Upgrading
 
 ### Web Interface
