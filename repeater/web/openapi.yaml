@@ -2465,10 +2465,15 @@ paths:
                   type: boolean
                   default: false
                   description: Suspend mesh ingress and transmission across all fabric members. Only the named radio is lent.
+                gfsk_preset:
+                  type: integer
+                  enum: [1, 2, 3]
+                  default: 3
+                  description: Modem only. Select an advertised host preset; firmware may refuse. No fallback.
                 gfsk_tx:
                   type: boolean
                   default: false
-                  description: Opt into authenticated preset-3 modem TX/RX; not supported on native leases or in no_tx mode.
+                  description: Opt into authenticated modem TX/RX; not supported on native leases or in no_tx mode.
       responses:
         '200':
           description: Radio lent out
@@ -7161,6 +7166,24 @@ components:
               type: array
               items:
                 type: string
+    GfskProfile:
+      type: object
+      required: [preset, frequency_hz]
+      properties:
+        preset: {type: integer, enum: [1, 2, 3]}
+        frequency_hz: {type: integer, enum: [433175000, 864100000, 915000000]}
+    LeaseHardware:
+      type: object
+      description: Allowlisted native wiring and RF fields or modem profiles. No credentials.
+      additionalProperties: true
+      properties:
+        gfsk_rx:
+          $ref: '#/components/schemas/GfskProfile'
+        gfsk_presets:
+          type: array
+          description: Host options, not a firmware guarantee. gfsk_rx is the idle default or granted profile.
+          items:
+            $ref: '#/components/schemas/GfskProfile'
     LeaseRadioChoice:
       type: object
       required: [radio_id, radio_type, is_default, supported]
@@ -7171,6 +7194,8 @@ components:
         is_default: {type: boolean}
         supported: {type: boolean}
         reason: {type: string}
+        hardware:
+          $ref: '#/components/schemas/LeaseHardware'
         gfsk_tx_allowed: {type: boolean, description: Modem policy and host support only}
         gfsk_rx_capable: {type: boolean, nullable: true, description: Cached modem capability; null until known}
         gfsk_tx_capable: {type: boolean, nullable: true, description: Cached modem capability; null until known}
@@ -7196,8 +7221,7 @@ components:
           type: string
           nullable: true
         hardware:
-          type: object
-          description: Native wiring or modem gfsk_rx receive profile only; no credentials.
+          $ref: '#/components/schemas/LeaseHardware'
         supported:
           type: boolean
           description: Whether this repeater's radio can be lent out.
@@ -7240,11 +7264,7 @@ components:
           type: string
           enum: [sx1262, sx1262_ch341, modem_tcp, modem_usb]
         hardware:
-          type: object
-          description: |
-            Allowlisted `radio_type`, `sx1262`, `radio` and (for CH341) `ch341`
-            wiring and RF fields, or modem gfsk_rx preset and frequency. No credentials.
-          additionalProperties: true
+          $ref: '#/components/schemas/LeaseHardware'
     RadioLeaseError:
       type: object
       properties:

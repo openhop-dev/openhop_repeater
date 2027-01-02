@@ -364,6 +364,7 @@ class RadioLeaseAPIEndpoints:
                 ttl_s=body.get("ttl_s", DEFAULT_TTL_S),
                 confirm_mesh_suspend=body.get("confirm_mesh_suspend", False),
                 gfsk_tx=body.get("gfsk_tx", False),
+                **({"gfsk_preset": body["gfsk_preset"]} if "gfsk_preset" in body else {}),
                 radio_id=body.get("radio_id"),
                 pause_all=body.get("pause_all", False),
                 owner=self._principal(),
