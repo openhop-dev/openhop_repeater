@@ -11,6 +11,7 @@ from typing import Any, Callable, Dict, Optional
 import openhop_core
 
 from repeater import __version__ as repeater_version
+from repeater import timesync
 from repeater.config import AGC_RESET_INTERVAL_MAX_SEC, agc_reset_interval_error
 from repeater.config_manager import _CONFIG_WRITE_LOCK, ConfigManager
 from repeater.passwords import password_matches, is_password_hash, validate_password
@@ -378,6 +379,10 @@ class MeshCLI:
             return self._cmd_reboot()
         elif command == "advert":
             return self._cmd_advert()
+        elif command == "timesync":
+            return timesync.format_status(self.config)
+        elif command == "timesync.heard":
+            return timesync.heard.format()
         elif command.startswith("clock"):
             return self._cmd_clock(command)
         elif command.startswith("time "):
@@ -916,7 +921,13 @@ class MeshCLI:
         param = param.strip()
         logger.debug(f"_cmd_get called with param: '{param}' (len={len(param)})")
 
-        if param == "af":
+        if param == "timesync":
+            return "> on" if timesync.is_enabled(self.config) else "> off"
+
+        elif param == "timesync.interval":
+            return f"> {timesync.interval_minutes(self.config)}"
+
+        elif param == "af":
             return f"> {_format_af(_af_from_max_airtime(self.config))}"
 
         elif param == "dutycycle":
@@ -1100,7 +1111,24 @@ class MeshCLI:
         key, value = parts[0], parts[1]
 
         try:
-            if key == "af":
+            if key == "timesync":
+                if value not in ("on", "off"):
+                    return "Error: use on|off"
+                self.config.setdefault("timesync", {})["enabled"] = value == "on"
+                if not self._save_config_and_apply(["timesync"]):
+                    return "Error: Failed to save config"
+                return "OK"
+
+            elif key == "timesync.interval":
+                low, high = timesync.MIN_INTERVAL_MINUTES, timesync.MAX_INTERVAL_MINUTES
+                if not value.isdigit() or not low <= int(value) <= high:
+                    return f"Error: use {low}-{high} minutes"
+                self.config.setdefault("timesync", {})["interval_minutes"] = int(value)
+                if not self._save_config_and_apply(["timesync"]):
+                    return "Error: Failed to save config"
+                return "OK"
+
+            elif key == "af":
                 af = _leading_float(value)
                 if af is None or not math.isfinite(af) or af < 0 or af > 99:
                     return "ERROR: af must be 0-99"
