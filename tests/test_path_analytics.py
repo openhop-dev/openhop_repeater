@@ -1,7 +1,10 @@
 """Stored path evidence, identity ambiguity and bounded, read-only HTTP access."""
 
 import json
+import sqlite3
+import threading
 import time
+from contextlib import nullcontext
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -228,6 +231,18 @@ def test_one_read_snapshot_allows_concurrent_wal_writer(history, monkeypatch):
 
     original = history.monitoring_read_connection
     writer_done = []
+    public_key = "AA" + "11" * 31
+    with history._connect() as conn:
+        conn.execute(
+            "INSERT INTO adverts(timestamp,pubkey,node_name,is_repeater,is_new_neighbor,first_seen,last_seen) VALUES(?,?,?,?,?,?,?)",
+            (END - 20, public_key, "Original", 1, 0, END - 100, END - 20),
+        )
+
+    def write():
+        store(history, identity="FE" * 8)
+        with history._connect() as conn:
+            conn.execute("UPDATE adverts SET node_name='Renamed' WHERE pubkey=?", (public_key,))
+        writer_done.append(True)
 
     @contextmanager
     def connection(**kwargs):
@@ -241,14 +256,7 @@ def test_one_read_snapshot_allows_concurrent_wal_writer(history, monkeypatch):
                     if "FROM packets" in sql:
                         self.count += 1
                         if self.count == 2:
-                            import threading
-
-                            thread = threading.Thread(
-                                target=lambda: (
-                                    store(history, identity="FE" * 8),
-                                    writer_done.append(True),
-                                )
-                            )
+                            thread = threading.Thread(target=write)
                             thread.start()
                             thread.join(2)
                             assert not thread.is_alive()
@@ -261,6 +269,48 @@ def test_one_read_snapshot_allows_concurrent_wal_writer(history, monkeypatch):
     data = report(history)
     assert writer_done == [True] and data["summary"]["observations"] == 1
     assert sum(p["observations"] for p in data["paths"]) == 1
+    assert next(n for n in data["nodes"] if n["hash"] == "AA")["name"] == "Original"
+    monkeypatch.setattr(history, "monitoring_read_connection", original)
+    data = report(history)
+    assert data["summary"]["observations"] == 2
+    assert next(n for n in data["nodes"] if n["hash"] == "AA")["name"] == "Renamed"
+
+
+@pytest.mark.parametrize("abort", [False, True])
+def test_snapshot_streams_limited_metadata_and_closes_on_early_exit(history, abort):
+    for index in range(3):
+        store(history, timestamp=END - 10 + index, payload="private packet body")
+    with pytest.raises(RuntimeError, match="stop aggregation") if abort else nullcontext():
+        with history.path_explorer_snapshot(
+            start_timestamp=END - 3600,
+            end_timestamp=END,
+            radio_id=None,
+            single_radio_id=None,
+            row_limit=2,
+            cancel_event=threading.Event(),
+            deadline=time.monotonic() + 5,
+        ) as snapshot:
+            row = next(snapshot.packets())
+            assert row["timestamp"] == END - 8
+            assert set(row.keys()) == {
+                "id",
+                "timestamp",
+                "type",
+                "route",
+                "rssi",
+                "snr",
+                "is_duplicate",
+                "packet_hash",
+                "original_path",
+                "rx_radio_id",
+            }
+            assert sum(1 for _ in snapshot.packets()) == 2
+            if abort:
+                raise RuntimeError("stop aggregation")
+    with pytest.raises(sqlite3.ProgrammingError):
+        snapshot.packets()
+    with history._connect() as conn:
+        assert conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0] == 0
 
 
 def test_authenticated_http_dispatch_read_only_and_no_root_alias(usage_http, monkeypatch):

@@ -86,6 +86,19 @@ PACKET_STATS_BY_RADIO_QUERY = """
     GROUP BY rx_radio_id, transmitted, tx_radio_id, tx_radio_ids
 """
 
+PATH_EXPLORER_PACKETS_QUERY = """SELECT id, timestamp, type, route, rssi, snr, is_duplicate,
+        substr(packet_hash,1,65) AS packet_hash,
+        substr(original_path,1,1025) AS original_path,
+        substr(rx_radio_id,1,128) AS rx_radio_id
+    FROM packets INDEXED BY idx_packets_timestamp
+    WHERE timestamp >= ? AND timestamp < ?
+        AND (? IS NULL OR rx_radio_id = ? OR (rx_radio_id IS NULL AND ? = ?))
+    ORDER BY timestamp DESC, id DESC LIMIT ?"""
+
+PATH_EXPLORER_ADVERTS_QUERY = """SELECT substr(pubkey,1,65) AS pubkey,
+        substr(node_name,1,80) AS node_name
+    FROM adverts WHERE is_repeater = 1 ORDER BY timestamp DESC, id DESC"""
+
 # Neighbour history. A NULL radio parameter disables the rx_radio_id filter, so
 # each variant stays one fixed query rather than SQL assembled per call.
 NEIGHBOR_HISTORY_ROWS_QUERY = """
@@ -729,6 +742,20 @@ class MonitoringStorageError(Exception):
         super().__init__(self.code)
 
 
+class _PathExplorerSnapshot:
+    """Stream metadata from one snapshot without retaining rows or packet bodies."""
+
+    def __init__(self, connection, parameters):
+        self._connection = connection
+        self._parameters = parameters
+
+    def packets(self):
+        return self._connection.execute(PATH_EXPLORER_PACKETS_QUERY, self._parameters)
+
+    def adverts(self):
+        return self._connection.execute(PATH_EXPLORER_ADVERTS_QUERY)
+
+
 class SQLiteHandler:
     def __init__(self, storage_dir: Path):
         self.storage_dir = storage_dir
@@ -833,6 +860,36 @@ class SQLiteHandler:
                 # close rolls back any still-open read transaction, including on
                 # progress-handler interrupts. It must run on the owning thread.
                 conn.close()
+
+    @contextmanager
+    def path_explorer_snapshot(
+        self,
+        *,
+        start_timestamp,
+        end_timestamp,
+        radio_id,
+        single_radio_id,
+        row_limit,
+        cancel_event,
+        deadline,
+    ):
+        """Keep both packet passes and the advert catalogue on one bounded read snapshot.
+
+        The caller owns aggregation limits, including the extra packet row used
+        to detect truncation and the count of distinct valid advert identities.
+        """
+        parameters = (
+            start_timestamp,
+            end_timestamp,
+            radio_id,
+            radio_id,
+            single_radio_id,
+            radio_id,
+            row_limit,
+        )
+        with self.monitoring_read_connection(cancel_event=cancel_event, deadline=deadline) as conn:
+            conn.execute("BEGIN")
+            yield _PathExplorerSnapshot(conn, parameters)
 
     def query_packet_metadata(
         self,

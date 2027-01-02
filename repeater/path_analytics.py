@@ -135,15 +135,6 @@ def _report(history, start, end, hours, radio_id, radios):
     scanned = 0
     oldest = None
     single = radios[0] if len(radios) == 1 else None
-    query = """SELECT id, timestamp, type, route, rssi, snr, is_duplicate,
-            substr(packet_hash,1,65) AS packet_hash,
-            substr(original_path,1,1025) AS original_path,
-            substr(rx_radio_id,1,128) AS rx_radio_id
-        FROM packets INDEXED BY idx_packets_timestamp
-        WHERE timestamp >= ? AND timestamp < ?
-            AND (? IS NULL OR rx_radio_id = ? OR (rx_radio_id IS NULL AND ? = ?))
-        ORDER BY timestamp DESC, id DESC LIMIT ?"""
-    parameters = (start, end, radio_id, radio_id, single, radio_id, MAX_ROWS + 1)
 
     def check_budget():
         if time.monotonic() >= deadline:
@@ -168,12 +159,16 @@ def _report(history, start, end, hours, radio_id, radios):
             return identities.setdefault(value.upper(), len(identities))
         return None
 
-    with history.monitoring_read_connection(
-        cancel_event=threading.Event(), deadline=deadline
-    ) as conn:
-        # Both passes share one read snapshot. Concurrent WAL writers remain independent.
-        conn.execute("BEGIN")
-        for row in conn.execute(query, parameters):
+    with history.path_explorer_snapshot(
+        start_timestamp=start,
+        end_timestamp=end,
+        radio_id=radio_id,
+        single_radio_id=single,
+        row_limit=MAX_ROWS + 1,
+        cancel_event=threading.Event(),
+        deadline=deadline,
+    ) as snapshot:
+        for row in snapshot.packets():
             if scanned == MAX_ROWS:
                 limited = "row_limit"
                 break
@@ -215,7 +210,7 @@ def _report(history, start, end, hours, radio_id, radios):
         edge_stats = {key: _Stats() for key in wanted_edges}
         # Detailed accumulators only for returned paths/nodes/edges. Never fetchall().
         if chosen:
-            for index, row in enumerate(conn.execute(query, parameters)):
+            for index, row in enumerate(snapshot.packets()):
                 if index >= scanned:
                     break
                 if index % 256 == 0:
@@ -252,12 +247,7 @@ def _report(history, start, end, hours, radio_id, radios):
         catalog_limited = False
         sizes = {int(key.split(":")[0]) for key in wanted}
         # Names describe the current advert catalogue, not historical authenticated identities.
-        adverts = (
-            conn.execute("""SELECT substr(pubkey,1,65) AS pubkey, substr(node_name,1,80) AS node_name
-            FROM adverts WHERE is_repeater = 1 ORDER BY timestamp DESC, id DESC""")
-            if wanted
-            else ()
-        )
+        adverts = snapshot.adverts() if wanted else ()
         for row in adverts:
             public_key = row["pubkey"]
             if not isinstance(public_key, str) or not re.fullmatch(r"[0-9A-Fa-f]{64}", public_key):
